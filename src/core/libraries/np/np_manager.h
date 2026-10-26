@@ -4,6 +4,7 @@
 #pragma once
 
 #include <functional>
+#include <string>
 
 #include "common/types.h"
 #include "core/libraries/np/np_error.h"

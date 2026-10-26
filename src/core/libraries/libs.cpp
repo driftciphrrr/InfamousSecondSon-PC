@@ -15,7 +15,6 @@
 #include "core/libraries/ime/error_dialog.h"
 #include "core/libraries/ime/ime.h"
 #include "core/libraries/ime/ime_dialog.h"
-#include "core/libraries/invitation_dialog/invitation_dialog.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/keyboard/keyboard.h"
 #include "core/libraries/libc_internal/libc_internal.h"
@@ -27,22 +26,9 @@
 #include "core/libraries/network/netctl.h"
 #include "core/libraries/network/ssl.h"
 #include "core/libraries/network/ssl2.h"
-#include "core/libraries/np/np_auth.h"
-#include "core/libraries/np/np_commerce/np_commerce.h"
 #include "core/libraries/np/np_common.h"
 #include "core/libraries/np/np_manager.h"
-#include "core/libraries/np/np_matching2/np_matching2.h"
-#include "core/libraries/np/np_partner.h"
-#include "core/libraries/np/np_party.h"
-#include "core/libraries/np/np_profile_dialog/np_profile_dialog.h"
-#include "core/libraries/np/np_score/np_score.h"
-#include "core/libraries/np/np_signaling/np_signaling.h"
-#include "core/libraries/np/np_sns_facebook_dialog.h"
 #include "core/libraries/np/np_trophy.h"
-#include "core/libraries/np/np_tus/np_tus.h"
-#include "core/libraries/np/np_utility/np_utility.h"
-#include "core/libraries/np/np_web_api/np_web_api.h"
-#include "core/libraries/np/np_web_api2/np_web_api2.h"
 #include "core/libraries/pad/pad.h"
 #include "core/libraries/playgo/playgo.h"
 #include "core/libraries/playgo/playgo_dialog.h"
@@ -104,21 +90,9 @@ void InitHLELibs(Core::Loader::SymbolsResolver* sym) {
             {"libSceSaveDataDialog.sprx", Libraries::SaveData::Dialog::RegisterLib},
             {"libSceSsl2.sprx", Libraries::Ssl2::RegisterLib},
             {"libSceSysmodule.sprx", Libraries::SysModule::RegisterLib},
-            {"libSceNpCommerce.sprx", Libraries::Np::NpCommerce::RegisterLib},
             {"libSceNpCommon.sprx", Libraries::Np::NpCommon::RegisterLib},
             {"libSceNpManager.sprx", Libraries::Np::NpManager::RegisterLib},
-            {"libSceNpMatching2.sprx", Libraries::Np::NpMatching2::RegisterLib},
-            {"libSceNpSignaling.sprx", Libraries::Np::NpSignaling::RegisterLib},
-            {"libSceNpScore.sprx", Libraries::Np::NpScore::RegisterLib},
             {"libSceNpTrophy.sprx", Libraries::Np::NpTrophy::RegisterLib},
-            {"libSceNpWebApi.sprx", Libraries::Np::NpWebApi::RegisterLib},
-            {"libSceNpWebApi2.sprx", Libraries::Np::NpWebApi2::RegisterLib},
-            {"libSceNpProfileDialog.sprx", Libraries::Np::NpProfileDialog::RegisterLib},
-            {"libSceNpSnsFacebookDialog.sprx", Libraries::Np::NpSnsFacebookDialog::RegisterLib},
-            {"libSceNpAuth.sprx", Libraries::Np::NpAuth::RegisterLib},
-            {"libSceNpParty.sprx", Libraries::Np::NpParty::RegisterLib},
-            {"libSceNpPartner001.sprx", Libraries::Np::NpPartner::RegisterLib},
-            {"libSceNpTus.sprx", Libraries::Np::NpTus::RegisterLib},
             {"libSceAppContent.sprx", Libraries::AppContent::RegisterLib},
             {"libScePlayGo.sprx", Libraries::PlayGo::RegisterLib},
             {"libScePlayGoDialog.sprx", Libraries::PlayGo::Dialog::RegisterLib},
@@ -134,8 +108,6 @@ void InitHLELibs(Core::Loader::SymbolsResolver* sym) {
             {"libSceMouse.sprx", Libraries::Mouse::RegisterLib},
             {"libSceKeyboard.sprx", Libraries::Keyboard::RegisterLib},
             {"libSceDiscMap.sprx", Libraries::DiscMap::RegisterLib},
-            {"libSceInvitationDialog.sprx", Libraries::InvitationDialog::RegisterLib},
-            {"libSceNpUtility.sprx", Libraries::Np::NpUtility::RegisterLib},
 #ifdef ARCH_X86_64
             {"libSceFiber.sprx", Libraries::Fiber::RegisterLib},
 #endif

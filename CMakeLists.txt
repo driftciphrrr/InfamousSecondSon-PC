@@ -457,10 +457,6 @@ set(SYSTEM_LIBS src/core/libraries/system/commondialog.cpp
                 src/core/libraries/keyboard/keyboard.h
                 src/core/libraries/mouse/sdl_mouse.cpp
                 src/core/libraries/mouse/sdl_mouse.h
-                src/core/libraries/invitation_dialog/invitation_dialog.cpp
-                src/core/libraries/invitation_dialog/invitation_dialog.h
-                src/core/libraries/invitation_dialog/invitation_dialog_ui.cpp
-                src/core/libraries/invitation_dialog/invitation_dialog_ui.h
 )
 
 set(VIDEOOUT_LIB src/core/libraries/videoout/buffer.h
@@ -567,67 +563,14 @@ set(NP_LIBS src/core/libraries/np/np_error.h
             src/core/libraries/np/np_common.h
             src/core/libraries/np/np_manager.cpp
             src/core/libraries/np/np_manager.h
-            src/core/libraries/np/np_matching2/np_matching2.cpp
-            src/core/libraries/np/np_matching2/np_matching2.h
-            src/core/libraries/np/np_matching2/np_matching2_internal.cpp
-            src/core/libraries/np/np_matching2/np_matching2_internal.h
-            src/core/libraries/np/np_matching2/np_matching2_mm.cpp
-            src/core/libraries/np/np_matching2/np_matching2_mm.h
-            src/core/libraries/np/np_matching2/np_matching2_signaling.cpp
-            src/core/libraries/np/np_matching2/np_matching2_signaling.h
             src/core/libraries/np/np_types2.h
             src/core/libraries/np/np_trophy.cpp
             src/core/libraries/np/np_trophy.h
             src/core/libraries/np/trophy_ui.cpp
             src/core/libraries/np/trophy_ui.h
-            src/core/libraries/np/np_party.cpp
-            src/core/libraries/np/np_party.h
-            src/core/libraries/np/np_auth.cpp
-            src/core/libraries/np/np_auth.h
-            src/core/libraries/np/np_sns_facebook_dialog.cpp
-            src/core/libraries/np/np_sns_facebook_dialog.h
-            src/core/libraries/np/np_partner.cpp
-            src/core/libraries/np/np_partner.h
             src/core/libraries/np/object_manager.h
             src/core/libraries/np/np_handler.cpp
             src/core/libraries/np/np_handler.h
-            src/core/libraries/np/np_commerce/np_commerce.cpp
-            src/core/libraries/np/np_commerce/np_commerce.h
-            src/core/libraries/np/np_commerce/np_commerce_ui.cpp
-            src/core/libraries/np/np_commerce/np_commerce_ui.h
-            src/core/libraries/np/np_profile_dialog/np_profile_dialog.cpp
-            src/core/libraries/np/np_profile_dialog/np_profile_dialog.h
-            src/core/libraries/np/np_profile_dialog/np_profile_dialog_ui.cpp
-            src/core/libraries/np/np_profile_dialog/np_profile_dialog_ui.h
-            src/core/libraries/np/np_score/np_score.cpp
-            src/core/libraries/np/np_score/np_score.h
-            src/core/libraries/np/np_score/np_score_ctx.h
-            src/core/libraries/np/np_signaling/np_signaling.cpp
-            src/core/libraries/np/np_signaling/np_signaling.h
-            src/core/libraries/np/np_signaling/np_signaling_state.cpp
-            src/core/libraries/np/np_signaling/np_signaling_state.h
-            src/core/libraries/np/np_signaling/np_signaling_helpers.cpp
-            src/core/libraries/np/np_signaling/np_signaling_helpers.h
-            src/core/libraries/np/np_signaling/np_signaling_stubs.cpp
-            src/core/libraries/np/np_signaling/np_signaling_stubs.h
-            src/core/libraries/np/np_web_api/np_web_api.cpp
-            src/core/libraries/np/np_web_api/np_web_api.h
-            src/core/libraries/np/np_web_api/np_web_api_internal.cpp
-            src/core/libraries/np/np_web_api/np_web_api_internal.h
-            src/core/libraries/np/np_web_api2/np_web_api2.cpp
-            src/core/libraries/np/np_web_api2/np_web_api2.h
-            src/core/libraries/np/np_web_api2/np_web_api2_internal.cpp
-            src/core/libraries/np/np_web_api2/np_web_api2_internal.h
-            src/core/libraries/np/np_web_api2/np_web_api2_context.cpp
-            src/core/libraries/np/np_web_api2/np_web_api2_context.h
-            src/core/libraries/np/np_web_api2/np_web_api2_push_event.cpp
-            src/core/libraries/np/np_web_api2/np_web_api2_push_event.h
-            src/core/libraries/np/np_tus/np_tus.cpp
-            src/core/libraries/np/np_tus/np_tus.h
-            src/core/libraries/np/np_tus/np_tus_ctx.h
-            src/core/libraries/np/np_utility/np_utility.cpp
-            src/core/libraries/np/np_utility/np_utility.h
-            src/core/libraries/np/np_utility/np_utility_ctx.h
 )
 
 set(ZLIB_LIB
@@ -1118,8 +1061,6 @@ set(IMGUI src/imgui/imgui_config.h
           src/imgui/imgui_texture.h
           src/imgui/imgui_translations.cpp
           src/imgui/imgui_translations.h
-          src/imgui/friends_layer.cpp
-          src/imgui/friends_layer.h
           src/imgui/kbm_help_layer.cpp
           src/imgui/kbm_help_layer.h
           src/imgui/pc_settings_layer.cpp
@@ -1129,10 +1070,6 @@ set(IMGUI src/imgui/imgui_config.h
           src/video_core/game_menu.h
           src/video_core/menu_probe.cpp
           src/video_core/menu_probe.h
-          src/imgui/invitation_prompt_layer.cpp
-          src/imgui/invitation_prompt_layer.h
-          src/imgui/shadnet_notifications_layer.cpp
-          src/imgui/shadnet_notifications_layer.h
           src/imgui/notifications_layer.cpp
           src/imgui/notifications_layer.h
           src/imgui/renderer/imgui_core.cpp
@@ -1168,30 +1105,6 @@ set(EMULATOR src/emulator.cpp
              src/sdl_window.cpp
 )
 
-# shadNet protobuf generation
-set(SHADNET_PROTO_OUT "${CMAKE_CURRENT_BINARY_DIR}/shadnet_proto_gen")
-file(MAKE_DIRECTORY "${SHADNET_PROTO_OUT}")
-add_custom_command(
-    OUTPUT
-        "${SHADNET_PROTO_OUT}/shadnet.pb.cc"
-        "${SHADNET_PROTO_OUT}/shadnet.pb.h"
-    COMMAND protobuf::protoc
-        "--proto_path=${CMAKE_CURRENT_SOURCE_DIR}/src/shadnet"
-        "--cpp_out=${SHADNET_PROTO_OUT}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/shadnet/shadnet.proto"
-    DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/shadnet/shadnet.proto"
-    COMMENT "Generating shadnet protobuf sources"
-    VERBATIM
-)
-
-set(SHADNET src/shadnet/client.cpp
-            src/shadnet/client.h
-            src/shadnet/server_probe.cpp
-            src/shadnet/server_probe.h
-            "${SHADNET_PROTO_OUT}/shadnet.pb.cc"
-)
-
 if(NOT ENABLE_TESTS)
 
 # The engine: the shadPS4 core the game runs on (loader, PS4 system libraries, shader recompiler,
@@ -1205,7 +1118,6 @@ add_library(infamous_engine OBJECT
     ${SHADER_RECOMPILER}
     ${VIDEO_CORE}
     ${EMULATOR}
-    ${SHADNET}
 )
 
 create_target_directory_groups(infamous_engine)
@@ -1215,9 +1127,8 @@ target_link_libraries(infamous_engine PUBLIC magic_enum::magic_enum fmt::fmt tom
 target_link_libraries(infamous_engine PUBLIC Boost::headers GPUOpen::VulkanMemoryAllocator LibAtrac9 sirit Vulkan::Headers xxHash::xxhash Zydis::Zydis SDL3::SDL3 pugixml::pugixml)
 target_link_libraries(infamous_engine PUBLIC stb::headers lfreist-hwinfo::hwinfo nlohmann_json::nlohmann_json miniz::miniz fdk-aac CLI11::CLI11 OpenAL::OpenAL Cpp_Httplib miniupnpc::miniupnpc)
 target_link_libraries(infamous_engine PUBLIC Freetype::Freetype)
-target_link_libraries(infamous_engine PUBLIC libprotobuf)
+target_link_libraries(infamous_engine PUBLIC absl::flat_hash_map absl::flat_hash_set)
 target_link_libraries(infamous_engine PUBLIC ZArchive::zarchive)
-target_include_directories(infamous_engine PUBLIC "${SHADNET_PROTO_OUT}")
 
 if (${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD")
     target_link_libraries(infamous_engine PUBLIC "/usr/lib/libusb.so")

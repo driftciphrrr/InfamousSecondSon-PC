@@ -26,7 +26,6 @@
 #include "core/libraries/system/userservice.h"
 #include "core/mouse_aim.h"
 #include "core/user_settings.h"
-#include "imgui/friends_layer.h"
 #include "imgui/game_menu_mouse.h"
 #include "imgui/kbm_help_layer.h"
 #include "imgui/pc_settings_layer.h"
@@ -705,9 +704,6 @@ void WindowSDL::WaitEvent() {
         break;
     case SDL_EVENT_TOGGLE_SIMPLE_FPS:
         Overlay::ToggleSimpleFps();
-        break;
-    case SDL_EVENT_TOGGLE_FRIENDS:
-        ImGui::Friends::Toggle();
         break;
     case SDL_EVENT_TOGGLE_KBM_HELP:
         ImGui::KbmHelp::Toggle();

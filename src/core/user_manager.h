@@ -14,12 +14,6 @@ struct User {
     u32 user_color = 1;
     int player_index = 0; // 1-4
     bool logged_in = false;
-    // ShadNet settings
-    std::string shadnet_npid = "";     // account identifier
-    std::string shadnet_password = ""; // account password
-    std::string shadnet_token = "";    // 2FA/validation token (future use)
-    std::string shadnet_email = "";    // email address (furute use)
-    bool shadnet_enabled = false;      // enable shadnet for user
     // these are used to populate NP profile fields
     std::string np_country = "us";               // ISO 3166-1 alpha-2, e.g. "us", "jp", "gb"
     std::string np_language = "en";              // ISO 639-1, e.g. "en", "ja", "fr"
@@ -32,9 +26,7 @@ struct Users {
     std::string commit_hash{};
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(User, user_id, user_color, user_name, player_index,
-                                                shadnet_npid, shadnet_password, shadnet_token,
-                                                shadnet_email, shadnet_enabled, np_country,
-                                                np_language, np_age, np_date_of_birth)
+                                                np_country, np_language, np_age, np_date_of_birth)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Users, user, commit_hash)
 
 using LoggedInUsers = std::array<User*, 4>;

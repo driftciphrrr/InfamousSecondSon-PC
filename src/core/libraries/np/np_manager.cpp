@@ -741,7 +741,7 @@ s32 PS4_SYSV_ABI sceNpHasSignedUp(Libraries::UserService::OrbisUserServiceUserId
     }
     // A user has signed up if they have a shadNet npid configured.
     // This is independent of shadnet_enabled and current connection state.
-    *has_signed_up = !u->shadnet_npid.empty();
+    *has_signed_up = false;
     return ORBIS_OK;
 }
 

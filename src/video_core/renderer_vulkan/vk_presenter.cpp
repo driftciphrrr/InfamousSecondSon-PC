@@ -13,15 +13,12 @@
 #include "core/emulator_settings.h"
 #include "core/signals.h"
 #include "core/libraries/system/systemservice.h"
-#include "imgui/friends_layer.h"
 #include "imgui/kbm_help_layer.h"
 #include "imgui/game_menu_mouse.h"
 #include "imgui/pc_settings_layer.h"
-#include "imgui/invitation_prompt_layer.h"
 #include "imgui/notifications_layer.h"
 #include "imgui/renderer/imgui_core.h"
 #include "imgui/renderer/imgui_impl_vulkan.h"
-#include "imgui/shadnet_notifications_layer.h"
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/game_menu.h"
@@ -598,12 +595,9 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     pp_pass.Create(device, swapchain.GetSurfaceFormat().format);
 
     ImGui::Layer::AddLayer(Common::Singleton<Core::Devtools::Layer>::Instance());
-    ImGui::Friends::Register();
     ImGui::KbmHelp::Register();
     ImGui::PcSettings::Register();
     ImGui::GameMenuMouse::Register();
-    ImGui::ShadNetNotify::Register();
-    ImGui::InvitationPrompt::Register();
 
     // INFAMOUS_SYNC_PRESENT=1 presents on the vblank thread, as before.
     const char* sync_present = std::getenv("INFAMOUS_SYNC_PRESENT");
@@ -619,12 +613,9 @@ Presenter::~Presenter() {
         present_thread.request_stop();
         present_thread.join();
     }
-    ImGui::InvitationPrompt::Unregister();
-    ImGui::ShadNetNotify::Unregister();
     ImGui::KbmHelp::Unregister();
     ImGui::PcSettings::Unregister();
     ImGui::GameMenuMouse::Unregister();
-    ImGui::Friends::Unregister();
     ImGui::Layer::RemoveLayer(Common::Singleton<Core::Devtools::Layer>::Instance());
 
     draw_scheduler.Finish();

@@ -6,24 +6,15 @@
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "core/file_sys/fs.h"
-#include "core/libraries/avplayer/avplayer.h"
 #include "core/libraries/disc_map/disc_map.h"
-#include "core/libraries/font/font.h"
-#include "core/libraries/font/fontft.h"
-#include "core/libraries/jpeg/jpegenc.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/libc_internal/libc_internal.h"
-#include "core/libraries/libpng/pngdec.h"
-#include "core/libraries/libpng/pngenc.h"
 #include "core/libraries/libs.h"
-#include "core/libraries/ngs2/ngs2.h"
 #include "core/libraries/rtc/rtc.h"
-#include "core/libraries/rudp/rudp.h"
 #include "core/libraries/sysmodule/sysmodule_error.h"
 #include "core/libraries/sysmodule/sysmodule_internal.h"
 #include "core/libraries/sysmodule/sysmodule_table.h"
-#include "core/libraries/system_gesture/system_gesture.h"
 #include "core/linker.h"
 #include "emulator.h"
 
@@ -214,15 +205,15 @@ s32 loadModuleInternal(s32 index, s32 argc, const void* argv, s32* res_out) {
         // First, check if this is a module we allow LLE for.
         static s32 stub_handle = 100;
         constexpr auto ModulesToLoad = std::to_array<Core::SysModules>(
-            {{"libSceNgs2.sprx", &Libraries::Ngs2::RegisterLib},
+            {{"libSceNgs2.sprx", nullptr},
              {"libSceUlt.sprx", nullptr},
-             {"libSceAvPlayer.sprx", &Libraries::AvPlayer::RegisterLib},
+             {"libSceAvPlayer.sprx", nullptr},
              {"libSceAvPlayerStreaming.sprx", nullptr},
              {"libSceRtc.sprx", &Libraries::Rtc::RegisterLib},
              {"libSceJpegDec.sprx", nullptr},
-             {"libSceJpegEnc.sprx", &Libraries::JpegEnc::RegisterLib},
-             {"libScePngDec.sprx", &Libraries::PngDec::RegisterLib},
-             {"libScePngEnc.sprx", &Libraries::PngEnc::RegisterLib},
+             {"libSceJpegEnc.sprx", nullptr},
+             {"libScePngDec.sprx", nullptr},
+             {"libScePngEnc.sprx", nullptr},
              {"libSceJson.sprx", nullptr},
              {"libSceJson2.sprx", nullptr},
              {"libSceCesCs.sprx", nullptr},
@@ -233,20 +224,20 @@ s32 loadModuleInternal(s32 index, s32 argc, const void* argv, s32* res_out) {
              {"libSceAudiodecCpuM4aac.sprx", nullptr},
              {"libSceAudiodecCpuDtsHdLbr.sprx", nullptr},
              {"libSceAudiodecCpuHevag.sprx", nullptr},
-             {"libSceFont.sprx", &Libraries::Font::RegisterLib},
-             {"libSceFontFt.sprx", &Libraries::FontFt::RegisterLib},
+             {"libSceFont.sprx", nullptr},
+             {"libSceFontFt.sprx", nullptr},
              {"libSceFreeTypeOt.sprx", nullptr},
              {"libSceFreeTypeOl.sprx", nullptr},
              {"libSceFreeTypeOptOl.sprx", nullptr},
              {"libSceBeisobmf.sprx", nullptr},
              {"libSceBemp2sys.sprx", nullptr},
-             {"libSceRudp.sprx", &Libraries::Rudp::RegisterLib},
+             {"libSceRudp.sprx", nullptr},
              {"libSceWkFontConfig.sprx", nullptr},
              {"libScePsmKitSystem.sprx", nullptr},
              {"libSceDepth.sprx", nullptr},
              {"libScePadTracker.sprx", nullptr},
              {"libSceMoveTracker.sprx", nullptr},
-             {"libSceSystemGesture.sprx", &Libraries::SystemGesture::RegisterLib},
+             {"libSceSystemGesture.sprx", nullptr},
              {"libSceXml.sprx", nullptr}});
 
         // Iterate through the allowed array

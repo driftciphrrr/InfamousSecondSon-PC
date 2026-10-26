@@ -307,8 +307,6 @@ set(AUDIO_LIB src/core/libraries/audio/audioin.cpp
               src/core/libraries/audio/audioin_backend.h
               src/core/libraries/audio/audioin_error.h
               src/core/libraries/audio/sdl_audio_in.cpp
-              src/core/libraries/voice/voice.cpp
-              src/core/libraries/voice/voice.h
               src/core/libraries/audio/audioout.cpp
               src/core/libraries/audio/audioout.h
               src/core/libraries/audio/audioout_backend.h
@@ -316,13 +314,6 @@ set(AUDIO_LIB src/core/libraries/audio/audioin.cpp
               src/core/libraries/audio/sdl_audio_out.cpp
               src/core/libraries/audio/openal_audio_out.cpp
               src/core/libraries/audio/openal_manager.h
-              src/core/libraries/ngs2/ngs2.cpp
-              src/core/libraries/ngs2/ngs2.h
-              src/core/libraries/audio3d/audio3d.cpp
-              src/core/libraries/audio3d/audio3d_openal.cpp
-              src/core/libraries/audio3d/audio3d_openal.h
-              src/core/libraries/audio3d/audio3d.h
-              src/core/libraries/audio3d/audio3d_error.h
 )
 
 set(GNM_LIB src/core/libraries/gnmdriver/gnmdriver.cpp
@@ -415,21 +406,7 @@ set(NETWORK_LIBS src/core/libraries/network/http.cpp
                  src/core/libraries/network/sockets.h
 )
 
-set(AVPLAYER_LIB src/core/libraries/avplayer/avplayer_common.cpp
-                 src/core/libraries/avplayer/avplayer_common.h
-                 src/core/libraries/avplayer/avplayer_file_streamer.cpp
-                 src/core/libraries/avplayer/avplayer_file_streamer.h
-                 src/core/libraries/avplayer/avplayer_handle_streamer.cpp
-                 src/core/libraries/avplayer/avplayer_handle_streamer.h
-                 src/core/libraries/avplayer/avplayer_impl.cpp
-                 src/core/libraries/avplayer/avplayer_impl.h
-                 src/core/libraries/avplayer/avplayer_source.cpp
-                 src/core/libraries/avplayer/avplayer_source.h
-                 src/core/libraries/avplayer/avplayer_state.cpp
-                 src/core/libraries/avplayer/avplayer_state.h
-                 src/core/libraries/avplayer/avplayer.cpp
-                 src/core/libraries/avplayer/avplayer.h
-                 src/core/libraries/avplayer/avplayer_error.h
+set(AVPLAYER_LIB
 )
 
 set(SYSTEM_LIBS src/core/libraries/system/commondialog.cpp
@@ -468,46 +445,12 @@ set(SYSTEM_LIBS src/core/libraries/system/commondialog.cpp
                 src/core/libraries/rtc/rtc.cpp
                 src/core/libraries/rtc/rtc.h
                 src/core/libraries/rtc/rtc_error.h
-                src/core/libraries/rudp/rudp.cpp
-                src/core/libraries/rudp/rudp.h
                 src/core/libraries/disc_map/disc_map.cpp
                 src/core/libraries/disc_map/disc_map.h
                 src/core/libraries/disc_map/disc_map_codes.h
-                src/core/libraries/ngs2/ngs2.cpp
-                src/core/libraries/ngs2/ngs2.h
-                src/core/libraries/ngs2/ngs2_error.h
-                src/core/libraries/ngs2/ngs2_impl.cpp
-                src/core/libraries/ngs2/ngs2_impl.h
-                src/core/libraries/ngs2/ngs2_custom.cpp
-                src/core/libraries/ngs2/ngs2_custom.h
-                src/core/libraries/ngs2/ngs2_reverb.cpp
-                src/core/libraries/ngs2/ngs2_reverb.h
-                src/core/libraries/ngs2/ngs2_geom.cpp
-                src/core/libraries/ngs2/ngs2_geom.h
-                src/core/libraries/ngs2/ngs2_pan.cpp
-                src/core/libraries/ngs2/ngs2_pan.h
-                src/core/libraries/ngs2/ngs2_report.cpp
-                src/core/libraries/ngs2/ngs2_report.h
-                src/core/libraries/ngs2/ngs2_eq.cpp
-                src/core/libraries/ngs2/ngs2_eq.h
-                src/core/libraries/ngs2/ngs2_mastering.cpp
-                src/core/libraries/ngs2/ngs2_mastering.h
-                src/core/libraries/ngs2/ngs2_sampler.cpp
-                src/core/libraries/ngs2/ngs2_sampler.h
-                src/core/libraries/ngs2/ngs2_submixer.cpp
-                src/core/libraries/ngs2/ngs2_submixer.h
                 src/core/libraries/ajm/ajm_error.h
-                src/core/libraries/audio3d/audio3d.cpp
-                src/core/libraries/audio3d/audio3d.h
-                src/core/libraries/audio3d/audio3d_error.h
                 src/core/libraries/game_live_streaming/gamelivestreaming.cpp
                 src/core/libraries/game_live_streaming/gamelivestreaming.h
-                src/core/libraries/remote_play/remoteplay.cpp
-                src/core/libraries/remote_play/remoteplay.h
-                src/core/libraries/share_play/shareplay.cpp
-                src/core/libraries/share_play/shareplay.h
-                src/core/libraries/razor_cpu/razor_cpu.cpp
-                src/core/libraries/razor_cpu/razor_cpu.h
                 src/core/libraries/mouse/mouse.cpp
                 src/core/libraries/mouse/mouse.h
                 src/core/libraries/mouse/mouse_error.h
@@ -515,23 +458,6 @@ set(SYSTEM_LIBS src/core/libraries/system/commondialog.cpp
                 src/core/libraries/keyboard/keyboard.h
                 src/core/libraries/mouse/sdl_mouse.cpp
                 src/core/libraries/mouse/sdl_mouse.h
-                src/core/libraries/web_browser_dialog/webbrowserdialog.cpp
-                src/core/libraries/web_browser_dialog/webbrowserdialog.h
-                src/core/libraries/font/font.cpp
-                src/core/libraries/font/font.h
-                src/core/libraries/font/font_internal.cpp
-                src/core/libraries/font/font_internal.h
-                src/core/libraries/font/fontft.cpp
-                src/core/libraries/font/fontft.h
-                src/core/libraries/font/fontft_internal.cpp
-                src/core/libraries/font/fontft_internal.h
-                src/core/libraries/font/font_error.h
-                src/core/libraries/content_export/content_export.cpp
-                src/core/libraries/content_export/content_export.h
-                src/core/libraries/content_export/content_export_error.h
-                src/core/libraries/video_recording/video_recording.cpp
-                src/core/libraries/video_recording/video_recording.h
-                src/core/libraries/video_recording/video_recording_error.h
                 src/core/libraries/invitation_dialog/invitation_dialog.cpp
                 src/core/libraries/invitation_dialog/invitation_dialog.h
                 src/core/libraries/invitation_dialog/invitation_dialog_ui.cpp
@@ -585,21 +511,12 @@ set(PAD_LIB src/core/libraries/pad/pad.cpp
 )
 
 set(SYSTEM_GESTURE_LIB
-            src/core/libraries/system_gesture/system_gesture.cpp
-            src/core/libraries/system_gesture/system_gesture.h
 )
 
-set(PNG_LIB src/core/libraries/libpng/pngdec.cpp
-            src/core/libraries/libpng/pngdec.h
-            src/core/libraries/libpng/pngdec_error.h
-            src/core/libraries/libpng/pngenc.cpp
-            src/core/libraries/libpng/pngenc.h
-            src/core/libraries/libpng/pngenc_error.h
+set(PNG_LIB
 )
 
-set(JPEG_LIB src/core/libraries/jpeg/jpeg_error.h
-             src/core/libraries/jpeg/jpegenc.cpp
-             src/core/libraries/jpeg/jpegenc.h
+set(JPEG_LIB
 )
 
 set(PLAYGO_LIB src/core/libraries/playgo/playgo.cpp
@@ -609,9 +526,7 @@ set(PLAYGO_LIB src/core/libraries/playgo/playgo.cpp
                src/core/libraries/playgo/playgo_types.h
 )
 
-set(RANDOM_LIB src/core/libraries/random/random.cpp
-               src/core/libraries/random/random.h
-               src/core/libraries/random/random_error.h
+set(RANDOM_LIB
 )
 
 set(USBD_LIB src/core/libraries/usbd/usbd.cpp
@@ -716,49 +631,19 @@ set(NP_LIBS src/core/libraries/np/np_error.h
             src/core/libraries/np/np_utility/np_utility_ctx.h
 )
 
-set(ZLIB_LIB src/core/libraries/zlib/zlib.cpp
-             src/core/libraries/zlib/zlib_sce.h
-             src/core/libraries/zlib/zlib_error.h
+set(ZLIB_LIB
 )
 
-set(VR_LIBS  src/core/libraries/hmd/hmd.cpp
-             src/core/libraries/hmd/hmd_reprojection.cpp
-             src/core/libraries/hmd/hmd_distortion.cpp
-             src/core/libraries/hmd/hmd.h
-             src/core/libraries/hmd/hmd_setup_dialog.cpp
-             src/core/libraries/hmd/hmd_setup_dialog.h
-             src/core/libraries/vr_tracker/vr_tracker.cpp
-             src/core/libraries/vr_tracker/vr_tracker.h
+set(VR_LIBS
 )
 
-set(MISC_LIBS  src/core/libraries/screenshot/screenshot.cpp
-               src/core/libraries/screenshot/screenshot.h
-               src/core/libraries/move/move.cpp
-               src/core/libraries/move/move.h
-               src/core/libraries/move/move_error.h
-               src/core/libraries/ulobjmgr/ulobjmgr.cpp
-               src/core/libraries/ulobjmgr/ulobjmgr.h
-               src/core/libraries/signin_dialog/signindialog.cpp
-               src/core/libraries/signin_dialog/signindialog.h
+set(MISC_LIBS
 )
 
-set(CAMERA_LIBS  src/core/libraries/camera/camera.cpp
-                 src/core/libraries/camera/camera.h
-                 src/core/libraries/camera/camera_helpers.h
-                 src/core/libraries/camera/camera_helpers.cpp
-                 src/core/libraries/camera/camera_audio.cpp
-                 src/core/libraries/camera/camera_calibration.cpp
-                 src/core/libraries/camera/camera_config.cpp
-                 src/core/libraries/camera/camera_config_types.h
-                 src/core/libraries/camera/camera_device.cpp
-                 src/core/libraries/camera/camera_error.h
+set(CAMERA_LIBS
 )
 
-set(COMPANION_LIBS  src/core/libraries/companion/companion_httpd.cpp
-                    src/core/libraries/companion/companion_httpd.h
-                    src/core/libraries/companion/companion_util.cpp
-                    src/core/libraries/companion/companion_util.h
-                    src/core/libraries/companion/companion_error.h
+set(COMPANION_LIBS
 )
 set(DEV_TOOLS src/core/devtools/layer.cpp
               src/core/devtools/layer.h

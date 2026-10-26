@@ -8,19 +8,10 @@
 #include "core/libraries/app_content/app_content.h"
 #include "core/libraries/audio/audioin.h"
 #include "core/libraries/audio/audioout.h"
-#include "core/libraries/audio3d/audio3d.h"
-#include "core/libraries/audio3d/audio3d_openal.h"
-#include "core/libraries/avplayer/avplayer.h"
-#include "core/libraries/camera/camera.h"
-#include "core/libraries/companion/companion_httpd.h"
-#include "core/libraries/companion/companion_util.h"
-#include "core/libraries/content_export/content_export.h"
 #include "core/libraries/disc_map/disc_map.h"
 #include "core/libraries/fiber/fiber.h"
 #include "core/libraries/game_live_streaming/gamelivestreaming.h"
 #include "core/libraries/gnmdriver/gnmdriver.h"
-#include "core/libraries/hmd/hmd.h"
-#include "core/libraries/hmd/hmd_setup_dialog.h"
 #include "core/libraries/ime/error_dialog.h"
 #include "core/libraries/ime/ime.h"
 #include "core/libraries/ime/ime_dialog.h"
@@ -30,7 +21,6 @@
 #include "core/libraries/libc_internal/libc_internal.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/mouse/mouse.h"
-#include "core/libraries/move/move.h"
 #include "core/libraries/network/http.h"
 #include "core/libraries/network/http2.h"
 #include "core/libraries/network/net.h"
@@ -56,31 +46,18 @@
 #include "core/libraries/pad/pad.h"
 #include "core/libraries/playgo/playgo.h"
 #include "core/libraries/playgo/playgo_dialog.h"
-#include "core/libraries/random/random.h"
-#include "core/libraries/razor_cpu/razor_cpu.h"
-#include "core/libraries/remote_play/remoteplay.h"
-#include "core/libraries/rudp/rudp.h"
 #include "core/libraries/save_data/dialog/savedatadialog.h"
 #include "core/libraries/save_data/savedata.h"
-#include "core/libraries/screenshot/screenshot.h"
-#include "core/libraries/share_play/shareplay.h"
-#include "core/libraries/signin_dialog/signindialog.h"
 #include "core/libraries/sysmodule/sysmodule.h"
 #include "core/libraries/system/commondialog.h"
 #include "core/libraries/system/msgdialog.h"
 #include "core/libraries/system/systemservice.h"
 #include "core/libraries/system/userservice.h"
-#include "core/libraries/ulobjmgr/ulobjmgr.h"
 #include "core/libraries/usbd/usbd.h"
-#include "core/libraries/video_recording/video_recording.h"
 #include "core/libraries/videodec/vdecsw.h"
 #include "core/libraries/videodec/videodec.h"
 #include "core/libraries/videodec/videodec2.h"
 #include "core/libraries/videoout/video_out.h"
-#include "core/libraries/voice/voice.h"
-#include "core/libraries/vr_tracker/vr_tracker.h"
-#include "core/libraries/web_browser_dialog/webbrowserdialog.h"
-#include "core/libraries/zlib/zlib_sce.h"
 #include "emulator.h"
 
 #include <array>
@@ -98,14 +75,6 @@ void LinkSymbolImpl(Core::Loader::SymbolsResolver* sym, char const* nid, char co
 }
 
 namespace Libraries {
-
-static void RegisterAudio3d(Core::Loader::SymbolsResolver* sym) {
-    if (EmulatorSettings.GetAudioBackend() == AudioBackend::OpenAL) {
-        Libraries::Audio3dOpenAL::RegisterLib(sym);
-    } else {
-        Libraries::Audio3d::RegisterLib(sym);
-    }
-}
 
 void InitHLELibs(Core::Loader::SymbolsResolver* sym) {
     LOG_INFO(Lib_Kernel, "Initializing HLE libraries");
@@ -127,7 +96,6 @@ void InitHLELibs(Core::Loader::SymbolsResolver* sym) {
             {"libSceMsgDialog.sprx", Libraries::MsgDialog::RegisterLib},
             {"libSceAudioOut.sprx", Libraries::AudioOut::RegisterLib},
             {"libSceAudioIn.sprx", Libraries::AudioIn::RegisterLib},
-            {"libSceAudio3d.sprx", RegisterAudio3d},
             {"libSceHttp.sprx", Libraries::Http::RegisterLib},
             {"libSceHttp2.sprx", Libraries::Http2::RegisterLib},
             {"libSceNet.sprx", Libraries::Net::RegisterLib},
@@ -151,11 +119,9 @@ void InitHLELibs(Core::Loader::SymbolsResolver* sym) {
             {"libSceNpParty.sprx", Libraries::Np::NpParty::RegisterLib},
             {"libSceNpPartner001.sprx", Libraries::Np::NpPartner::RegisterLib},
             {"libSceNpTus.sprx", Libraries::Np::NpTus::RegisterLib},
-            {"libSceScreenShot.sprx", Libraries::ScreenShot::RegisterLib},
             {"libSceAppContent.sprx", Libraries::AppContent::RegisterLib},
             {"libScePlayGo.sprx", Libraries::PlayGo::RegisterLib},
             {"libScePlayGoDialog.sprx", Libraries::PlayGo::Dialog::RegisterLib},
-            {"libSceRandom.sprx", Libraries::Random::RegisterLib},
             {"libSceUsbd.sprx", Libraries::Usbd::RegisterLib},
             {"libSceAjm.sprx", Libraries::Ajm::RegisterLib},
             {"libSceErrorDialog.sprx", Libraries::ErrorDialog::RegisterLib},
@@ -165,26 +131,9 @@ void InitHLELibs(Core::Loader::SymbolsResolver* sym) {
             {"libSceVideodec2.sprx", Libraries::Videodec2::RegisterLib},
             {"libSceIme.sprx", Libraries::Ime::RegisterLib},
             {"libSceGameLiveStreaming.sprx", Libraries::GameLiveStreaming::RegisterLib},
-            {"libSceSharePlay.sprx", Libraries::SharePlay::RegisterLib},
-            {"libSceRemoteplay.sprx", Libraries::Remoteplay::RegisterLib},
-            {"libSceRazorCpu.sprx", Libraries::RazorCpu::RegisterLib},
-            {"libSceMove.sprx", Libraries::Move::RegisterLib},
             {"libSceMouse.sprx", Libraries::Mouse::RegisterLib},
             {"libSceKeyboard.sprx", Libraries::Keyboard::RegisterLib},
-            {"libSceWebBrowserDialog.sprx", Libraries::WebBrowserDialog::RegisterLib},
-            {"libSceZlib.sprx", Libraries::Zlib::RegisterLib},
-            {"libSceHmd.sprx", Libraries::Hmd::RegisterLib},
-            {"libSceHmdSetupDialog.sprx", Libraries::HmdSetupDialog::RegisterLib},
             {"libSceDiscMap.sprx", Libraries::DiscMap::RegisterLib},
-            {"ulobjmgr.sprx", Libraries::Ulobjmgr::RegisterLib},
-            {"libSceSigninDialog.sprx", Libraries::SigninDialog::RegisterLib},
-            {"libSceCamera.sprx", Libraries::Camera::RegisterLib},
-            {"libSceCompanionHttpd.sprx", Libraries::CompanionHttpd::RegisterLib},
-            {"libSceCompanionUtil.sprx", Libraries::CompanionUtil::RegisterLib},
-            {"libSceVoice.sprx", Libraries::Voice::RegisterLib},
-            {"libSceVrTracker.sprx", Libraries::VrTracker::RegisterLib},
-            {"libSceContentExport.sprx", Libraries::ContentExport::RegisterLib},
-            {"libSceVideoRecording.sprx", Libraries::VideoRecording::RegisterLib},
             {"libSceInvitationDialog.sprx", Libraries::InvitationDialog::RegisterLib},
             {"libSceNpUtility.sprx", Libraries::Np::NpUtility::RegisterLib},
 #ifdef ARCH_X86_64

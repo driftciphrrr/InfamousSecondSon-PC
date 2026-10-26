@@ -11,11 +11,11 @@
 #include "render/amdgpu/tiling.h"
 #include "render/buffer_cache/buffer.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 struct Runtime;
 }
 
-namespace VideoCore {
+namespace Render {
 
 struct ImageInfo;
 struct Image;
@@ -42,27 +42,27 @@ class TileManager {
     };
 
 public:
-    explicit TileManager(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
-                         Vulkan::Runtime& runtime, StreamBuffer& stream_buffer);
+    explicit TileManager(const Render::Vk::Instance& instance, Render::Vk::Scheduler& scheduler,
+                         Render::Vk::Runtime& runtime, StreamBuffer& stream_buffer);
     ~TileManager();
 
     void TileImage(Image& in_image, std::span<vk::BufferImageCopy> buffer_copies,
-                   const VideoCore::Buffer* out_buffer, u64 out_offset);
+                   const Render::Buffer* out_buffer, u64 out_offset);
 
-    std::pair<const Buffer*, u64> DetileImage(const VideoCore::Buffer* in_buffer, u64 in_offset,
+    std::pair<const Buffer*, u64> DetileImage(const Render::Buffer* in_buffer, u64 in_offset,
                                               const ImageInfo& info);
 
 private:
     vk::Pipeline GetTilingPipeline(const ImageInfo& info, bool is_tiler);
 
 private:
-    const Vulkan::Instance& instance;
-    Vulkan::Scheduler& scheduler;
-    Vulkan::Runtime& runtime;
+    const Render::Vk::Instance& instance;
+    Render::Vk::Scheduler& scheduler;
+    Render::Vk::Runtime& runtime;
     StreamBuffer& stream_buffer;
     vk::UniqueDescriptorSetLayout desc_layout;
     vk::UniquePipelineLayout pl_layout;
     std::unordered_map<TilingKey, vk::UniquePipeline, TilingKey::Hash> tiling_pipelines;
 };
 
-} // namespace VideoCore
+} // namespace Render

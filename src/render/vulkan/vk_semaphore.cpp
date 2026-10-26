@@ -7,7 +7,7 @@
 
 #include "common/assert.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 constexpr u64 WAIT_TIMEOUT = std::numeric_limits<u64>::max();
 
@@ -79,4 +79,4 @@ void Semaphore::Wait(u64 tick) {
     Refresh();
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

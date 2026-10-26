@@ -11,7 +11,7 @@
 #include "common/types.h"
 #include "render/vulkan/vk_common.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 class Instance;
 class Semaphore;
@@ -89,4 +89,4 @@ private:
     tsl::robin_map<u64, DescSetBatch> descriptor_sets;
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk

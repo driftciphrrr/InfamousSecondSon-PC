@@ -29,7 +29,7 @@
 #include "core/file_format/psf.h"
 #include "memory_patcher.h"
 
-namespace VideoCore {
+namespace Render {
 void PS4_SYSV_ABI ParticleArenaDiscardHook(); // buffer_cache.cpp
 }
 
@@ -544,7 +544,7 @@ void ApplyParticleLateRead() {
     // 0x29cc89: jmp cave; then at 0x29cc8e: push rdi; push rsi; movabs rax, hook; call rax;
     // pop rsi; pop rdi -> 0x29cc9e = call 0x3ee7d0 (the arena refill). The stack stays aligned
     // as at the original call (two pushes), and the hook keeps the callee-saved registers.
-    const u64 hook = reinterpret_cast<u64>(&VideoCore::ParticleArenaDiscardHook);
+    const u64 hook = reinterpret_cast<u64>(&Render::ParticleArenaDiscardHook);
     std::vector<u8> jump = {0xe9, 0xd2, 0x14, 0x15, 0x00, 0x57, 0x56, 0x48, 0xb8};
     for (int i = 0; i < 8; ++i) {
         jump.push_back(static_cast<u8>(hook >> (8 * i)));

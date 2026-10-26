@@ -32,7 +32,7 @@ namespace tracy {
 class VkCtxScope;
 }
 
-namespace Vulkan {
+namespace Render::Vk {
 
 class Instance;
 
@@ -832,4 +832,4 @@ private:
     u64 recorder_report_frame{};
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk

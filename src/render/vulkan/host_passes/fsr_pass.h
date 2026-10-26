@@ -7,7 +7,7 @@
 #include "render/vulkan/vk_common.h"
 #include "render/texture_cache/image.h"
 
-namespace Vulkan::HostPasses {
+namespace Render::Vk::HostPasses {
 
 class FsrPass {
 public:
@@ -27,10 +27,10 @@ private:
         u8 id{};
         bool dirty{true};
 
-        VideoCore::UniqueImage intermediary_image;
+        Render::UniqueImage intermediary_image;
         vk::UniqueImageView intermediary_image_view;
 
-        VideoCore::UniqueImage output_image;
+        Render::UniqueImage output_image;
         vk::UniqueImageView output_image_view;
     };
 
@@ -53,4 +53,4 @@ private:
     std::vector<Img> available_imgs;
 };
 
-} // namespace Vulkan::HostPasses
+} // namespace Render::Vk::HostPasses

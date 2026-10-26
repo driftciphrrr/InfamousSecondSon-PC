@@ -9,7 +9,7 @@
 #include "render/vulkan/vk_resource_pool.h"
 #include "render/vulkan/vk_semaphore.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 ResourcePool::ResourcePool(Semaphore* work_semaphore_, std::size_t grow_step_)
     : work_semaphore{work_semaphore_}, grow_step{grow_step_} {}
@@ -191,4 +191,4 @@ void DescriptorHeap::CreateDescriptorPool() {
     curr_pool = pool;
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

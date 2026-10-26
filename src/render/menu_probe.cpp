@@ -9,7 +9,7 @@
 #include "common/logging/log.h"
 #include "render/menu_probe.h"
 
-namespace VideoCore::MenuProbe {
+namespace Render::MenuProbe {
 
 namespace {
 
@@ -190,4 +190,4 @@ std::optional<Layout> Latest() {
     return g_layout;
 }
 
-} // namespace VideoCore::MenuProbe
+} // namespace Render::MenuProbe

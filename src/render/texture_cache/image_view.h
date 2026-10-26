@@ -17,12 +17,12 @@ namespace Shader {
 struct ImageResource;
 }
 
-namespace Vulkan {
+namespace Render::Vk {
 class Instance;
 class Scheduler;
-} // namespace Vulkan
+} // namespace Render::Vk
 
-namespace VideoCore {
+namespace Render {
 
 struct ImageViewInfo {
     ImageViewInfo() = default;
@@ -44,7 +44,7 @@ struct ImageViewInfo {
 struct Image;
 
 struct ImageView {
-    ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info, const Image& image);
+    ImageView(const Render::Vk::Instance& instance, const ImageViewInfo& info, const Image& image);
     ~ImageView();
 
     ImageView(const ImageView&) = delete;
@@ -57,4 +57,4 @@ struct ImageView {
     vk::UniqueImageView image_view;
 };
 
-} // namespace VideoCore
+} // namespace Render

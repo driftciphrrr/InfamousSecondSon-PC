@@ -176,7 +176,7 @@ void DebugStateImpl::PushRegsDump(uintptr_t base_addr, uintptr_t header_addr,
             if (stage->address) {
                 const auto params = AmdGpu::GetParams(*stage);
                 (*dump)->stages[i] = PipelineShaderProgramDump{
-                    .name = Vulkan::PipelineCache::GetShaderName(Shader::StageFromIndex(i),
+                    .name = Render::Vk::PipelineCache::GetShaderName(Shader::StageFromIndex(i),
                                                                  params.hash),
                     .hash = params.hash,
                     .user_data = *stage,
@@ -202,7 +202,7 @@ void DebugStateImpl::PushRegsDumpCompute(uintptr_t base_addr, uintptr_t header_a
 
     const auto params = AmdGpu::GetParams(cs);
     (*dump)->cs_data = PipelineComputerProgramDump{
-        .name = Vulkan::PipelineCache::GetShaderName(Shader::HwStage::Compute, params.hash),
+        .name = Render::Vk::PipelineCache::GetShaderName(Shader::HwStage::Compute, params.hash),
         .hash = params.hash,
         .cs_program = cs,
         .code = std::vector<u32>{params.code.begin(), params.code.end()},

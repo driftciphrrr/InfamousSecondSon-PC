@@ -15,17 +15,17 @@
 #include "render/buffer_cache/access_tracker.h"
 #include "render/vulkan/vk_common.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 class Instance;
 class Scheduler;
-} // namespace Vulkan
+} // namespace Render::Vk
 
 VK_DEFINE_HANDLE(VmaAllocation)
 VK_DEFINE_HANDLE(VmaAllocator)
 
 struct VmaAllocationInfo;
 
-namespace VideoCore {
+namespace Render {
 
 /// Hints and requirements for the backing memory type of a commit
 enum class MemoryType : u8 {
@@ -82,7 +82,7 @@ struct UniqueBuffer {
 };
 
 struct Buffer {
-    explicit Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
+    explicit Buffer(const Render::Vk::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
                     MemoryType mem_type, std::string_view debug_name = "");
 
     Buffer& operator=(const Buffer&) = delete;
@@ -133,7 +133,7 @@ struct Buffer {
 };
 
 struct StreamBuffer : public Buffer {
-    explicit StreamBuffer(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
+    explicit StreamBuffer(const Render::Vk::Instance& instance, Render::Vk::Scheduler& scheduler,
                           MemoryType mem_type, u64 size_bytes);
 
     /// Reserves a region of memory from the stream buffer. Must be followed by Commit().
@@ -179,7 +179,7 @@ private:
     bool WaitPendingOperations(u64 requested_upper_bound, bool allow_wait);
 
 private:
-    Vulkan::Scheduler& scheduler;
+    Render::Vk::Scheduler& scheduler;
     vk::DeviceSize non_coherent_atom_size{};
     u64 offset{};
     u64 mapped_size{};
@@ -192,4 +192,4 @@ private:
     u64 wait_bound{};
 };
 
-} // namespace VideoCore
+} // namespace Render

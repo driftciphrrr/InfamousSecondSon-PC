@@ -12,7 +12,7 @@
 #include "render/host_shaders/ms_image_blit_frag.h"
 #include "render/host_shaders/ms_image_blit_msaa_frag.h"
 
-namespace VideoCore {
+namespace Render {
 
 static vk::SampleCountFlagBits ToSampleCount(u32 num_samples) {
     switch (num_samples) {
@@ -31,7 +31,7 @@ static vk::SampleCountFlagBits ToSampleCount(u32 num_samples) {
     }
 }
 
-BlitHelper::BlitHelper(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_)
+BlitHelper::BlitHelper(const Render::Vk::Instance& instance_, Render::Vk::Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_} {
     CreateShaders();
     CreatePipelineLayouts();
@@ -90,7 +90,7 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
         device.destroyImageView(depth_view);
     });
 
-    Vulkan::RenderState state{};
+    Render::Vk::RenderState state{};
     state.width = width;
     state.height = height;
     state.num_layers = 1;
@@ -191,7 +191,7 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
         device.destroyImageView(dst_view);
     });
 
-    Vulkan::RenderState state{};
+    Render::Vk::RenderState state{};
     state.width = width;
     state.height = height;
     state.num_layers = 1;
@@ -250,10 +250,10 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
 
 void BlitHelper::CreateShaders() {
     const auto device = instance.GetDevice();
-    fs_tri_vertex = Vulkan::CompileSPV(FS_TRI_VERT, device);
-    color_to_ms_depth_frag = Vulkan::CompileSPV(COLOR_TO_MS_DEPTH_FRAG, device);
-    src_msaa_copy_frag = Vulkan::CompileSPV(MS_IMAGE_BLIT_MSAA_FRAG, device);
-    src_non_msaa_copy_frag = Vulkan::CompileSPV(MS_IMAGE_BLIT_FRAG, device);
+    fs_tri_vertex = Render::Vk::CompileSPV(FS_TRI_VERT, device);
+    color_to_ms_depth_frag = Render::Vk::CompileSPV(COLOR_TO_MS_DEPTH_FRAG, device);
+    src_msaa_copy_frag = Render::Vk::CompileSPV(MS_IMAGE_BLIT_MSAA_FRAG, device);
+    src_non_msaa_copy_frag = Render::Vk::CompileSPV(MS_IMAGE_BLIT_FRAG, device);
 }
 
 void BlitHelper::CreatePipelineLayouts() {
@@ -282,7 +282,7 @@ void BlitHelper::CreatePipelineLayouts() {
         instance.GetDevice().createPipelineLayoutUnique(layout_info);
     ASSERT_MSG(layout_result == vk::Result::eSuccess,
                "Failed to create graphics pipeline layout: {}", vk::to_string(layout_result));
-    Vulkan::SetObjectName(instance.GetDevice(), *pipeline_layout, "Single texture pipeline layout");
+    Render::Vk::SetObjectName(instance.GetDevice(), *pipeline_layout, "Single texture pipeline layout");
     single_texture_pl_layout = std::move(pipeline_layout);
 }
 
@@ -348,7 +348,7 @@ void BlitHelper::CreateColorToMSDepthPipeline(const MsPipelineKey& key) {
         instance.GetDevice().createGraphicsPipelineUnique(VK_NULL_HANDLE, pipeline_info);
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));
-    Vulkan::SetObjectName(instance.GetDevice(), *pipeline, "Color to MS Depth {}", key.num_samples);
+    Render::Vk::SetObjectName(instance.GetDevice(), *pipeline, "Color to MS Depth {}", key.num_samples);
 
     color_to_ms_depth_pl.emplace_back(key, std::move(pipeline));
 }
@@ -426,10 +426,10 @@ void BlitHelper::CreateMsCopyPipeline(const MsPipelineKey& key) {
         instance.GetDevice().createGraphicsPipelineUnique(VK_NULL_HANDLE, pipeline_info);
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));
-    Vulkan::SetObjectName(instance.GetDevice(), *pipeline, "Non MS Image to MS Image {}",
+    Render::Vk::SetObjectName(instance.GetDevice(), *pipeline, "Non MS Image to MS Image {}",
                           key.num_samples);
 
     ms_image_copy_pl.emplace_back(key, std::move(pipeline));
 }
 
-} // namespace VideoCore
+} // namespace Render

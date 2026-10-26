@@ -348,7 +348,7 @@ void Draw() {
     auto& st = g_state;
     const float dt = std::min(ImGui::GetIO().DeltaTime, 0.1f);
     const bool movie_open = g_movies_open.load(std::memory_order_acquire) > 0;
-    const bool paused = VideoCore::GameMenu::pause_mode.load(std::memory_order_relaxed);
+    const bool paused = Render::GameMenu::pause_mode.load(std::memory_order_relaxed);
     const bool held = g_key_held.load(std::memory_order_relaxed);
     Mailbox* const mb = g_mailbox.load(std::memory_order_acquire);
     const u64 playing = mb ? reinterpret_cast<volatile u64&>(mb->playing) : 0;

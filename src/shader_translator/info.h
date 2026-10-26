@@ -38,9 +38,9 @@ enum class Qualifier : u8 {
 
 /// Which copy of an Info's per-draw fields (user data, flattened user data, program base) the
 /// calling thread works with. The GPU command thread looks pipelines up ahead of the draw
-/// recording thread when the front lookup is on (see Vulkan::Rasterizer::front_lookup), and
+/// recording thread when the front lookup is on (see Render::Vk::Rasterizer::front_lookup), and
 /// each fills in the fields for its own draw: it uses copy 1, every other thread copy 0. Draw
-/// workers (Vulkan::Rasterizer, draw_workers) use the copies from FirstWorkerDrawFields on.
+/// workers (Render::Vk::Rasterizer, draw_workers) use the copies from FirstWorkerDrawFields on.
 inline thread_local u32 t_draw_fields = 0;
 constexpr u32 MaxDrawWorkers = 3;
 constexpr u32 FirstWorkerDrawFields = 2;

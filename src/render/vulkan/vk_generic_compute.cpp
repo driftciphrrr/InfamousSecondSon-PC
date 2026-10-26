@@ -41,7 +41,7 @@
 #include "render/vulkan/vk_pipeline_serialization.h"
 #include "render/vulkan/vk_shader_util.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 namespace {
 
@@ -715,4 +715,4 @@ std::optional<PipelineCache::Result> PipelineCache::GetGenericCompute(
     return Result{&info, generic.module, generic.key.value};
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

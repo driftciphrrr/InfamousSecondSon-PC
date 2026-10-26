@@ -12,7 +12,7 @@
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_swapchain.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
     .format = vk::Format::eA2B10G10R10UnormPack32,
@@ -405,4 +405,4 @@ void Swapchain::SetupImages() {
     }
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

@@ -130,15 +130,15 @@ inline void StartTestScript(GameController* controller) {
                 controller->Axis(x_axis, 128, false);
                 controller->Axis(y_axis, 128, false);
             } else if (step.command == "trace") {
-                VideoCore::RequestScreenshot(VideoCore::ScreenshotRequest::GameOnly);
-                VideoCore::FrameTrace::Request();
+                Render::RequestScreenshot(Render::ScreenshotRequest::GameOnly);
+                Render::FrameTrace::Request();
             } else if (step.command == "shot") {
-                VideoCore::RequestScreenshot(VideoCore::ScreenshotRequest::GameOnly);
+                Render::RequestScreenshot(Render::ScreenshotRequest::GameOnly);
             } else if (step.command == "fullshot") {
                 // The presented picture (with DLSS upscaling the game's own buffer holds the HUD).
-                VideoCore::RequestScreenshot(VideoCore::ScreenshotRequest::WithOverlays);
+                Render::RequestScreenshot(Render::ScreenshotRequest::WithOverlays);
             } else if (step.command == "burst") {
-                VideoCore::RequestScreenshotBurst(static_cast<u32>(arg_ms(step, 0, 8)));
+                Render::RequestScreenshotBurst(static_cast<u32>(arg_ms(step, 0, 8)));
             } else if (step.command == "quit") {
                 LOG_INFO(Input, "Test script: quitting");
                 std::quick_exit(0);

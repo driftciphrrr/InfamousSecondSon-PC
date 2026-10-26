@@ -8,7 +8,7 @@
 
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
 
-namespace Vulkan {
+namespace Render::Vk {
 
 static constexpr u64 COPY_SHADER_HASH = 0xfefebf9f;
 
@@ -112,4 +112,4 @@ bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,
     }
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

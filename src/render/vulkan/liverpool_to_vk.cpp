@@ -11,7 +11,7 @@
 #define INVALID_NUMBER_FORMAT_COMBO                                                                \
     LOG_ERROR(Render_Vulkan, "Unsupported number type {} for format {}", number_type, format);
 
-namespace Vulkan::LiverpoolToVK {
+namespace Render::Vk::LiverpoolToVK {
 
 using DepthBuffer = AmdGpu::DepthBuffer;
 
@@ -1165,4 +1165,4 @@ vk::SampleCountFlagBits NumSamples(u32 num_samples, vk::SampleCountFlags support
     return flags;
 }
 
-} // namespace Vulkan::LiverpoolToVK
+} // namespace Render::Vk::LiverpoolToVK

@@ -19,7 +19,7 @@ struct Info;
 struct PushData;
 } // namespace Shader
 
-namespace Vulkan {
+namespace Render::Vk {
 
 static constexpr auto AllGraphicsStageBits =
     vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eTessellationControl |
@@ -136,4 +136,4 @@ protected:
     bool is_compute;
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk

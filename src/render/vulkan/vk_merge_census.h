@@ -25,7 +25,7 @@
 #include "common/types.h"
 #include "render/vulkan/vk_common.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 class MergeCensus {
 public:
@@ -271,4 +271,4 @@ private:
     tsl::robin_map<u64, u64> vs_mergeable;
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk

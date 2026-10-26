@@ -10,17 +10,17 @@
 #include "common/types.h"
 #include "render/buffer_cache/buffer.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 class Instance;
 class Scheduler;
 
 struct StagingBufferRef {
-    VideoCore::Buffer* buffer{};
+    Render::Buffer* buffer{};
     u64 offset{};
     u64 size{};
     u8* mapped{};
-    VideoCore::MemoryType type{};
+    Render::MemoryType type{};
 
     void Flush() const noexcept {
         buffer->Flush(offset, size);
@@ -40,7 +40,7 @@ public:
     StagingBufferPool& operator=(const StagingBufferPool&) = delete;
 
     /// Requests size bytes of memory of the given type.
-    [[nodiscard]] StagingBufferRef Request(u64 size, VideoCore::MemoryType type, u64 alignment = 0,
+    [[nodiscard]] StagingBufferRef Request(u64 size, Render::MemoryType type, u64 alignment = 0,
                                            bool deferred = false, bool unsynchronized = false);
 
     /// Releases a deferred allocation. It becomes reusable once the current tick completes.
@@ -51,7 +51,7 @@ public:
 
 private:
     struct Block {
-        std::unique_ptr<VideoCore::StreamBuffer> buffer;
+        std::unique_ptr<Render::StreamBuffer> buffer;
         u64 last_used_frame;
     };
 
@@ -61,7 +61,7 @@ private:
     };
 
     struct LargeBuffer {
-        std::unique_ptr<VideoCore::Buffer> buffer;
+        std::unique_ptr<Render::Buffer> buffer;
         u64 tick;
         u64 last_used_frame;
         bool held;
@@ -70,8 +70,8 @@ private:
     static constexpr size_t NUM_TYPES = 3;
 
     StagingBufferRef RequestFromRing(Ring& ring, u64 size, u64 alignment,
-                                     VideoCore::MemoryType type, bool unsynchronized);
-    StagingBufferRef RequestLarge(u64 size, VideoCore::MemoryType type, bool deferred,
+                                     Render::MemoryType type, bool unsynchronized);
+    StagingBufferRef RequestLarge(u64 size, Render::MemoryType type, bool deferred,
                                   bool unsynchronized);
 
     void TrimRing(Ring& ring);
@@ -87,4 +87,4 @@ private:
     u64 frame = 0;
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk

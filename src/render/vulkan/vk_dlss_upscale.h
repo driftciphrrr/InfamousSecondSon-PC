@@ -20,11 +20,11 @@
 #include "render/vulkan/vk_dlss.h"
 #include "render/texture_cache/image.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 class Instance;
 }
 
-namespace Vulkan::Dlss {
+namespace Render::Vk::Dlss {
 
 /// What the presenter records at the flip.
 struct CompositeJob {
@@ -77,7 +77,7 @@ public:
 
 private:
     struct Target {
-        VideoCore::UniqueImage image;
+        Render::UniqueImage image;
         vk::UniqueImageView view;
     };
     void Resize(vk::Extent2D size);
@@ -104,4 +104,4 @@ private:
 /// The one upscaler (made on first use; null when DLSS doesn't upscale).
 Upscaler* GetUpscaler(const Instance& instance);
 
-} // namespace Vulkan::Dlss
+} // namespace Render::Vk::Dlss

@@ -8,7 +8,7 @@
 #include "common/types.h"
 #include "render/vulkan/vk_common.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 /**
  * @brief Creates a vulkan shader module from SPIR-V bytecode.
@@ -17,4 +17,4 @@ namespace Vulkan {
  */
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device);
 
-} // namespace Vulkan
+} // namespace Render::Vk

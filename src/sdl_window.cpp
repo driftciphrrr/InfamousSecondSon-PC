@@ -331,19 +331,19 @@ void WindowSDL::WaitEvent() {
 
     // The button icons follow the device used last: keyboard and mouse icons, or the game's own
     // PlayStation glyphs once a controller is used (TexReplace).
-    if (VideoCore::TexReplace::AutoSwitch()) [[unlikely]] {
+    if (Render::TexReplace::AutoSwitch()) [[unlikely]] {
         switch (event.type) {
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            VideoCore::TexReplace::NoteInputDevice(false);
+            Render::TexReplace::NoteInputDevice(false);
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-            VideoCore::TexReplace::NoteInputDevice(true);
+            Render::TexReplace::NoteInputDevice(true);
             break;
         case SDL_EVENT_GAMEPAD_AXIS_MOTION:
             // Firm pushes only: a drifting stick mustn't bring the glyphs back on every key.
             if (event.gaxis.value > 26000 || event.gaxis.value < -26000) {
-                VideoCore::TexReplace::NoteInputDevice(true);
+                Render::TexReplace::NoteInputDevice(true);
             }
             break;
         default:
@@ -391,7 +391,7 @@ void WindowSDL::WaitEvent() {
         Common::Log::Flush();
         menu_cursor = on;
         menu_depth = 0;
-        VideoCore::GameMenu::pause_mode.store(on, std::memory_order_relaxed);
+        Render::GameMenu::pause_mode.store(on, std::memory_order_relaxed);
         // Toggling twice when the first toggle went the wrong way leaves the wanted mode.
         if (Input::ToggleMouseModeTo(Input::MouseMode::Joystick) == on) {
             Input::ToggleMouseModeTo(Input::MouseMode::Joystick);
@@ -422,7 +422,7 @@ void WindowSDL::WaitEvent() {
     bool escape_to_game = false;
     // Once the game's clock is known to stop in its menu, it says when the menu closes; Escape,
     // E and right click only go to the game.
-    const bool clock_decides = VideoCore::GameMenu::pause_signal_proven.load();
+    const bool clock_decides = Render::GameMenu::pause_signal_proven.load();
     // While the PC settings page is open its keys (Escape, E, Space) aren't the game's menu's.
     if (Common::IsInfamousSecondSonTitle(Common::ElfInfo::Instance().GameSerial()) &&
         !ImGui::PcSettings::IsOpen() && !dialog_cursor) {
@@ -434,11 +434,11 @@ void WindowSDL::WaitEvent() {
         }
         if (key_down && event.key.key == SDLK_ESCAPE) {
             escape_to_game = true;
-            VideoCore::GameMenu::last_escape_frame.store(Common::Perf::FrameNumber());
+            Render::GameMenu::last_escape_frame.store(Common::Perf::FrameNumber());
             // Once the clock is known to stop in the menu, Escape only turns menu mode on (the
             // game not paused): on a page where Escape doesn't close the menu, the cursor stays,
             // and SyncPause ends menu mode when the clock runs again.
-            if (clock_decides ? !menu_cursor && !VideoCore::GameMenu::game_paused.load()
+            if (clock_decides ? !menu_cursor && !Render::GameMenu::game_paused.load()
                               : true) {
                 set_menu_cursor(!menu_cursor);
             }
@@ -750,16 +750,16 @@ void WindowSDL::WaitEvent() {
         }
         break;
     case SDL_EVENT_RDOC_CAPTURE:
-        if (VideoCore::IsRenderDocLoaded()) {
-            VideoCore::TriggerCapture();
+        if (Render::IsRenderDocLoaded()) {
+            Render::TriggerCapture();
         } else {
             // Eight frames in a row, so a flickering effect shows in some and not in others.
-            VideoCore::RequestScreenshotBurst(8);
-            VideoCore::FrameTrace::Request();
+            Render::RequestScreenshotBurst(8);
+            Render::FrameTrace::Request();
         }
         break;
     case SDL_EVENT_SCREENSHOT_WITH_OVERLAYS:
-        VideoCore::RequestScreenshot(VideoCore::ScreenshotRequest::WithOverlays);
+        Render::RequestScreenshot(Render::ScreenshotRequest::WithOverlays);
         break;
     default:
         break;

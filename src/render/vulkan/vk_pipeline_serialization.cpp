@@ -26,7 +26,7 @@ static constexpr u32 ShaderMetaVersion = 6u;
 static constexpr u32 PipelineKeyVersion = 4u;
 } // namespace Serialization
 
-namespace Vulkan {
+namespace Render::Vk {
 
 namespace {
 /// Shaders the recompiler shades once a pixel (Shader::PerPixel) are kept apart from the
@@ -475,7 +475,7 @@ void PipelineCache::Sync() {
     Storage::DataBase::Instance().Close();
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk
 
 namespace Shader {
 

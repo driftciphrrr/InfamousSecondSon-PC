@@ -21,20 +21,20 @@
 
 #include "common/types.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 class Instance;
 class Scheduler;
 class Runtime;
-} // namespace Vulkan
+} // namespace Render::Vk
 
-namespace VideoCore {
+namespace Render {
 
 struct Image;
 
 class TextureReplacer {
 public:
-    explicit TextureReplacer(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
-                             Vulkan::Runtime& runtime);
+    explicit TextureReplacer(const Render::Vk::Instance& instance, Render::Vk::Scheduler& scheduler,
+                             Render::Vk::Runtime& runtime);
     ~TextureReplacer();
 
     /// Whether the image's data has to be hashed, for dumping or because a replacement of its
@@ -80,9 +80,9 @@ private:
     bool WriteDump(Image& image, u64 hash, const std::filesystem::path& folder, u64 max_pending);
     bool Load(Replacement& replacement);
 
-    const Vulkan::Instance& instance;
-    Vulkan::Scheduler& scheduler;
-    Vulkan::Runtime& runtime;
+    const Render::Vk::Instance& instance;
+    Render::Vk::Scheduler& scheduler;
+    Render::Vk::Runtime& runtime;
     bool dump_enabled{};
     std::filesystem::path dump_dir;
     std::unordered_set<u64> dumped;
@@ -99,4 +99,4 @@ private:
     std::unordered_set<u64> replacement_shapes;
 };
 
-} // namespace VideoCore
+} // namespace Render

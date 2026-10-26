@@ -17,7 +17,7 @@
 #include "common/logging/log.h"
 #include "common/thread.h"
 
-namespace VideoCore {
+namespace Render {
 
 /// Frees images and buffers on a thread of its own. Freeing a large block of GPU memory took the
 /// driver up to 280 ms, on the GPU command thread, which held up the game's frame and every
@@ -108,4 +108,4 @@ private:
     std::jthread worker;
 };
 
-} // namespace VideoCore
+} // namespace Render

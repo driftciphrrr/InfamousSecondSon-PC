@@ -8,7 +8,7 @@
 
 #include "common/types.h"
 
-namespace VideoCore {
+namespace Render {
 
 constexpr u64 PAGES_PER_WORD = 64;
 constexpr u64 BYTES_PER_PAGE = 4_KB;
@@ -68,4 +68,4 @@ private:
     alignas(64) std::array<u64, NUM_REGION_WORDS> data;
 };
 
-} // namespace VideoCore
+} // namespace Render

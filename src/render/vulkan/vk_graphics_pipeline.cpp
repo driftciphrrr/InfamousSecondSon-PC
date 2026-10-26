@@ -16,7 +16,7 @@
 #include "render/vulkan/vk_scheduler.h"
 #include "render/vulkan/vk_shader_util.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 using Shader::Backend::SPIRV::AuxShaderType;
 
@@ -575,4 +575,4 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     UseLayouts(bindings, flags, AllGraphicsStageBits);
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

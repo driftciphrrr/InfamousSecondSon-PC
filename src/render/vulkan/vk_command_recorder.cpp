@@ -11,7 +11,7 @@
 #include "render/vulkan/vk_command_recorder.h"
 #include "render/vulkan/vk_scheduler.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 namespace {
 
@@ -397,4 +397,4 @@ void RecordCmd::pipelineBarrier2(const vk::DependencyInfo& info) const {
     });
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

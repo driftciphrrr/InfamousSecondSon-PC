@@ -7,7 +7,7 @@
 #include "render/vulkan/vk_pipeline_cache.h"
 #include "render/vulkan/vk_shader_util.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 void RegisterPipelineData(const ComputePipelineKey& key,
                           ComputePipeline::SerializationSupport& sdata);
@@ -21,4 +21,4 @@ void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx)
 /// Names the recompiler's output: what is cached from another revision is made again.
 std::string_view PipelineCacheRevision();
 
-} // namespace Vulkan
+} // namespace Render::Vk

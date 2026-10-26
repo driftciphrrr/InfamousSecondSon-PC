@@ -7,7 +7,7 @@
 #include "common/thread.h"
 #include "render/vulkan/vk_pipeline_compiler.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 namespace {
 thread_local bool is_compiler_thread = false;
@@ -129,4 +129,4 @@ void PipelineCompiler::WorkerLoop(std::stop_token stop_token) {
     }
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

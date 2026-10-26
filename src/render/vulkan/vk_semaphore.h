@@ -10,7 +10,7 @@
 #include "common/types.h"
 #include "render/vulkan/vk_common.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 class Instance;
 class Scheduler;
@@ -53,4 +53,4 @@ protected:
     std::atomic<u64> current_tick{1}; ///< Current logical tick.
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk

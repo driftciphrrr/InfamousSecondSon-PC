@@ -13,7 +13,7 @@
 
 #include <boost/container/static_vector.hpp>
 
-namespace Vulkan::HostPasses {
+namespace Render::Vk::HostPasses {
 
 void PostProcessingPass::Create(vk::Device device, const vk::Format surface_format) {
     boost::container::static_vector<vk::DescriptorSetLayoutBinding, 2> bindings{
@@ -279,4 +279,4 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
     }
 }
 
-} // namespace Vulkan::HostPasses
+} // namespace Render::Vk::HostPasses

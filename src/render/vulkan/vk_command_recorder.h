@@ -20,7 +20,7 @@
 #include "common/types.h"
 #include "render/vulkan/vk_common.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 class Scheduler;
 class CommandSegment;
@@ -510,4 +510,4 @@ private:
     Scheduler* scheduler;
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk

@@ -19,7 +19,7 @@ class WindowSDL;
 
 VK_DEFINE_HANDLE(VmaAllocator)
 
-namespace Vulkan {
+namespace Render::Vk {
 
 class Instance {
 public:
@@ -610,4 +610,4 @@ void SetCheckpointThread(CheckpointThread thread);
 /// pipeline hash) to name it in the report.
 u64 NoteCheckpoint(CheckpointKind kind, u64 session, u64 detail);
 
-} // namespace Vulkan
+} // namespace Render::Vk

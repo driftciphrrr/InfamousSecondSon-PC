@@ -54,7 +54,7 @@
 #include <stb_image_write.h>
 #include <vk_mem_alloc.h>
 
-namespace Vulkan {
+namespace Render::Vk {
 
 bool CanBlitToSwapchain(const vk::PhysicalDevice physical_device, vk::Format format) {
     const vk::FormatProperties props{physical_device.getFormatProperties(format)};
@@ -145,7 +145,7 @@ enum class ScreenshotKind : u8 {
 struct ScreenshotReadback {
     ScreenshotKind kind{};
     std::vector<std::filesystem::path> paths{};
-    VideoCore::Buffer buffer;
+    Render::Buffer buffer;
     u32 width{};
     u32 height{};
     vk::Format format{};
@@ -156,7 +156,7 @@ struct ScreenshotReadback {
                        const u32 height_, const vk::Format format_, const bool hdr_encoded_)
         : kind{kind_}, paths{std::move(paths_)},
           buffer{instance, 0, static_cast<u64>(width_) * static_cast<u64>(height_) * 4,
-                 VideoCore::MemoryType::HostCached},
+                 Render::MemoryType::HostCached},
           width{width_}, height{height_}, format{format_}, hdr_encoded{hdr_encoded_} {}
 };
 
@@ -441,11 +441,11 @@ static bool WritePng(const std::filesystem::path& path, const std::span<const u8
 /// The game's list pages read off its display buffer for the mouse (render/menu_probe.h): the
 /// list's part copied back every other frame while the pause menu shows, one copy at a time.
 struct MenuProbeReadback {
-    VideoCore::Buffer buffer;
+    Render::Buffer buffer;
     u32 width;
     u32 height;
     MenuProbeReadback(const Instance& instance, u32 width_, u32 height_)
-        : buffer{instance, 0, u64{width_} * height_ * 4, VideoCore::MemoryType::HostCached},
+        : buffer{instance, 0, u64{width_} * height_ * 4, Render::MemoryType::HostCached},
           width{width_}, height{height_} {}
 };
 static std::atomic<bool> g_menu_probe_busy{false};
@@ -453,11 +453,11 @@ static std::atomic<bool> g_menu_probe_busy{false};
 /// `image` is the frame the menu is drawn in: the display buffer, or with DLSS upscaling the
 /// HUD layer (render size, red and blue swapped as the game keeps its frame: `swapped`).
 static void RequestMenuProbe(const Instance& instance, Runtime& runtime, Scheduler& scheduler,
-                             VideoCore::Image& image, bool swapped) {
-    namespace Probe = VideoCore::MenuProbe;
+                             Render::Image& image, bool swapped) {
+    namespace Probe = Render::MenuProbe;
     static u64 frames = 0;
     // Only while the menu shows: the layer that asks for it stops drawing when the menu closes.
-    if (!Probe::g_wanted.load(std::memory_order_relaxed) || !VideoCore::GameMenu::Visible() ||
+    if (!Probe::g_wanted.load(std::memory_order_relaxed) || !Render::GameMenu::Visible() ||
         (++frames & 1) != 0 ||
         g_menu_probe_busy.exchange(true)) {
         return;
@@ -633,11 +633,11 @@ Presenter::~Presenter() {
     }
 }
 
-VideoCore::Image& Presenter::RegisterVideoOutSurface(
+Render::Image& Presenter::RegisterVideoOutSurface(
     const Libraries::VideoOut::BufferAttributeGroup& attribute, VAddr cpu_address) {
     vo_buffers_addr.emplace_back(cpu_address);
     const auto cache_lock = rasterizer->LockCacheForGameThread();
-    auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
+    auto desc = Render::TextureCache::ImageDesc{attribute, cpu_address};
     const auto image_id = texture_cache.FindImage(desc);
     auto& image = texture_cache.GetImage(image_id);
     image.usage.vo_surface = 1u;
@@ -794,7 +794,7 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
 
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address) {
-    auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
+    auto desc = Render::TextureCache::ImageDesc{attribute, cpu_address};
     const auto image_id = texture_cache.FindImage(desc);
     texture_cache.UpdateImage(image_id);
 
@@ -832,7 +832,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         .pImageMemoryBarriers = &pre_barrier,
     });
 
-    VideoCore::ImageViewInfo view_info{};
+    Render::ImageViewInfo view_info{};
     view_info.format = GetFrameViewFormat(attribute.attrib.pixel_format);
     // Exclude alpha from output frame to avoid blending with UI.
     view_info.mapping.a = AmdGpu::CompSwizzle::One;
@@ -842,7 +842,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     const vk::Extent2D image_size = {image.info.size.width, image.info.size.height};
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
 
-    const u32 capture_game_only_count = VideoCore::ConsumeGameOnlyScreenshotRequests();
+    const u32 capture_game_only_count = Render::ConsumeGameOnlyScreenshotRequests();
     std::optional<ScreenshotReadback> pending_screenshot;
 
     // Capture the guest output before any host-side scaling (FSR/PP) is applied.
@@ -890,7 +890,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                 runtime.Transit(&hud, vk::ImageLayout::eShaderReadOnlyOptimal,
                                 vk::PipelineStageFlagBits2::eComputeShader,
                                 vk::AccessFlagBits2::eShaderRead);
-                VideoCore::ImageViewInfo hud_view_info{};
+                Render::ImageViewInfo hud_view_info{};
                 hud_view_info.type = AmdGpu::ImageType::Color2D;
                 hud_view_info.format = hud.info.pixel_format;
                 dlss_job = upscaler->TakeJob(*hud.FindView(hud_view_info).image_view);
@@ -1112,7 +1112,7 @@ void Presenter::PresentNow(Frame* frame, bool is_reusing_frame, bool is_game_fra
 
     auto& scheduler = present_scheduler;
     const auto cmdbuf = scheduler.CommandBuffer();
-    const u32 capture_with_overlays_count = VideoCore::ConsumeWithOverlaysScreenshotRequests();
+    const u32 capture_with_overlays_count = Render::ConsumeWithOverlaysScreenshotRequests();
     std::optional<ScreenshotReadback> pending_screenshot;
 
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
@@ -1400,4 +1400,4 @@ void Presenter::SetExpectedGameSize(s32 width, s32 height) {
     }
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

@@ -11,7 +11,7 @@
 
 #include "common/types.h"
 
-namespace VideoCore {
+namespace Render {
 
 /**
  * Parts of a buffer the GPU accessed since some point, rounded out to 256 bytes.
@@ -462,4 +462,4 @@ struct BufferAccesses {
     AccessTracker session;
 };
 
-} // namespace VideoCore
+} // namespace Render

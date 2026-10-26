@@ -34,7 +34,7 @@
 #include "render/amdgpu/regs.h"
 #include "render/vulkan/vk_common.h"
 
-namespace Vulkan::Dlss {
+namespace Render::Vk::Dlss {
 
 constexpr u64 ResolvePsHash = 0xa6d23116; ///< T2x temporal resolve (writes the frame the HUD is on)
 /// D32S8, reversed Z. The same address at every render resolution seen (1080p, 1440p).
@@ -524,4 +524,4 @@ bool Evaluate(vk::CommandBuffer cmdbuf, const EvalImage& color, const EvalImage&
 void TagFrameGenInputs(vk::CommandBuffer cmdbuf, const EvalImage& depth, const EvalImage& motion,
                        const EvalImage* hudless);
 
-} // namespace Vulkan::Dlss
+} // namespace Render::Vk::Dlss

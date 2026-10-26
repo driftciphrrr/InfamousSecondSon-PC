@@ -27,7 +27,7 @@
 
 #include "common/memory_patcher.h"
 
-namespace VideoCore {
+namespace Render {
 
 static BufferCache* g_discard_cache = nullptr;
 static u64 g_arena_discards = 0;
@@ -94,8 +94,8 @@ std::optional<u32> FindMemoryType(const vk::PhysicalDeviceMemoryProperties& prop
     return std::nullopt;
 }
 
-BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
-                         Vulkan::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
+BufferCache::BufferCache(const Render::Vk::Instance& instance_, Render::Vk::Scheduler& scheduler_,
+                         Render::Vk::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
                          TextureCache& texture_cache_, PageManager& tracker)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_},
       staging_pool{runtime_.GetStagingPool()}, liverpool{liverpool_},
@@ -153,14 +153,14 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                     .queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex(),
                 })
                 .value;
-        readback_queue->semaphore = std::make_unique<Vulkan::Semaphore>(instance);
+        readback_queue->semaphore = std::make_unique<Render::Vk::Semaphore>(instance);
     }
     LOG_INFO(Render, "Copies back to the game: {}",
              readback_queue ? "on a queue of their own" : "in the game's command buffers");
     readback_thread = std::jthread{[this](std::stop_token token) { ReadbackThread(token); }};
     // A lost device's fault addresses named by the arena they fall in (or just past), with the
     // guest address and whether that memory was made resident, to tell what the GPU read.
-    Vulkan::SetFaultAddressDescriber([this](u64 address) {
+    Render::Vk::SetFaultAddressDescriber([this](u64 address) {
         std::string text;
         for (const auto& arena : arenas) {
             const u64 base = arena.BufferDeviceAddress();
@@ -497,7 +497,7 @@ std::shared_ptr<BufferCache::Readback> BufferCache::RecordReadback(const Buffer*
     }
     Common::Perf::ScopedStall stall{Common::Perf::Stall::BufferDownload, total_size_bytes};
     readback->staging =
-        staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached, 0, true);
+        staging_pool.Request(total_size_bytes, Render::MemoryType::HostCached, 0, true);
     for (auto& copy : readback->copies) {
         copy.dstOffset += readback->staging.offset;
     }
@@ -953,7 +953,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     }
     // Reading back stalls until the GPU catches up with everything submitted so far.
     Common::Perf::ScopedStall stall{Common::Perf::Stall::BufferDownload, total_size_bytes};
-    const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
+    const auto download = staging_pool.Request(total_size_bytes, Render::MemoryType::HostCached);
     for (auto& copy : copies) {
         copy.dstOffset += download.offset;
     }
@@ -1348,7 +1348,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
     if (IsRegionGpuModified(device_addr, size)) {
         return ObtainBuffer(device_addr, size, false);
     }
-    const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
+    const auto staging = staging_pool.Request(size, Render::MemoryType::HostUncached,
                                               instance.StorageMinAlignment());
     CopyPool::Instance().Copy(memory, device_addr, staging.mapped, staging.size);
     staging.Flush();
@@ -1594,7 +1594,7 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 size) {
             .allocationSize = allocation_size,
             .memoryTypeIndex = arena_memory_type_index,
         };
-        return Vulkan::Check(instance.GetDevice().allocateMemory(alloc_info));
+        return Render::Vk::Check(instance.GetDevice().allocateMemory(alloc_info));
     };
     // Ranges keep coming as the game streams data in. Carving them out of large chunks keeps the
     // driver from allocating memory each time, which is slow and limited to a few thousand
@@ -1633,7 +1633,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         // driver took 280 ms to free that a few seconds into play, holding up its submits.
         constexpr u64 MaxPiece = 8_MB;
         boost::container::small_vector<vk::BufferCopy, 4> copies;
-        Vulkan::StagingBufferRef staging{};
+        Render::Vk::StagingBufferRef staging{};
         u64 piece_used = 0;
         u64 left = total_size_bytes;
         const auto upload_piece = [&] {
@@ -1725,7 +1725,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     return true;
 }
 
-void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
+void BufferCache::SubmitPendingArenaBinds(Render::Vk::SubmitInfo& info) {
     if (pending_binds.empty()) {
         return;
     }
@@ -1761,7 +1761,7 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     const auto start = std::chrono::steady_clock::now();
     auto submit_result = instance.GetGraphicsQueue().bindSparse(sparse_info);
     if (submit_result == vk::Result::eErrorDeviceLost) {
-        Vulkan::ReportDeviceLost();
+        Render::Vk::ReportDeviceLost();
     }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
     const auto elapsed = std::chrono::steady_clock::now() - start;
@@ -1780,4 +1780,4 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     pending_binds.clear();
 }
 
-} // namespace VideoCore
+} // namespace Render

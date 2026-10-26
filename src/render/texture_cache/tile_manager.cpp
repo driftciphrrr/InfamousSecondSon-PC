@@ -29,7 +29,7 @@
 #include <magic_enum/magic_enum.hpp>
 #include <vk_mem_alloc.h>
 
-namespace VideoCore {
+namespace Render {
 
 struct TilingInfo {
     u32 bank_swizzle;
@@ -38,8 +38,8 @@ struct TilingInfo {
     std::array<MipInfo, MAX_MIPS> mips;
 };
 
-TileManager::TileManager(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
-                         Vulkan::Runtime& runtime_, StreamBuffer& stream_buffer_)
+TileManager::TileManager(const Render::Vk::Instance& instance_, Render::Vk::Scheduler& scheduler_,
+                         Render::Vk::Runtime& runtime_, StreamBuffer& stream_buffer_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, stream_buffer{stream_buffer_} {
     const auto device = instance.GetDevice();
     const std::array<vk::DescriptorSetLayoutBinding, 3> bindings = {{
@@ -182,7 +182,7 @@ vk::Pipeline TileManager::GetTilingPipeline(const ImageInfo& info, bool is_tiler
         UNREACHABLE_MSG("Unsupported tiling pixel width {}", info.num_bits);
     }
 
-    const auto module = Vulkan::CompileSPV(code, device);
+    const auto module = Render::Vk::CompileSPV(code, device);
     static constexpr auto spec_entries = [] {
         std::array<vk::SpecializationMapEntry, 12> entries{};
         for (u32 i = 0; i < entries.size(); ++i) {
@@ -202,7 +202,7 @@ vk::Pipeline TileManager::GetTilingPipeline(const ImageInfo& info, bool is_tiler
     const auto module_name = fmt::format("{}_{} {}", magic_enum::enum_name(info.tile_mode),
                                          info.num_bits, is_tiler ? "tiler" : "detiler");
     LOG_INFO(Render_Vulkan, "Creating tiling pipeline {}", module_name);
-    Vulkan::SetObjectName(device, module, module_name);
+    Render::Vk::SetObjectName(device, module, module_name);
 
     const vk::PipelineShaderStageCreateInfo shader_ci = {
         .stage = vk::ShaderStageFlagBits::eCompute,
@@ -225,7 +225,7 @@ vk::Pipeline TileManager::GetTilingPipeline(const ImageInfo& info, bool is_tiler
     return handle;
 }
 
-std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* in_buffer,
+std::pair<const Buffer*, u64> TileManager::DetileImage(const Render::Buffer* in_buffer,
                                                        u64 in_offset, const ImageInfo& info) {
     if (!info.props.is_tiled) {
         return {in_buffer, in_offset};
@@ -311,7 +311,7 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
 }
 
 void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buffer_copies,
-                            const VideoCore::Buffer* out_buffer, u64 out_offset) {
+                            const Render::Buffer* out_buffer, u64 out_offset) {
     const auto& info = in_image.info;
     if (!info.props.is_tiled) {
         for (auto& copy : buffer_copies) {
@@ -400,4 +400,4 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
                          vk::AccessFlagBits2::eShaderWrite);
 }
 
-} // namespace VideoCore
+} // namespace Render

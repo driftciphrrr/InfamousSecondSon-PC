@@ -6,12 +6,12 @@
 #include "common/types.h"
 #include "render/vulkan/vk_common.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 class Instance;
 class Scheduler;
-} // namespace Vulkan
+} // namespace Render::Vk
 
-namespace VideoCore {
+namespace Render {
 
 class Image;
 class ImageView;
@@ -21,7 +21,7 @@ class BlitHelper {
     static constexpr size_t MaxMsPipelines = 6;
 
 public:
-    explicit BlitHelper(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler);
+    explicit BlitHelper(const Render::Vk::Instance& instance, Render::Vk::Scheduler& scheduler);
     ~BlitHelper();
 
     void ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_samples,
@@ -46,8 +46,8 @@ private:
     void CreateMsCopyPipeline(const MsPipelineKey& key);
 
 private:
-    const Vulkan::Instance& instance;
-    Vulkan::Scheduler& scheduler;
+    const Render::Vk::Instance& instance;
+    Render::Vk::Scheduler& scheduler;
     vk::UniqueDescriptorSetLayout single_texture_descriptor_set_layout;
     vk::UniquePipelineLayout single_texture_pl_layout;
     vk::ShaderModule fs_tri_vertex;
@@ -60,4 +60,4 @@ private:
     std::vector<MsPipeline> ms_image_copy_pl;
 };
 
-} // namespace VideoCore
+} // namespace Render

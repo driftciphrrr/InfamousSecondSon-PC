@@ -17,7 +17,7 @@
 
 #include <filesystem>
 
-namespace VideoCore {
+namespace Render {
 
 enum class CaptureState {
     Idle,
@@ -177,4 +177,4 @@ ScreenshotRequests ConsumeScreenshotRequests() {
     };
 }
 
-} // namespace VideoCore
+} // namespace Render

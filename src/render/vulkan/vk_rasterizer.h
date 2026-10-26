@@ -29,7 +29,7 @@ namespace Core {
 class MemoryManager;
 }
 
-namespace Vulkan {
+namespace Render::Vk {
 
 class GraphicsPipeline;
 class Runtime;
@@ -53,11 +53,11 @@ public:
         return runtime;
     }
 
-    [[nodiscard]] VideoCore::BufferCache& GetBufferCache() noexcept {
+    [[nodiscard]] Render::BufferCache& GetBufferCache() noexcept {
         return buffer_cache;
     }
 
-    [[nodiscard]] VideoCore::TextureCache& GetTextureCache() noexcept {
+    [[nodiscard]] Render::TextureCache& GetTextureCache() noexcept {
         return texture_cache;
     }
 
@@ -256,14 +256,14 @@ private:
     bool IsComputeImageClear(const Pipeline* pipeline);
 
 private:
-    friend class VideoCore::BufferCache;
+    friend class Render::BufferCache;
 
     const Instance& instance;
     Scheduler& scheduler;
     Runtime& runtime;
-    VideoCore::PageManager page_manager;
-    VideoCore::BufferCache buffer_cache;
-    VideoCore::TextureCache texture_cache;
+    Render::PageManager page_manager;
+    Render::BufferCache buffer_cache;
+    Render::TextureCache texture_cache;
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
     boost::icl::interval_set<VAddr> mapped_ranges;
@@ -273,12 +273,12 @@ private:
     const bool guest_markers_enabled;
 
     struct ImageBinding {
-        VideoCore::ImageId image_id;
-        VideoCore::TextureCache::ImageDesc desc;
+        Render::ImageId image_id;
+        Render::TextureCache::ImageDesc desc;
     };
     std::array<ImageBinding, Shader::NUM_IMAGES> image_bindings;
     std::array<ImageBinding, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
-    std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
+    std::pair<Render::ImageId, Render::TextureCache::ImageDesc> db_desc;
 
     /// Room for several draws' worth: repeats binding only some stages add theirs after the
     /// infos the kept stages' descriptor writes point at (RebindRepeatAll).
@@ -287,7 +287,7 @@ private:
         buffer_infos;
 
     struct BoundBuffer {
-        const VideoCore::Buffer* buffer;
+        const Render::Buffer* buffer;
         u64 offset;
         u32 size;
         bool is_written;
@@ -295,7 +295,7 @@ private:
     /// Shader buffers, vertex buffers and the index buffer.
     boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS + MaxVertexBufferCount + 1>
         bound_buffers;
-    boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;
+    boost::container::static_vector<Render::ImageId, Shader::NUM_IMAGES> bound_images;
 
     u32 set_write_index{};
     Pipeline::DescriptorWrites set_writes;
@@ -316,17 +316,17 @@ private:
     /// The render state of the last draw. Nearly every draw continues the render pass of the one
     /// before, and BeginRendering redid the target lookups, image updates and layout checks for
     /// each; the next draw takes this instead while its pass is still open and what it was made
-    /// from is unchanged (VideoCore::FastPaths, Home key). Not kept for states with clears.
+    /// from is unchanged (Render::FastPaths, Home key). Not kept for states with clears.
     struct RenderStateMemo {
         u64 pass{};
         u64 image_generation{};
         u64 meta_clear_generation{};
         u32 num_color{};
-        std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS> color_ids{};
-        std::array<VideoCore::ImageViewInfo, AmdGpu::NUM_COLOR_BUFFERS> color_views{};
+        std::array<Render::ImageId, AmdGpu::NUM_COLOR_BUFFERS> color_ids{};
+        std::array<Render::ImageViewInfo, AmdGpu::NUM_COLOR_BUFFERS> color_views{};
         std::array<u8, AmdGpu::NUM_COLOR_BUFFERS> color_samples{};
-        VideoCore::ImageId depth_id{};
-        VideoCore::ImageViewInfo depth_view{};
+        Render::ImageId depth_id{};
+        Render::ImageViewInfo depth_view{};
         u32 depth_control{};
         u32 depth_render_control{};
         RenderState state{};
@@ -345,13 +345,13 @@ private:
     /// The textures a shader stage bound last. Most draws sample exactly what the draw before
     /// did; while the T#s are the same and the images unchanged (same layout, clean, no image
     /// added or removed since), their views are bound again without looking them up
-    /// (VideoCore::FastPaths). Not kept for stages writing images.
+    /// (Render::FastPaths). Not kept for stages writing images.
     struct TextureSetMemo {
         bool valid{};
         u64 pgm_hash{};
         u64 image_generation{};
         boost::container::small_vector<u32, 9 * 16> key;
-        boost::container::small_vector<VideoCore::ImageId, 16> ids;
+        boost::container::small_vector<Render::ImageId, 16> ids;
         boost::container::small_vector<vk::DescriptorImageInfo, 16> infos;
         boost::container::small_vector<u32, 16> array_sizes;
         /// The memory of its images and the start of each T#: it still holds when images were
@@ -431,7 +431,7 @@ private:
     /// no barrier against that one's (and earlier such ones'), while nothing else touched them
     /// since the last barrier. In inFAMOUS Second Son ~350 particle dispatches a frame each
     /// write their own part of one 12 MB buffer, and a barrier before each made the GPU run them
-    /// one at a time. Off with VideoCore::FastPaths or INFAMOUS_UNORDERED_DISPATCH=0.
+    /// one at a time. Off with Render::FastPaths or INFAMOUS_UNORDERED_DISPATCH=0.
     bool unordered_dispatch{};
     bool unordered_dispatches_allowed{true};
     u64 last_dispatch_sync_epoch{~0ULL};
@@ -482,7 +482,7 @@ private:
     /// have written memory, used buffer windows, address-based reads, feedback loops, or memory
     /// left CPU-writable (streamed or rewritten copies). Every 64th one is made the full way and
     /// compared; on a difference repeat draws are off for the session. Off with
-    /// VideoCore::FastPaths (Home), INFAMOUS_REPEAT_DRAW=0, the draw pipeline or a frame trace.
+    /// Render::FastPaths (Home), INFAMOUS_REPEAT_DRAW=0, the draw pipeline or a frame trace.
     struct RepeatDraw {
         bool valid{};
         bool indexed{};
@@ -518,7 +518,7 @@ private:
         bool has_huge_binding{};
         /// Its render targets (cb_descs, db_desc), marked as targets again by a repeat that
         /// binds its textures anew, so one sampling a target is seen.
-        boost::container::small_vector<VideoCore::ImageId, 9> targets;
+        boost::container::small_vector<Render::ImageId, 9> targets;
         /// Per stage (as GetStages orders them), what its descriptors were made from when a
         /// repeat bound it (StageSignature); a stage whose registers changed but that comes out
         /// the same (impostors: only the vertex table pointer differs) keeps its bindings.
@@ -759,7 +759,7 @@ private:
         u64 memory_epoch{};
         u64 image_generation{};
         u64 meta_clear_generation{};
-        boost::container::small_vector<VideoCore::ImageId, 9> targets;
+        boost::container::small_vector<Render::ImageId, 9> targets;
     } stretch;
     std::vector<std::unique_ptr<DrawWorker>> draw_workers;
     /// Stage B's own part of a run.
@@ -809,4 +809,4 @@ private:
     std::unique_ptr<DrawPipe> draw_pipe;
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk

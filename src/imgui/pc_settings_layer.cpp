@@ -36,7 +36,7 @@
 #include "render/vulkan/vk_dlss.h"
 #include "render/vulkan/vk_presenter.h"
 
-extern std::unique_ptr<Vulkan::Presenter> presenter;
+extern std::unique_ptr<Render::Vk::Presenter> presenter;
 
 namespace ImGui::PcSettings {
 
@@ -176,7 +176,7 @@ void WriteSetting(const char* section, const std::string& key, const std::string
 }
 
 bool DlssRunning() {
-    return Vulkan::Dlss::Enabled() && Vulkan::Dlss::g_ready.load(std::memory_order_relaxed);
+    return Render::Vk::Dlss::Enabled() && Render::Vk::Dlss::g_ready.load(std::memory_order_relaxed);
 }
 
 /// No RTX card: the app turned DLSS off at start (app_settings.cpp).
@@ -253,7 +253,7 @@ void BuildRows() {
              "Balanced 58%, Performance 50% per side for more GPU headroom.",
              {"dlaa", "quality", "balanced", "performance"},
              {"DLAA", "Quality", "Balanced", "Performance"},
-             Vulkan::Dlss::UpscaleWanted() && dlss},
+             Render::Vk::Dlss::UpscaleWanted() && dlss},
             {TabDlss, "Advanced", "dlss_preset", "DLSS Model",
              "Auto lets NVIDIA pick (the transformer model K for DLAA, Quality and Balanced, M "
              "for Performance). K: best detail and stability. M: close to K, faster. L: "
@@ -269,11 +269,11 @@ void BuildRows() {
              "RTX 40 and 50 series: DLSS generates frames between the game's own for a smoother "
              "picture. Best with a base frame rate of 50 or more.",
              {"off", "2x", "3x", "4x"}, {"Off", "2x", "3x", "4x"},
-             Vulkan::Dlss::FrameGenAvailable()},
+             Render::Vk::Dlss::FrameGenAvailable()},
             {TabDlss, "Advanced", "reflex", "NVIDIA Reflex",
              "Cuts input latency by keeping the CPU just ahead of the GPU. Boost also keeps the "
              "GPU clocks up.",
-             {"off", "on", "boost"}, {"Off", "On", "Boost"}, Vulkan::Dlss::ReflexAvailable()},
+             {"off", "on", "boost"}, {"Off", "On", "Boost"}, Render::Vk::Dlss::ReflexAvailable()},
             // DLSS's sub-pixel jitter (vk_dlss.h): the game's own two positions, or Halton.
             {TabDlss, "Advanced", "dlss_jitter", "Jitter Pattern",
              "Experimental. Game uses the game's own two sub-pixel positions (recommended). The "
@@ -316,7 +316,7 @@ void BuildRows() {
                                                       : mode;
          }()},
         {"dlss_on", bool_text(lower(get("dlss", "quality")) != "false" &&
-                              Vulkan::Dlss::g_user_on.load(std::memory_order_relaxed))},
+                              Render::Vk::Dlss::g_user_on.load(std::memory_order_relaxed))},
         {"dlss_preset", lower(get("dlss_preset", "auto"))},
         {"dlss_sharpness", lower(get("dlss_sharpness", "off"))},
         {"dlss_fg", lower(get("dlss_fg", "off"))},
@@ -403,31 +403,31 @@ void ApplyLive(const Row& row) {
         EmulatorSettings.SetShowFpsCounter(on, true);
         Overlay::SetSimpleFps(on);
     } else if (key == "dlss_on") {
-        if (Vulkan::Dlss::g_user_on.load(std::memory_order_relaxed) != on) {
-            Vulkan::Dlss::ToggleByUser();
+        if (Render::Vk::Dlss::g_user_on.load(std::memory_order_relaxed) != on) {
+            Render::Vk::Dlss::ToggleByUser();
         }
     } else if (key == "dlss") {
         // Any mode, DLAA included: the game's render size changes from its next frame.
         const std::string_view name = row.values[row.index];
-        const auto mode = Vulkan::Dlss::ModeFromName(name);
+        const auto mode = Render::Vk::Dlss::ModeFromName(name);
         if (MemoryPatcher::SetDlssModeLive(name)) {
-            Vulkan::Dlss::g_live_mode.store(static_cast<u8>(mode), std::memory_order_relaxed);
+            Render::Vk::Dlss::g_live_mode.store(static_cast<u8>(mode), std::memory_order_relaxed);
         }
     } else if (key == "dlss_preset") {
-        Vulkan::Dlss::g_preset.store(Vulkan::Dlss::PresetFromName(row.values[row.index]),
+        Render::Vk::Dlss::g_preset.store(Render::Vk::Dlss::PresetFromName(row.values[row.index]),
                                      std::memory_order_relaxed);
     } else if (key == "dlss_sharpness") {
-        Vulkan::Dlss::g_sharpness.store(Vulkan::Dlss::SharpnessFromName(row.values[row.index]),
+        Render::Vk::Dlss::g_sharpness.store(Render::Vk::Dlss::SharpnessFromName(row.values[row.index]),
                                         std::memory_order_relaxed);
     } else if (key == "dlss_jitter") {
-        // Row order game, halton, flipped, flip_x, flip_y -> Vulkan::Dlss::g_jitter_mode 0..4.
-        Vulkan::Dlss::g_jitter_mode.store(static_cast<u8>(std::clamp(row.index, 0, 4)),
+        // Row order game, halton, flipped, flip_x, flip_y -> Render::Vk::Dlss::g_jitter_mode 0..4.
+        Render::Vk::Dlss::g_jitter_mode.store(static_cast<u8>(std::clamp(row.index, 0, 4)),
                                           std::memory_order_relaxed);
     } else if (key == "dlss_fg") {
         // Index = frames generated per rendered frame (off, 2x = 1, 3x = 2, 4x = 3).
-        Vulkan::Dlss::g_fg_frames.store(static_cast<u32>(row.index), std::memory_order_relaxed);
+        Render::Vk::Dlss::g_fg_frames.store(static_cast<u32>(row.index), std::memory_order_relaxed);
     } else if (key == "reflex") {
-        Vulkan::Dlss::g_reflex_mode.store(static_cast<u32>(row.index), std::memory_order_relaxed);
+        Render::Vk::Dlss::g_reflex_mode.store(static_cast<u32>(row.index), std::memory_order_relaxed);
     } else if (key == "fsr") {
         EmulatorSettings.SetFsrEnabled(on, true);
         if (presenter) {
@@ -989,7 +989,7 @@ void DrawPage(const ImGuiViewport* viewport) {
                       std::max(1.0f, s));
         list->AddText(font, 18.0f * s, f(x, base + 14), C(Grey), "RIGHT NOW");
         const float fps = io.Framerate * static_cast<float>(std::max<u32>(
-                                             1, Vulkan::Dlss::g_frames_shown_per_frame.load(
+                                             1, Render::Vk::Dlss::g_frames_shown_per_frame.load(
                                                     std::memory_order_relaxed)));
         const std::string fps_text = fmt::format("{:.0f}", fps);
         GameStyle::GlowText(list, font, 64.0f * s, f(x, base + 36), C(White), fps_text.c_str(),
@@ -1000,16 +1000,16 @@ void DrawPage(const ImGuiViewport* viewport) {
                                    .c_str());
         DrawSparkline(list, f(x, base + 116), f(1768, base + 190), s);
         std::string render_line;
-        if (DlssRunning() && Vulkan::Dlss::g_user_on.load(std::memory_order_relaxed)) {
-            const u64 out = Vulkan::Dlss::g_window_extent.load(std::memory_order_relaxed);
+        if (DlssRunning() && Render::Vk::Dlss::g_user_on.load(std::memory_order_relaxed)) {
+            const u64 out = Render::Vk::Dlss::g_window_extent.load(std::memory_order_relaxed);
             const Row* mode = FindRow("dlss");
             render_line = fmt::format(
                 "DLSS {}  {}x{} > {}x{}", mode ? mode->names[mode->index] : "",
-                Vulkan::Dlss::g_render_width.load(std::memory_order_relaxed),
-                Vulkan::Dlss::g_render_height.load(std::memory_order_relaxed), out >> 32,
+                Render::Vk::Dlss::g_render_width.load(std::memory_order_relaxed),
+                Render::Vk::Dlss::g_render_height.load(std::memory_order_relaxed), out >> 32,
                 out & 0xffffffffu);
             const u32 shown =
-                Vulkan::Dlss::g_frames_shown_per_frame.load(std::memory_order_relaxed);
+                Render::Vk::Dlss::g_frames_shown_per_frame.load(std::memory_order_relaxed);
             if (shown > 1) {
                 render_line += fmt::format("  /  Frame Gen {}x", shown);
             }
@@ -1114,7 +1114,7 @@ public:
         }
         ImGuiViewport* viewport = ImGui::GetMainViewport();
         if (!g_open.load(std::memory_order_relaxed)) {
-            if (!VideoCore::GameMenu::Visible()) {
+            if (!Render::GameMenu::Visible()) {
                 g_prompt_hovered.store(false, std::memory_order_relaxed);
                 return;
             }
@@ -1161,7 +1161,7 @@ public:
     }
 
     bool ShouldKeepDrawing() override {
-        return g_open.load(std::memory_order_relaxed) || VideoCore::GameMenu::Visible();
+        return g_open.load(std::memory_order_relaxed) || Render::GameMenu::Visible();
     }
 };
 

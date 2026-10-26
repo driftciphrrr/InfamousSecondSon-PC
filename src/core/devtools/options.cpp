@@ -8,7 +8,7 @@
 
 #include "render/vulkan/vk_presenter.h"
 
-extern std::unique_ptr<Vulkan::Presenter> presenter;
+extern std::unique_ptr<Render::Vk::Presenter> presenter;
 
 namespace Core::Devtools {
 

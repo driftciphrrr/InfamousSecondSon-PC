@@ -11,19 +11,19 @@
 
 #include "render/host_shaders/fault_buffer_process_comp.h"
 
-namespace VideoCore {
+namespace Render {
 
 static constexpr size_t MaxPageFaults = 1024;
 static constexpr size_t PageFaultAreaSize = MaxPageFaults * sizeof(u64);
 
-FaultManager::FaultManager(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler_,
+FaultManager::FaultManager(const Render::Vk::Instance& instance, Render::Vk::Scheduler& scheduler_,
                            BufferCache& buffer_cache_, u32 sparse_pagebits, u64 sparse_num_pages_)
     : scheduler{scheduler_}, buffer_cache{buffer_cache_}, sparse_pagesize{1ULL << sparse_pagebits},
       sparse_num_pages{sparse_num_pages_}, fault_buffer_size{sparse_num_pages_ / 8},
       fault_buffer{instance, 0, fault_buffer_size, MemoryType::DeviceLocal},
       download_buffer{instance, 0, MaxPendingFaults * PageFaultAreaSize, MemoryType::HostCached} {
     const auto device = instance.GetDevice();
-    Vulkan::SetObjectName(device, fault_buffer.Handle(), "Fault Buffer");
+    Render::Vk::SetObjectName(device, fault_buffer.Handle(), "Fault Buffer");
 
     const std::array<vk::DescriptorSetLayoutBinding, 2> bindings = {{
         {
@@ -45,7 +45,7 @@ FaultManager::FaultManager(const Vulkan::Instance& instance, Vulkan::Scheduler& 
         .pBindings = bindings.data(),
     };
     fault_process_desc_layout =
-        Vulkan::Check(device.createDescriptorSetLayoutUnique(desc_layout_ci));
+        Render::Vk::Check(device.createDescriptorSetLayoutUnique(desc_layout_ci));
 
     const std::array<u32, 2> spec_data{sparse_pagebits, MaxPageFaults};
     const std::array<vk::SpecializationMapEntry, 2> spec_entries{{
@@ -58,8 +58,8 @@ FaultManager::FaultManager(const Vulkan::Instance& instance, Vulkan::Scheduler& 
         .dataSize = sizeof(spec_data),
         .pData = spec_data.data(),
     };
-    const auto module = Vulkan::CompileSPV(FAULT_BUFFER_PROCESS_COMP, device);
-    Vulkan::SetObjectName(device, module, "Fault Buffer Parser");
+    const auto module = Render::Vk::CompileSPV(FAULT_BUFFER_PROCESS_COMP, device);
+    Render::Vk::SetObjectName(device, module, "Fault Buffer Parser");
 
     const vk::PipelineShaderStageCreateInfo shader_ci = {
         .stage = vk::ShaderStageFlagBits::eCompute,
@@ -72,14 +72,14 @@ FaultManager::FaultManager(const Vulkan::Instance& instance, Vulkan::Scheduler& 
         .setLayoutCount = 1U,
         .pSetLayouts = &(*fault_process_desc_layout),
     };
-    fault_process_pipeline_layout = Vulkan::Check(device.createPipelineLayoutUnique(layout_info));
+    fault_process_pipeline_layout = Render::Vk::Check(device.createPipelineLayoutUnique(layout_info));
 
     const vk::ComputePipelineCreateInfo pipeline_info = {
         .stage = shader_ci,
         .layout = *fault_process_pipeline_layout,
     };
-    fault_process_pipeline = Vulkan::Check(device.createComputePipelineUnique({}, pipeline_info));
-    Vulkan::SetObjectName(device, *fault_process_pipeline, "Fault Buffer Parser Pipeline");
+    fault_process_pipeline = Render::Vk::Check(device.createComputePipelineUnique({}, pipeline_info));
+    Render::Vk::SetObjectName(device, *fault_process_pipeline, "Fault Buffer Parser Pipeline");
 
     device.destroyShaderModule(module);
 }
@@ -181,4 +181,4 @@ void FaultManager::ProcessFaultBuffer() {
     current_area %= MaxPendingFaults;
 }
 
-} // namespace VideoCore
+} // namespace Render

@@ -9,11 +9,11 @@
 #include "common/types.h"
 #include "render/buffer_cache/region_definitions.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 class Rasterizer;
 }
 
-namespace VideoCore {
+namespace Render {
 
 struct UffdImpl;
 struct SignalImpl;
@@ -29,7 +29,7 @@ class PageManager {
     static constexpr size_t PM_PAGE_SIZE = 1ULL << PM_PAGE_BITS;
 
 public:
-    explicit PageManager(Vulkan::Rasterizer* rasterizer);
+    explicit PageManager(Render::Vk::Rasterizer* rasterizer);
     ~PageManager();
 
     /// Register a range of mapped gpu memory.
@@ -63,4 +63,4 @@ private:
     std::unique_ptr<Impl> impl;
 };
 
-} // namespace VideoCore
+} // namespace Render

@@ -24,7 +24,7 @@
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_scheduler.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 namespace {
 
@@ -1147,4 +1147,4 @@ void DynamicState::Commit(const Instance& instance, const RecordCmd& cmdbuf) {
     }
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

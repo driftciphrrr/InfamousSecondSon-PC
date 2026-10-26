@@ -17,13 +17,13 @@
 
 #include <vk_mem_alloc.h>
 
-namespace VideoCore {
+namespace Render {
 
-using namespace Vulkan;
+using namespace Render::Vk;
 
 Common::IncrementalIdProvider<u64> Image::global_image_uid{};
 
-static vk::ImageUsageFlags ImageUsageFlags(const Vulkan::Instance& instance,
+static vk::ImageUsageFlags ImageUsageFlags(const Render::Vk::Instance& instance,
                                            const ImageInfo& info) {
     vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eTransferSrc |
                                 vk::ImageUsageFlagBits::eTransferDst |
@@ -128,7 +128,7 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     size_bytes = alloc_info.size;
 }
 
-Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
+Image::Image(const Render::Vk::Instance& instance, Render::Vk::Runtime& runtime_,
              Common::SlotVector<ImageView>& slot_image_views_, const ImageInfo& info_)
     : runtime{&runtime_}, slot_image_views{&slot_image_views_}, info{info_} {
     if (info.pixel_format == vk::Format::eUndefined) {
@@ -199,7 +199,7 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     backing->image = UniqueImage{instance.GetDevice(), instance.GetAllocator()};
     backing->image.Create(image_ci);
 
-    Vulkan::SetObjectName(instance.GetDevice(), GetImage(),
+    Render::Vk::SetObjectName(instance.GetDevice(), GetImage(),
                           "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{}", info.size.width,
                           info.size.height, info.size.depth, AmdGpu::NameOf(info.tile_mode),
                           vk::to_string(info.pixel_format), info.guest_address, info.guest_size,
@@ -396,4 +396,4 @@ void Image::TransitionStates(Barriers& barriers, vk::ImageLayout dst_layout,
     last_state.pl_stage = dst_stage;
 }
 
-} // namespace VideoCore
+} // namespace Render

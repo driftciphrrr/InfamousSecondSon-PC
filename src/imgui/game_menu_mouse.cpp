@@ -35,7 +35,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using Button = Libraries::Pad::OrbisPadButtonDataOffset;
-namespace Probe = VideoCore::MenuProbe;
+namespace Probe = Render::MenuProbe;
 
 /// How long a tap holds its button, and the time between taps of a run. The game reads only the
 /// pad's latest state (scePadReadState) once a frame, ~40 fps in the pause menu, so a tap must
@@ -141,7 +141,7 @@ public:
     void Draw() override {
         const bool wanted = Common::IsInfamousSecondSonTitle(
                                 Common::ElfInfo::Instance().GameSerial()) &&
-                            VideoCore::GameMenu::Visible() && !ImGui::PcSettings::IsOpen();
+                            Render::GameMenu::Visible() && !ImGui::PcSettings::IsOpen();
         Probe::g_wanted.store(wanted, std::memory_order_relaxed);
         if (!wanted) {
             Reset();
@@ -206,7 +206,7 @@ public:
         DrawHints(f);
         // The Options page's PS4 controller diagram, while the keyboard and mouse are in use
         // (the key icons show): our keys over it.
-        const bool card = layout->diagram && VideoCore::TexReplace::PicturesActive();
+        const bool card = layout->diagram && Render::TexReplace::PicturesActive();
         card_alpha = std::clamp(card_alpha + (card ? 1.0f : -1.0f) * io.DeltaTime / 0.2f, 0.0f,
                                 1.0f);
         if (card_alpha > 0.0f) {
@@ -215,7 +215,7 @@ public:
     }
 
     bool ShouldKeepDrawing() override {
-        return VideoCore::GameMenu::Visible();
+        return Render::GameMenu::Visible();
     }
 
 private:
@@ -480,9 +480,9 @@ void OnRightDown() {
 }
 
 void SyncPause() {
-    using VideoCore::GameMenu::game_paused;
-    using VideoCore::GameMenu::pause_mode;
-    using VideoCore::GameMenu::pause_signal_proven;
+    using Render::GameMenu::game_paused;
+    using Render::GameMenu::pause_mode;
+    using Render::GameMenu::pause_signal_proven;
     float scales[4];
     if (!::Core::CutsceneSkip::ReadTimelineScales(scales)) {
         return;
@@ -526,7 +526,7 @@ void SyncPause() {
     }
     // The game opened its menu on an Escape while menu mode was off (it was pressed as the menu
     // closed, before menu mode followed): the cursor comes back.
-    const u64 escape_frame = VideoCore::GameMenu::last_escape_frame.load();
+    const u64 escape_frame = Render::GameMenu::last_escape_frame.load();
     if (!mode && paused && !on_sent && escape_frame != 0 &&
         Common::Perf::FrameNumber() - escape_frame < 120 &&
         Clock::now() - since > std::chrono::milliseconds{100}) {

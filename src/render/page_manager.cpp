@@ -39,7 +39,7 @@
 #include "common/spin_lock.h"
 #endif
 
-namespace VideoCore {
+namespace Render {
 
 struct PageManager::Impl {
     struct PageState {
@@ -99,7 +99,7 @@ struct PageManager::Impl {
     /// lock for each page of it, and taking and releasing them cost about as much as the rest of
     /// going over the pages.
     static constexpr size_t LOCK_GROUP_BITS = 6;
-    inline static Vulkan::Rasterizer* rasterizer;
+    inline static Render::Vk::Rasterizer* rasterizer;
 
     Impl() = default;
     virtual ~Impl() = default;
@@ -319,7 +319,7 @@ private:
     int uffd;
 
 public:
-    UffdImpl(Vulkan::Rasterizer* rasterizer_) : Impl() {
+    UffdImpl(Render::Vk::Rasterizer* rasterizer_) : Impl() {
         rasterizer = rasterizer_;
         uffd = syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
         if (uffd == -1) {
@@ -447,7 +447,7 @@ public:
 #endif // __linux__
 
 struct SignalImpl : public PageManager::Impl {
-    SignalImpl(Vulkan::Rasterizer* rasterizer_) : Impl() {
+    SignalImpl(Render::Vk::Rasterizer* rasterizer_) : Impl() {
         rasterizer = rasterizer_;
 
         // Should be called first.
@@ -551,8 +551,8 @@ struct SignalImpl : public PageManager::Impl {
             const char* env = std::getenv("INFAMOUS_HEAP_WRITE_BLOCK");
             return !(env && env[0] == '0');
         }();
-        const VAddr arena_lo = VideoCore::g_particle_arena_lo.load(std::memory_order_relaxed);
-        const VAddr arena_hi = VideoCore::g_particle_arena_hi.load(std::memory_order_relaxed);
+        const VAddr arena_lo = Render::g_particle_arena_lo.load(std::memory_order_relaxed);
+        const VAddr arena_hi = Render::g_particle_arena_hi.load(std::memory_order_relaxed);
         const bool in_heap = addr >= HeapLo && addr < HeapHi;
         const bool in_arena = addr >= arena_lo && addr < arena_hi;
         if (!enabled || (!in_heap && !in_arena)) {
@@ -583,7 +583,7 @@ struct SignalImpl : public PageManager::Impl {
     }
 };
 
-PageManager::PageManager(Vulkan::Rasterizer* rasterizer_) {
+PageManager::PageManager(Render::Vk::Rasterizer* rasterizer_) {
 #ifdef __linux__
     if (EmulatorSettings.IsUserfaultfdTracking()) {
         try {
@@ -620,4 +620,4 @@ void PageManager::UpdatePageWatchersForRegion(VAddr base_addr, const Bounds& bou
     impl->UpdatePageWatchersForRegion(base_addr, bounds, write_mask, read_mask, write_op, read_op);
 }
 
-} // namespace VideoCore
+} // namespace Render

@@ -561,7 +561,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     linker = Common::Singleton<Core::Linker>::Instance();
 
     // Load renderdoc module
-    VideoCore::LoadRenderDoc();
+    Render::LoadRenderDoc();
 
     // Initialize patcher
     if (!id.empty()) {
@@ -610,7 +610,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     if (!std::filesystem::exists(mount_captures_dir)) {
         std::filesystem::create_directory(mount_captures_dir);
     }
-    VideoCore::SetOutputDir(mount_captures_dir, id);
+    Render::SetOutputDir(mount_captures_dir, id);
 
     // Mount system fonts
     const auto& fonts_dir = EmulatorSettings.GetFontsDir();

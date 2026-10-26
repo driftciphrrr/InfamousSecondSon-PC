@@ -11,7 +11,7 @@
 /// Whether the game's pause menu (opened with Escape) is on screen. Its text is drawn with this
 /// vertex shader (~97 draws a frame on the pause screen), as are subtitles and HUD text. The PC
 /// settings overlay shows its prompt in the menu's bottom bar while it is.
-namespace VideoCore::GameMenu {
+namespace Render::GameMenu {
 
 constexpr u64 MenuVertexShader = 0xc60efc26;
 /// The pause screen's panels and images (map, dossier, powers cards); loading screens use it
@@ -57,4 +57,4 @@ inline bool Visible() {
     return pause_mode.load(std::memory_order_relaxed) && recent(last_menu_frame);
 }
 
-} // namespace VideoCore::GameMenu
+} // namespace Render::GameMenu

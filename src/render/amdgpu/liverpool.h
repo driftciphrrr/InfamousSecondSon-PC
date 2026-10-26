@@ -20,7 +20,7 @@
 #include "render/amdgpu/cb_db_extent.h"
 #include "render/amdgpu/regs.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 class Rasterizer;
 }
 
@@ -123,7 +123,7 @@ public:
         vo_port = port;
     }
 
-    void BindRasterizer(Vulkan::Rasterizer* rasterizer_) {
+    void BindRasterizer(Render::Vk::Rasterizer* rasterizer_) {
         rasterizer = rasterizer_;
     }
 
@@ -325,7 +325,7 @@ private:
         static std::array<u8, 48_KB> constants_heap;
     } cblock{};
 
-    Vulkan::Rasterizer* rasterizer{};
+    Render::Vk::Rasterizer* rasterizer{};
     Libraries::VideoOut::VideoOutPort* vo_port{};
     const bool guest_markers_enabled;
     /// INFAMOUS_EARLY_IDLE=1: the guest hears the GPU is idle once its draws are handed to the

@@ -12,7 +12,7 @@
 #include <boost/pool/poolfwd.hpp>
 #include "common/types.h"
 
-namespace VideoCore {
+namespace Render {
 
 template <class T>
 using RangeSetsAllocator =
@@ -322,4 +322,4 @@ private:
     IntervalMap m_ranges_map;
 };
 
-} // namespace VideoCore
+} // namespace Render

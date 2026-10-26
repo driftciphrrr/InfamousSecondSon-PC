@@ -6,11 +6,11 @@
 #include "render/vulkan/vk_instance.h"
 #include "render/texture_cache/sampler.h"
 
-namespace VideoCore {
+namespace Render {
 
-Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sampler,
+Sampler::Sampler(const Render::Vk::Instance& instance, const AmdGpu::Sampler& sampler,
                  const AmdGpu::BorderColorBuffer border_color_base, const bool is_depth) {
-    using namespace Vulkan;
+    using namespace Render::Vk;
     const bool anisotropy_enable = instance.IsAnisotropicFilteringSupported() &&
                                    (AmdGpu::IsAnisoFilter(sampler.xy_mag_filter) ||
                                     AmdGpu::IsAnisoFilter(sampler.xy_min_filter));
@@ -71,4 +71,4 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
 
 Sampler::~Sampler() = default;
 
-} // namespace VideoCore
+} // namespace Render

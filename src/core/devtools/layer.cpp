@@ -33,7 +33,7 @@
 #include "widget/module_list.h"
 #include "widget/shader_list.h"
 
-extern std::unique_ptr<Vulkan::Presenter> presenter;
+extern std::unique_ptr<Render::Vk::Presenter> presenter;
 
 using namespace ImGui;
 using namespace ::Core::Devtools;
@@ -441,7 +441,7 @@ void L::Draw() {
         // With frame generation the big number is the frames shown, and the game's own rate
         // (what the colour and the graph follow) stands where the frame time does.
         const u32 shown_per_frame =
-            Vulkan::Dlss::g_frames_shown_per_frame.load(std::memory_order_relaxed);
+            Render::Vk::Dlss::g_frames_shown_per_frame.load(std::memory_order_relaxed);
         const std::string number = fmt::format(
             "{}", static_cast<int>(std::round(rate * static_cast<float>(shown_per_frame))));
         const std::string time =

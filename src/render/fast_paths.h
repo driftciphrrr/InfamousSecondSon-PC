@@ -11,7 +11,7 @@
 /// Shortcuts on the GPU command thread that skip work a draw would redo unchanged (remembered
 /// render state, texture sets). On by default; the Home key switches them all off and on again
 /// while playing, so their effect can be compared in one run (the 10 s Perf lines show both).
-namespace VideoCore::FastPaths {
+namespace Render::FastPaths {
 
 inline std::atomic<bool> enabled{true};
 
@@ -25,4 +25,4 @@ inline void Toggle() {
     LOG_INFO(Render, "Fast paths switched {}", now ? "ON" : "OFF");
 }
 
-} // namespace VideoCore::FastPaths
+} // namespace Render::FastPaths

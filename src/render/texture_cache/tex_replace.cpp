@@ -24,7 +24,7 @@
 #include "render/texture_cache/image_info.h"
 #include "render/texture_cache/tex_replace.h"
 
-namespace VideoCore::TexReplace {
+namespace Render::TexReplace {
 
 namespace {
 
@@ -248,4 +248,4 @@ bool SwapRedBlue(const ImageInfo& info) {
     }
 }
 
-} // namespace VideoCore::TexReplace
+} // namespace Render::TexReplace

@@ -24,7 +24,7 @@ struct FSRConstants {
     uvec4 Sample;
 };
 
-namespace Vulkan::HostPasses {
+namespace Render::Vk::HostPasses {
 
 void FsrPass::Create(vk::Device device, VmaAllocator allocator, u32 num_images) {
     this->device = device;
@@ -124,8 +124,8 @@ void FsrPass::Create(vk::Device device, VmaAllocator allocator, u32 num_images) 
     for (int i = 0; i < num_images; ++i) {
         auto& img = available_imgs[i];
         img.id = i;
-        img.intermediary_image = VideoCore::UniqueImage(device, allocator);
-        img.output_image = VideoCore::UniqueImage(device, allocator);
+        img.intermediary_image = Render::UniqueImage(device, allocator);
+        img.output_image = Render::UniqueImage(device, allocator);
     }
 }
 
@@ -452,4 +452,4 @@ void FsrPass::CreateImages(Img& img) const {
     SetObjectName(device, img.output_image_view.get(), "FSR Output ImageView #{}", img.id);
 }
 
-} // namespace Vulkan::HostPasses
+} // namespace Render::Vk::HostPasses

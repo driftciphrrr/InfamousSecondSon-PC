@@ -10,20 +10,20 @@
 #include "render/amdgpu/resource.h"
 #include "render/vulkan/vk_common.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 class Instance;
 }
 
-namespace VideoCore {
+namespace Render {
 
 /// Added to every sampler's LOD bias: negative while DLSS upscales (log2 of render / output
 /// width, as NVIDIA asks), so textures keep the sharpness of the output resolution instead of
-/// the smaller render's mip levels. Set by Vulkan::Dlss::Upscaler at each flip.
+/// the smaller render's mip levels. Set by Render::Vk::Dlss::Upscaler at each flip.
 inline std::atomic<float> g_extra_lod_bias{0.0f};
 
 class Sampler : public Common::LRUNode<> {
 public:
-    explicit Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sampler,
+    explicit Sampler(const Render::Vk::Instance& instance, const AmdGpu::Sampler& sampler,
                      const AmdGpu::BorderColorBuffer border_color_base, bool is_depth);
     ~Sampler();
 
@@ -43,4 +43,4 @@ private:
     vk::UniqueSampler handle;
 };
 
-} // namespace VideoCore
+} // namespace Render

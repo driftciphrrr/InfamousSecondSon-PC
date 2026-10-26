@@ -4,7 +4,7 @@
 #include "common/assert.h"
 #include "render/vulkan/vk_shader_util.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
     const vk::ShaderModuleCreateInfo shader_info = {
@@ -18,4 +18,4 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
     return module;
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

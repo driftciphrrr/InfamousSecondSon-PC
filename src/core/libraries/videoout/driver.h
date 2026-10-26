@@ -11,7 +11,7 @@
 #include <mutex>
 #include <queue>
 
-namespace Vulkan {
+namespace Render::Vk {
 struct Frame;
 }
 
@@ -94,7 +94,7 @@ public:
 
 private:
     struct Request {
-        Vulkan::Frame* frame;
+        Render::Vk::Frame* frame;
         VideoOutPort* port;
         s64 flip_arg;
         s32 index;

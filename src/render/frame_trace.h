@@ -19,7 +19,7 @@
 /// A text trace of every draw and dispatch of a few frames, asked for with the capture hotkey
 /// when RenderDoc is not loaded: shaders, render targets, blending, textures and buffers bound,
 /// and draws or dispatches skipped with why. Written to log\frame_trace_<time>.txt.
-namespace VideoCore::FrameTrace {
+namespace Render::FrameTrace {
 
 inline constexpr int TracedFrames = 3;
 
@@ -117,4 +117,4 @@ inline void OnFlip() {
     text.shrink_to_fit();
 }
 
-} // namespace VideoCore::FrameTrace
+} // namespace Render::FrameTrace

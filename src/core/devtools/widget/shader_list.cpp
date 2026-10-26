@@ -18,7 +18,7 @@
 #include "render/vulkan/vk_presenter.h"
 #include "render/vulkan/vk_rasterizer.h"
 
-extern std::unique_ptr<Vulkan::Presenter> presenter;
+extern std::unique_ptr<Render::Vk::Presenter> presenter;
 
 using namespace ImGui;
 

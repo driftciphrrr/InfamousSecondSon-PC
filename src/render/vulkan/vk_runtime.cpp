@@ -21,7 +21,7 @@
 
 #include <vulkan/vulkan_format_traits.hpp>
 
-namespace Vulkan {
+namespace Render::Vk {
 
 static vk::ImageType ConvertImageType(AmdGpu::ImageType type) noexcept {
     switch (type) {
@@ -39,8 +39,8 @@ static vk::ImageType ConvertImageType(AmdGpu::ImageType type) noexcept {
     }
 }
 
-static std::pair<u32, u32> SanitizeCopyLayers(const VideoCore::ImageInfo& src_info,
-                                              const VideoCore::ImageInfo& dst_info,
+static std::pair<u32, u32> SanitizeCopyLayers(const Render::ImageInfo& src_info,
+                                              const Render::ImageInfo& dst_info,
                                               const u32 depth) {
     const auto vk_src_type = ConvertImageType(src_info.type);
     const auto vk_dst_type = ConvertImageType(dst_info.type);
@@ -106,7 +106,7 @@ static u32 BufferImageCopySize(const vk::BufferImageCopy& copy, const vk::Format
 
 Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_}, staging_pool{instance_, scheduler_} {
-    blit_helper = std::make_unique<VideoCore::BlitHelper>(instance, scheduler);
+    blit_helper = std::make_unique<Render::BlitHelper>(instance, scheduler);
 
     memory_barrier.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
     memory_barrier.dstAccessMask =
@@ -117,7 +117,7 @@ void Runtime::TickFrame() {
     staging_pool.TickFrame();
 }
 
-void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
+void Runtime::CopyBuffer(const Render::Buffer* src, const Render::Buffer* dst,
                          std::span<const vk::BufferCopy> copies) {
     scheduler.EndRendering();
 
@@ -140,7 +140,7 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
     }
 }
 
-void Runtime::UploadBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
+void Runtime::UploadBuffer(const Render::Buffer* src, const Render::Buffer* dst,
                            std::span<const vk::BufferCopy> copies) {
     // Each upload between draws ended the render pass and made the next draw wait for it behind
     // a barrier, over a hundred times a frame in inFAMOUS Second Son. The session's upload
@@ -167,13 +167,13 @@ void Runtime::UploadBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer
     }
 }
 
-bool Runtime::WouldUploadInOrder(const VideoCore::Buffer* dst, u64 offset, u64 size) const {
+bool Runtime::WouldUploadInOrder(const Render::Buffer* dst, u64 offset, u64 size) const {
     const u64 session = scheduler.SessionId();
     return untracked_session == session || dst->accesses.session.Overlaps(offset, offset + size,
                                                                           session);
 }
 
-void Runtime::NoteBufferRead(const VideoCore::Buffer* handle, u64 offset, u64 size) {
+void Runtime::NoteBufferRead(const Render::Buffer* handle, u64 offset, u64 size) {
     handle->accesses.session.Add(offset, offset + size, scheduler.SessionId());
 }
 
@@ -181,7 +181,7 @@ void Runtime::NoteUntrackedAccess() {
     untracked_session = scheduler.SessionId();
 }
 
-void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32 value) {
+void Runtime::FillBuffer(const Render::Buffer* dst, u64 offset, u64 size, u32 value) {
     scheduler.EndRendering();
 
     if (IsBufferAccessed(dst, offset, size, true)) {
@@ -194,7 +194,7 @@ void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32
                  vk::AccessFlagBits2::eTransferWrite);
 }
 
-void Runtime::InlineData(VideoCore::Buffer* dst, u64 offset, u32 value) {
+void Runtime::InlineData(Render::Buffer* dst, u64 offset, u32 value) {
     scheduler.EndRendering();
 
     if (IsBufferAccessed(dst, offset, sizeof(value), true)) {
@@ -207,15 +207,15 @@ void Runtime::InlineData(VideoCore::Buffer* dst, u64 offset, u32 value) {
                  vk::AccessFlagBits2::eTransferWrite);
 }
 
-bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
+bool Runtime::Transit(Render::Image* image, vk::ImageLayout dst_layout,
                       vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access,
-                      std::optional<VideoCore::SubresourceRange> subres_range) {
+                      std::optional<Render::SubresourceRange> subres_range) {
     const size_t prev_num_barriers = static_cast<size_t>(image_barriers.size());
     image->GetBarriers(image_barriers, dst_layout, dst_access, dst_stage, subres_range);
     return image_barriers.size() != prev_num_barriers;
 }
 
-void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
+void Runtime::UploadImage(Render::Image* dst, const Render::Buffer* src,
                           std::span<const vk::BufferImageCopy> upload_copies) {
     SetBackingSamples(dst, dst->info.num_samples, false);
     scheduler.EndRendering();
@@ -241,10 +241,10 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                      vk::AccessFlagBits2::eTransferRead);
     }
 
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->flags &= ~Render::ImageFlagBits::Dirty;
 }
 
-void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
+void Runtime::DownloadImage(Render::Image* src, const Render::Buffer* dst,
                             std::span<const vk::BufferImageCopy> download_copies) {
     SetBackingSamples(src, src->info.num_samples);
     scheduler.EndRendering();
@@ -271,7 +271,7 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
     }
 }
 
-void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
+void Runtime::CopyImage(Render::Image* src, Render::Image* dst) {
     const u32 num_mips = std::min(src->info.resources.levels, dst->info.resources.levels);
 
     // Format mismatch warning (safe but useful)
@@ -365,12 +365,12 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
     cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                      vk::ImageLayout::eTransferDstOptimal, regions);
 
-    dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->flags |= (src->flags & Render::ImageFlagBits::GpuModified);
+    dst->flags &= ~Render::ImageFlagBits::Dirty;
 }
 
-void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
-                                  const VideoCore::Buffer* buffer, u64 offset) {
+void Runtime::CopyImageWithBuffer(Render::Image* src, Render::Image* dst,
+                                  const Render::Buffer* buffer, u64 offset) {
     const u32 num_mips = std::min(src->info.resources.levels, dst->info.resources.levels);
     const u32 num_layers = std::min(src->info.resources.layers, dst->info.resources.layers);
     ASSERT(src->info.resources.layers == dst->info.resources.layers && num_mips == 1);
@@ -425,11 +425,11 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
     cmdbuf.copyBufferToImage(buffer->Handle(), dst->GetImage(),
                              vk::ImageLayout::eTransferDstOptimal, buffer_copy);
 
-    dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->flags |= (src->flags & Render::ImageFlagBits::GpuModified);
+    dst->flags &= ~Render::ImageFlagBits::Dirty;
 }
 
-void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32 slice) {
+void Runtime::CopyMip(Render::Image* src, Render::Image* dst, u32 mip, u32 slice) {
     const auto dst_dim = dst->info.props.is_block ? 2 : 0;
     const auto mip_block_w = std::max(dst->info.size.width >> (mip + dst_dim), 1u);
     const auto mip_block_h = std::max(dst->info.size.height >> (mip + dst_dim), 1u);
@@ -477,11 +477,11 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
     cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                      vk::ImageLayout::eTransferDstOptimal, image_copy);
 
-    dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->flags |= (src->flags & Render::ImageFlagBits::GpuModified);
+    dst->flags &= ~Render::ImageFlagBits::Dirty;
 }
 
-void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
+void Runtime::CopyColorAndDepth(Render::Image* src, Render::Image* dst) {
     if (src->info.num_samples == 1 && dst->info.num_samples == 1) {
         if (instance.IsMaintenance8Supported() ||
             src->info.props.is_depth == dst->info.props.is_depth) {
@@ -490,7 +490,7 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
             // Perform depth from/to color copy using the intermediate copy buffer.
             static constexpr size_t COPY_BUFFER_SIZE = 128_MB;
             const auto copy_ref =
-                staging_pool.Request(COPY_BUFFER_SIZE, VideoCore::MemoryType::DeviceLocal);
+                staging_pool.Request(COPY_BUFFER_SIZE, Render::MemoryType::DeviceLocal);
             CopyImageWithBuffer(src, dst, copy_ref.buffer, copy_ref.offset);
         }
     } else if (src->info.num_samples == 1 && dst->info.num_samples > 1 &&
@@ -515,8 +515,8 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
     }
 }
 
-void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
-                               const VideoCore::SubresourceRange& sub_range) {
+void Runtime::CopyDepthStencil(Render::Image* src, Render::Image* dst,
+                               const Render::SubresourceRange& sub_range) {
     scheduler.EndRendering();
 
     bool needs_flush =
@@ -552,13 +552,13 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
     cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
                      vk::ImageLayout::eTransferDstOptimal, region);
 
-    dst->flags |= VideoCore::ImageFlagBits::GpuModified;
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->flags |= Render::ImageFlagBits::GpuModified;
+    dst->flags &= ~Render::ImageFlagBits::Dirty;
 }
 
-void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
-                           const VideoCore::SubresourceRange& src_range,
-                           const VideoCore::SubresourceRange& dst_range) {
+void Runtime::ResolveImage(Render::Image* src, Render::Image* dst,
+                           const Render::SubresourceRange& src_range,
+                           const Render::SubresourceRange& dst_range) {
     SetBackingSamples(dst, 1, false);
     scheduler.EndRendering();
 
@@ -618,11 +618,11 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
                             vk::ImageLayout::eTransferDstOptimal, region);
     }
 
-    dst->flags |= VideoCore::ImageFlagBits::GpuModified;
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->flags |= Render::ImageFlagBits::GpuModified;
+    dst->flags &= ~Render::ImageFlagBits::Dirty;
 }
 
-void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
+void Runtime::ClearImage(Render::Image* dst, const Render::SubresourceRange& range,
                          const vk::ClearValue& clear_value) {
     scheduler.EndRendering();
 
@@ -644,11 +644,11 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
     cmdbuf.clearColorImage(dst->GetImage(), vk::ImageLayout::eTransferDstOptimal, clear_value.color,
                            vk_range);
 
-    dst->flags |= VideoCore::ImageFlagBits::GpuModified;
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->flags |= Render::ImageFlagBits::GpuModified;
+    dst->flags &= ~Render::ImageFlagBits::Dirty;
 }
 
-void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool copy_backing) {
+void Runtime::SetBackingSamples(Render::Image* image, u32 num_samples, bool copy_backing) {
     auto& backing = image->backing;
     auto& backing_images = image->backing_images;
     const auto& info = image->info;
@@ -656,19 +656,19 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
         return;
     }
     ASSERT_MSG(!image->info.props.is_depth, "Swapping samples is only valid for color images");
-    VideoCore::Image::BackingImage* new_backing;
+    Render::Image::BackingImage* new_backing;
     auto it = std::ranges::find(backing_images, num_samples,
-                                &VideoCore::Image::BackingImage::num_samples);
+                                &Render::Image::BackingImage::num_samples);
     if (it == backing_images.end()) {
         auto new_image_ci = backing->image.image_ci;
         new_image_ci.samples = LiverpoolToVK::NumSamples(num_samples, image->supported_samples);
 
         new_backing = &backing_images.emplace_back();
         new_backing->num_samples = num_samples;
-        new_backing->image = VideoCore::UniqueImage{instance.GetDevice(), instance.GetAllocator()};
+        new_backing->image = Render::UniqueImage{instance.GetDevice(), instance.GetAllocator()};
         new_backing->image.Create(new_image_ci);
 
-        Vulkan::SetObjectName(instance.GetDevice(), new_backing->image.image,
+        Render::Vk::SetObjectName(instance.GetDevice(), new_backing->image.image,
                               "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{} (backing)",
                               info.size.width, info.size.height, info.size.depth,
                               AmdGpu::NameOf(info.tile_mode), vk::to_string(info.pixel_format),
@@ -726,20 +726,20 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
     backing = new_backing;
 }
 
-bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
+bool Runtime::IsBufferAccessed(const Render::Buffer* handle, u64 offset, u64 size,
                                bool check_read_access) {
     const auto& accesses = handle->accesses;
     return accesses.writes.Overlaps(offset, offset + size, barrier_epoch) ||
            (check_read_access && accesses.reads.Overlaps(offset, offset + size, barrier_epoch));
 }
 
-bool Runtime::IsTouchedInSession(const VideoCore::Buffer* handle, u64 offset, u64 size) const {
+bool Runtime::IsTouchedInSession(const Render::Buffer* handle, u64 offset, u64 size) const {
     const u64 session = scheduler.SessionId();
     return untracked_session == session ||
            handle->accesses.session.Overlaps(offset, offset + size, session);
 }
 
-void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size,
+void Runtime::AccessBuffer(const Render::Buffer* handle, u64 offset, u64 size,
                            vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
                            bool guest_dispatch) {
     constexpr static vk::AccessFlags2 READ_MASK =
@@ -933,4 +933,4 @@ void Runtime::FlushBarriers() {
     other_access_since_barrier = false;
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

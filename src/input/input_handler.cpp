@@ -1127,17 +1127,17 @@ void ControllerOutput::FinalizeUpdate(u8 gamepad_index) {
             break;
         case HOTKEY_DUMP_FRAME_TEXTURES:
             if (new_button_state) {
-                VideoCore::TextureReplacer::RequestFrameDump();
+                Render::TextureReplacer::RequestFrameDump();
             }
             break;
         case HOTKEY_TOGGLE_FAST_PATHS:
             if (new_button_state) {
-                VideoCore::FastPaths::Toggle();
+                Render::FastPaths::Toggle();
             }
             break;
         case HOTKEY_TOGGLE_DLSS:
             if (new_button_state) {
-                Vulkan::Dlss::ToggleByUser();
+                Render::Vk::Dlss::ToggleByUser();
             }
             break;
         case HOTKEY_SKIP_CUTSCENE:

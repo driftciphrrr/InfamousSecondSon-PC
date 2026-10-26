@@ -12,12 +12,12 @@
 #include "render/amdgpu/regs_primitive.h"
 #include "render/vulkan/vk_pipeline_common.h"
 
-namespace VideoCore {
+namespace Render {
 class BufferCache;
 class TextureCache;
-} // namespace VideoCore
+} // namespace Render
 
-namespace Vulkan {
+namespace Render::Vk {
 
 static constexpr u32 MaxShaderStages = static_cast<u32>(Shader::SwStage::NumLogicalStages);
 static constexpr u32 MaxVertexBufferCount = 32;
@@ -137,18 +137,18 @@ struct ClipDistanceShaderKey {
     }
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk
 
 template <>
-struct std::hash<Vulkan::GraphicsPipelineKey> {
-    std::size_t operator()(const Vulkan::GraphicsPipelineKey& key) const noexcept {
+struct std::hash<Render::Vk::GraphicsPipelineKey> {
+    std::size_t operator()(const Render::Vk::GraphicsPipelineKey& key) const noexcept {
         return XXH3_64bits(&key, sizeof(key));
     }
 };
 
 template <>
-struct std::hash<Vulkan::ClipDistanceShaderKey> {
-    std::size_t operator()(const Vulkan::ClipDistanceShaderKey& key) const noexcept {
+struct std::hash<Render::Vk::ClipDistanceShaderKey> {
+    std::size_t operator()(const Render::Vk::ClipDistanceShaderKey& key) const noexcept {
         return XXH3_64bits(&key, sizeof(key));
     }
 };

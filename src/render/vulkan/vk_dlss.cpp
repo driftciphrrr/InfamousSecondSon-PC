@@ -34,7 +34,7 @@
 #include <sl_reflex.h>
 #endif
 
-namespace Vulkan::Dlss {
+namespace Render::Vk::Dlss {
 
 void ToggleByUser() {
     if (!g_ready.load(std::memory_order_relaxed)) {
@@ -343,7 +343,7 @@ void Marker(sl::PCLMarker marker, u64 frame) {
 void ApplyOptions(bool frame_has_inputs) {
     // Off in the game's pause menu too (Escape): NVIDIA wants it off in menus, and left on there
     // its presents waited 500 ms each on fences that never came, freezing the game.
-    const bool paused = VideoCore::GameMenu::pause_mode.load(std::memory_order_relaxed);
+    const bool paused = Render::GameMenu::pause_mode.load(std::memory_order_relaxed);
     const u32 fg = g_fg_ok && frame_has_inputs && !paused &&
                            g_user_on.load(std::memory_order_relaxed)
                        ? std::min(g_fg_frames.load(std::memory_order_relaxed), g_fg_max)
@@ -970,4 +970,4 @@ void TagFrameGenInputs(vk::CommandBuffer, const EvalImage&, const EvalImage&, co
 
 #endif
 
-} // namespace Vulkan::Dlss
+} // namespace Render::Vk::Dlss

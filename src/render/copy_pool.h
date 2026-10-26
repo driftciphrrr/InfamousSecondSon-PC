@@ -15,7 +15,7 @@
 #include "common/types.h"
 #include "core/memory.h"
 
-namespace VideoCore {
+namespace Render {
 
 /// Copies large ranges of guest memory into staging memory on several threads. One thread fills
 /// write-combined staging memory at only 2-3 GB/s, so the 50-100 MB the game streams in while
@@ -131,4 +131,4 @@ private:
     std::vector<std::jthread> workers;
 };
 
-} // namespace VideoCore
+} // namespace Render

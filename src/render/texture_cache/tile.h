@@ -14,7 +14,7 @@ namespace AmdGpu {
 enum class TileMode : u32;
 }
 
-namespace VideoCore {
+namespace Render {
 
 // clang-format off
 // The table of macro tiles parameters for given tiling index (row) and bpp (column)
@@ -447,4 +447,4 @@ constexpr auto Pow2Bcn128ImageTable = [] {
     return entry;
 }();
 
-} // namespace VideoCore
+} // namespace Render

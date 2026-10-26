@@ -6,7 +6,7 @@
 #include <vector>
 #include "common/types.h"
 
-namespace VideoCore {
+namespace Render {
 
 struct ImageInfo;
 
@@ -55,4 +55,4 @@ void NoteInputDevice(bool gamepad);
 bool PicturesActive();
 
 } // namespace TexReplace
-} // namespace VideoCore
+} // namespace Render

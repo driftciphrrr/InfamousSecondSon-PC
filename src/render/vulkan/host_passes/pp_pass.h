@@ -6,11 +6,11 @@
 #include "common/types.h"
 #include "render/vulkan/vk_common.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 class Frame;
 }
 
-namespace Vulkan::HostPasses {
+namespace Render::Vk::HostPasses {
 
 class PostProcessingPass {
 public:
@@ -32,4 +32,4 @@ private:
     vk::UniqueSampler sampler{};
 };
 
-} // namespace Vulkan::HostPasses
+} // namespace Render::Vk::HostPasses

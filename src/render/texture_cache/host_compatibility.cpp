@@ -8,7 +8,7 @@
 #include "common/enum.h"
 #include "render/texture_cache/host_compatibility.h"
 
-namespace VideoCore {
+namespace Render {
 
 /**
  * @brief All classes of format compatibility according to the Vulkan specification
@@ -217,4 +217,4 @@ bool IsVulkanFormatCompatible(vk::Format base, vk::Format view) {
     return (base_comp & view_comp) == view_comp;
 }
 
-} // namespace VideoCore
+} // namespace Render

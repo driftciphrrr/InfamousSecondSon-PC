@@ -18,7 +18,7 @@
 #include "render/vulkan/vk_shader_util.h"
 #include "render/texture_cache/sampler.h"
 
-namespace Vulkan::Dlss {
+namespace Render::Vk::Dlss {
 
 namespace {
 constexpr vk::ImageUsageFlags SceneUsage =
@@ -132,9 +132,9 @@ void Upscaler::SetOutputSize(u32 width, u32 height, u32 render_width, u32 render
         bias = std::round((std::log2(static_cast<float>(render_width) / width) - 1.0f) * 16.0f) /
                16.0f;
     }
-    if (bias != VideoCore::g_extra_lod_bias.load(std::memory_order_relaxed)) {
+    if (bias != Render::g_extra_lod_bias.load(std::memory_order_relaxed)) {
         LOG_INFO(Render_Vulkan, "DLSS upscale: texture LOD bias {:.3f}", bias);
-        VideoCore::g_extra_lod_bias.store(bias, std::memory_order_relaxed);
+        Render::g_extra_lod_bias.store(bias, std::memory_order_relaxed);
     }
 }
 
@@ -147,7 +147,7 @@ void Upscaler::Resize(vk::Extent2D size) {
     }
     const auto make = [&](vk::Format format, const char* name) {
         auto t = std::make_unique<Target>();
-        t->image = VideoCore::UniqueImage(device, instance.GetAllocator());
+        t->image = Render::UniqueImage(device, instance.GetAllocator());
         t->image.Create(vk::ImageCreateInfo{
             .imageType = vk::ImageType::e2D,
             .format = format,
@@ -271,7 +271,7 @@ void Upscaler::KeepBase(vk::CommandBuffer cmdbuf, vk::Image target, vk::Format f
             retired.emplace_back(flips, std::move(base));
         }
         base = std::make_unique<Target>();
-        base->image = VideoCore::UniqueImage(device, instance.GetAllocator());
+        base->image = Render::UniqueImage(device, instance.GetAllocator());
         base->image.Create(vk::ImageCreateInfo{
             .imageType = vk::ImageType::e2D,
             .format = format,
@@ -419,4 +419,4 @@ Upscaler* GetUpscaler(const Instance& instance) {
     return upscaler;
 }
 
-} // namespace Vulkan::Dlss
+} // namespace Render::Vk::Dlss

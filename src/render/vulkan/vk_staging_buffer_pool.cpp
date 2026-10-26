@@ -12,9 +12,9 @@
 #include "render/vulkan/vk_scheduler.h"
 #include "render/vulkan/vk_staging_buffer_pool.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
-using VideoCore::MemoryType;
+using Render::MemoryType;
 
 namespace {
 
@@ -71,7 +71,7 @@ StagingBufferRef StagingBufferPool::RequestFromRing(Ring& ring, u64 size, u64 al
             best_offset = 0;
         } else {
             best = &ring.blocks.emplace_back(Block{
-                .buffer = std::make_unique<VideoCore::StreamBuffer>(instance, scheduler, type,
+                .buffer = std::make_unique<Render::StreamBuffer>(instance, scheduler, type,
                                                                     BLOCK_SIZE),
                 .last_used_frame = frame,
             });
@@ -130,7 +130,7 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
 
     if (!best) {
         best = &cache.emplace_back(LargeBuffer{
-            .buffer = std::make_unique<VideoCore::Buffer>(instance, 0, RoundAllocationSize(size),
+            .buffer = std::make_unique<Render::Buffer>(instance, 0, RoundAllocationSize(size),
                                                           type, "StagingBufferPool:Dedicated"),
             .tick = 0,
             .last_used_frame = frame,
@@ -142,7 +142,7 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
     best->last_used_frame = frame;
     best->held = deferred;
 
-    VideoCore::Buffer& buffer = *best->buffer;
+    Render::Buffer& buffer = *best->buffer;
     StagingBufferRef ref{
         .buffer = &buffer,
         .offset = 0,
@@ -233,4 +233,4 @@ void StagingBufferPool::PublishStats() const {
     GpuMemoryViewer::Publish(std::move(group));
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

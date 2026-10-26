@@ -6,7 +6,7 @@
 #include "common/slot_vector.h"
 #include "common/types.h"
 
-namespace VideoCore {
+namespace Render {
 
 using ImageId = Common::SlotId;
 using ImageViewId = Common::SlotId;
@@ -98,4 +98,4 @@ struct BufferCopy {
     std::size_t size;
 };
 
-} // namespace VideoCore
+} // namespace Render

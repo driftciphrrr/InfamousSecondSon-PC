@@ -34,7 +34,7 @@
 #include "common/types.h"
 #include "render/vulkan/vk_instance.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 class DrawPipe {
 public:
@@ -252,4 +252,4 @@ private:
     std::jthread thread;
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk

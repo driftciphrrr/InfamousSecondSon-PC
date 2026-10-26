@@ -36,7 +36,7 @@
 #include "render/vulkan/vk_scheduler.h"
 #include "render/vulkan/vk_shader_util.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 /// Diagnostic (INFAMOUS_DIAG_QUAD_TRIS=1): quad lists drawn as triangle lists without the
 /// tessellation that emulates them (wrong pictures), to time what that tessellation costs.
@@ -553,7 +553,7 @@ const GraphicsPipeline* PipelineCache::FindGraphicsPipeline(const DrawIndirectPa
         last_graphics_key = graphics_key;
         last_graphics_pipeline = pipeline;
     };
-    if (VideoCore::FastPaths::Enabled()) {
+    if (Render::FastPaths::Enabled()) {
         for (auto& [key, pipeline] : recent_graphics) {
             if (pipeline && key == graphics_key) {
                 // Swapped with the last one, so two alternating stay found here.
@@ -775,7 +775,7 @@ bool PipelineCache::RefreshGraphicsKey() {
     // copy.
     const u64 serial = liverpool->pipe_dirty.state_serial;
     if (!DrawPipe::OnStageB() && reg_key_valid && serial == reg_key_serial &&
-        VideoCore::FastPaths::Enabled()) {
+        Render::FastPaths::Enabled()) {
         key = reg_key;
     } else {
         BuildRegisterKey(db_enabled, skip_cb_binding);
@@ -924,7 +924,7 @@ bool PipelineCache::RefreshGraphicsStages() {
     fetch_shader = nullptr;
     // Not on the draw pipeline's stage B, whose registers are a copy the serial isn't of.
     const bool memo_enabled = stage_lookup_memo_env && !stage_lookup_memo_off &&
-                              !DrawPipe::OnStageB() && VideoCore::FastPaths::Enabled();
+                              !DrawPipe::OnStageB() && Render::FastPaths::Enabled();
     const u64 state_serial = liverpool->pipe_dirty.state_serial;
     stage_records = {};
 
@@ -959,7 +959,7 @@ bool PipelineCache::RefreshGraphicsStages() {
         }
         auto& memo = stage_lookup_memos[stage_in_idx];
         const u64 cpu_generation =
-            VideoCore::cpu_modified_generation.load(std::memory_order_acquire);
+            Render::cpu_modified_generation.load(std::memory_order_acquire);
         const u64 epoch = memory_epoch ? memory_epoch->load(std::memory_order_acquire) : 0;
         const bool memo_usable =
             memo_enabled && memo.valid && memo.sw_stage == stage_out &&
@@ -1121,7 +1121,7 @@ bool PipelineCache::RefreshGraphicsStages() {
                        "Vertex attribute binding count exceeded limit: {} >= {}", vertex_binding,
                        MaxVertexBufferCount);
             key.vertex_buffer_formats[vertex_binding++] =
-                Vulkan::LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+                Render::Vk::LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
         }
     }
 
@@ -1176,7 +1176,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
 
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
-    Vulkan::SetObjectName(instance.GetDevice(), module, name);
+    Render::Vk::SetObjectName(instance.GetDevice(), module, name);
     if (EmulatorSettings.IsShaderCollect()) {
         DebugState.CollectShader(name, info.sw_stage, module, spv, code,
                                  patch ? *patch : std::span<const u32>{}, is_patched);
@@ -1454,7 +1454,7 @@ void PipelineCache::TranslateShader(PendingShader& pending) {
     } else {
         pending.module = CompileSPV(pending.spv, instance.GetDevice());
     }
-    Vulkan::SetObjectName(instance.GetDevice(), pending.module,
+    Render::Vk::SetObjectName(instance.GetDevice(), pending.module,
                           GetShaderName(info.hw_stage, info.pgm_hash, pending.perm_idx_hint));
 
     if (pending.prebuild_compute) {
@@ -1927,4 +1927,4 @@ std::optional<std::vector<u32>> PipelineCache::GetShaderPatch(u64 hash, Shader::
     file.Read(code);
     return code;
 }
-} // namespace Vulkan
+} // namespace Render::Vk

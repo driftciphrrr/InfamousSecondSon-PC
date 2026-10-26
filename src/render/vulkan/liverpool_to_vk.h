@@ -13,7 +13,7 @@
 #include "render/amdgpu/resource.h"
 #include "render/vulkan/vk_common.h"
 
-namespace Vulkan::LiverpoolToVK {
+namespace Render::Vk::LiverpoolToVK {
 
 vk::StencilOp StencilOp(AmdGpu::StencilFunc op);
 
@@ -139,4 +139,4 @@ static inline vk::Format PromoteFormatToDepth(vk::Format fmt) {
     UNREACHABLE_MSG("Unexpected depth format {}", vk::to_string(fmt));
 }
 
-} // namespace Vulkan::LiverpoolToVK
+} // namespace Render::Vk::LiverpoolToVK

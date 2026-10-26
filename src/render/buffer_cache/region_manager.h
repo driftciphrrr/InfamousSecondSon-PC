@@ -16,7 +16,7 @@
 #include "render/buffer_cache/region_definitions.h"
 #include "render/page_manager.h"
 
-namespace VideoCore {
+namespace Render {
 
 #ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
 using LockType = Common::AdaptiveMutex;
@@ -560,4 +560,4 @@ private:
     LockType mutex;
 };
 
-} // namespace VideoCore
+} // namespace Render

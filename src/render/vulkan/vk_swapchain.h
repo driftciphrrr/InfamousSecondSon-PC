@@ -12,7 +12,7 @@ namespace Frontend {
 class WindowSDL;
 }
 
-namespace Vulkan {
+namespace Render::Vk {
 
 class Instance;
 class Scheduler;
@@ -136,4 +136,4 @@ private:
     bool supports_hdr = false; // SC supports HDR output
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk

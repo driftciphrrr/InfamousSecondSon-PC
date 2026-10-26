@@ -25,11 +25,11 @@ namespace AmdGpu {
 struct Liverpool;
 }
 
-namespace Vulkan {
+namespace Render::Vk {
 class Runtime;
 }
 
-namespace VideoCore {
+namespace Render {
 
 class BufferCache;
 class PageManager;
@@ -108,8 +108,8 @@ public:
     static_assert(std::is_trivially_destructible_v<ImageDesc>);
 
 public:
-    TextureCache(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
-                 Vulkan::Runtime& runtime, AmdGpu::Liverpool* liverpool, BufferCache& buffer_cache,
+    TextureCache(const Render::Vk::Instance& instance, Render::Vk::Scheduler& scheduler,
+                 Render::Vk::Runtime& runtime, AmdGpu::Liverpool* liverpool, BufferCache& buffer_cache,
                  PageManager& tracker);
     ~TextureCache();
 
@@ -506,9 +506,9 @@ private:
     void DumpRecentImages();
 
 private:
-    const Vulkan::Instance& instance;
-    Vulkan::Scheduler& scheduler;
-    Vulkan::Runtime& runtime;
+    const Render::Vk::Instance& instance;
+    Render::Vk::Scheduler& scheduler;
+    Render::Vk::Runtime& runtime;
     AmdGpu::Liverpool* liverpool;
     BufferCache& buffer_cache;
     PageManager& tracker;
@@ -588,4 +588,4 @@ private:
         std::make_unique<std::atomic<u32>[]>(NumImagePageCounts);
 };
 
-} // namespace VideoCore
+} // namespace Render

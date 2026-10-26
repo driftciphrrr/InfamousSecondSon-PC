@@ -24,14 +24,14 @@
 #include "render/texture_cache/texture_cache.h"
 #include "render/texture_cache/tile_manager.h"
 
-namespace VideoCore {
+namespace Render {
 
 static constexpr u32 MAX_IMAGES = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_IMAGE_VIEWS = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_SAMPLERS = std::numeric_limits<u16>::max();
 
-TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
-                           Vulkan::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
+TextureCache::TextureCache(const Render::Vk::Instance& instance_, Render::Vk::Scheduler& scheduler_,
+                           Render::Vk::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
                            BufferCache& buffer_cache_, PageManager& tracker_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, liverpool{liverpool_},
       buffer_cache{buffer_cache_}, tracker{tracker_}, slot_images{MAX_IMAGES},
@@ -706,7 +706,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
         ForEachImageStartingAt(
             desc.info.stencil_addr, desc.info.stencil_size, [&](ImageId image_id, Image& image) {
                 if (image.info.pixel_format == vk::Format::eUndefined ||
-                    Vulkan::LiverpoolToVK::IsFormatStencilCompatible(image.info.pixel_format)) {
+                    Render::Vk::LiverpoolToVK::IsFormatStencilCompatible(image.info.pixel_format)) {
                     stencil_id = image_id;
                 }
             });
@@ -1328,4 +1328,4 @@ void TextureCache::DeleteImage(ImageId image_id) {
     });
 }
 
-} // namespace VideoCore
+} // namespace Render

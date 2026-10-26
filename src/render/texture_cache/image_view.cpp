@@ -12,7 +12,7 @@
 
 #include <magic_enum/magic_enum.hpp>
 
-namespace VideoCore {
+namespace Render {
 
 vk::ImageViewType ConvertImageViewType(AmdGpu::ImageType type) {
     switch (type) {
@@ -56,9 +56,9 @@ ImageViewInfo::ImageViewInfo(const AmdGpu::Image& image, const Shader::ImageReso
     if (is_storage && nfmt == AmdGpu::NumberFormat::Srgb) {
         nfmt = AmdGpu::NumberFormat::Unorm;
     }
-    format = Vulkan::LiverpoolToVK::SurfaceFormat(dfmt, nfmt);
+    format = Render::Vk::LiverpoolToVK::SurfaceFormat(dfmt, nfmt);
     if (desc.is_depth) {
-        format = Vulkan::LiverpoolToVK::PromoteFormatToDepth(format);
+        format = Render::Vk::LiverpoolToVK::PromoteFormatToDepth(format);
     }
 
     range.base.level = image.base_level;
@@ -97,12 +97,12 @@ ImageViewInfo::ImageViewInfo(const AmdGpu::ColorBuffer& col_buffer) noexcept {
     range.extent.layers = col_buffer.NumSlices() - range.base.layer;
     type = range.extent.layers > 1 ? AmdGpu::ImageType::Color2DArray : AmdGpu::ImageType::Color2D;
     format =
-        Vulkan::LiverpoolToVK::SurfaceFormat(col_buffer.GetDataFmt(), col_buffer.GetNumberFmt());
+        Render::Vk::LiverpoolToVK::SurfaceFormat(col_buffer.GetDataFmt(), col_buffer.GetNumberFmt());
 }
 
 ImageViewInfo::ImageViewInfo(const AmdGpu::DepthBuffer& depth_buffer, AmdGpu::DepthView view,
                              AmdGpu::DepthControl ctl) {
-    format = Vulkan::LiverpoolToVK::DepthFormat(depth_buffer.z_info.format,
+    format = Render::Vk::LiverpoolToVK::DepthFormat(depth_buffer.z_info.format,
                                                 depth_buffer.stencil_info.format);
     is_storage = ctl.depth_write_enable;
     range.base.layer = view.slice_start;
@@ -110,7 +110,7 @@ ImageViewInfo::ImageViewInfo(const AmdGpu::DepthBuffer& depth_buffer, AmdGpu::De
     type = range.extent.layers > 1 ? AmdGpu::ImageType::Color2DArray : AmdGpu::ImageType::Color2D;
 }
 
-ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info_,
+ImageView::ImageView(const Render::Vk::Instance& instance, const ImageViewInfo& info_,
                      const Image& image)
     : info{info_} {
     vk::ImageViewUsageCreateInfo usage_ci{.usage = image.usage_flags};
@@ -128,19 +128,19 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
     vk::Format format = info.format;
     vk::ImageAspectFlags aspect = image.aspect_mask;
     if (image.aspect_mask & vk::ImageAspectFlagBits::eDepth &&
-        Vulkan::LiverpoolToVK::IsFormatDepthCompatible(format)) {
+        Render::Vk::LiverpoolToVK::IsFormatDepthCompatible(format)) {
         format = image.info.pixel_format;
         aspect = vk::ImageAspectFlagBits::eDepth;
     }
     if (image.aspect_mask & vk::ImageAspectFlagBits::eStencil &&
-        Vulkan::LiverpoolToVK::IsFormatStencilCompatible(format)) {
+        Render::Vk::LiverpoolToVK::IsFormatStencilCompatible(format)) {
         format = image.info.pixel_format;
         aspect = vk::ImageAspectFlagBits::eStencil;
     }
 
     const auto components = info.mapping == AmdGpu::IdentityMapping
                                 ? vk::ComponentMapping{}
-                                : Vulkan::LiverpoolToVK::ComponentMapping(info.mapping);
+                                : Render::Vk::LiverpoolToVK::ComponentMapping(info.mapping);
 
     const vk::ImageViewCreateInfo image_view_ci = {
         .pNext = &usage_ci,
@@ -169,7 +169,7 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
     const auto view_aspect = aspect & vk::ImageAspectFlagBits::eDepth     ? "Depth"
                              : aspect & vk::ImageAspectFlagBits::eStencil ? "Stencil"
                                                                           : "Color";
-    Vulkan::SetObjectName(
+    Render::Vk::SetObjectName(
         instance.GetDevice(), *image_view, "ImageView {}x{}x{} {:#x}:{:#x} {}:{} {}:{} ({})",
         image.info.size.width, image.info.size.height, image.info.size.depth,
         image.info.guest_address, image.info.guest_size, info.range.base.level,
@@ -179,4 +179,4 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
 
 ImageView::~ImageView() = default;
 
-} // namespace VideoCore
+} // namespace Render

@@ -15,7 +15,7 @@
 #include "render/vulkan/vk_pipeline_common.h"
 #include "render/vulkan/vk_scheduler.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 Pipeline::Pipeline(const Instance& instance_, Scheduler& scheduler_, DescriptorHeap& desc_heap_,
                    const Shader::Profile& profile_, vk::PipelineCache pipeline_cache_,
@@ -181,4 +181,4 @@ std::string Pipeline::GetDebugString() const {
     return stage_desc;
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

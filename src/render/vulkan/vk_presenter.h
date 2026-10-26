@@ -26,7 +26,7 @@ namespace AmdGpu {
 struct Liverpool;
 }
 
-namespace Vulkan {
+namespace Render::Vk {
 
 struct Frame {
     u32 width;
@@ -94,7 +94,7 @@ public:
     }
 
     /// Called on a game thread.
-    VideoCore::Image& RegisterVideoOutSurface(
+    Render::Image& RegisterVideoOutSurface(
         const Libraries::VideoOut::BufferAttributeGroup& attribute, VAddr cpu_address);
 
     bool IsVideoOutSurface(const AmdGpu::ColorBuffer& color_buffer) const;
@@ -151,7 +151,7 @@ private:
     Swapchain swapchain;
     Runtime runtime;
     std::unique_ptr<Rasterizer> rasterizer;
-    VideoCore::TextureCache& texture_cache;
+    Render::TextureCache& texture_cache;
     vk::UniqueCommandPool command_pool;
     std::vector<Frame> present_frames;
     std::queue<Frame*> free_queue;
@@ -171,4 +171,4 @@ private:
     std::jthread present_thread;
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk

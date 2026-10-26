@@ -16,7 +16,7 @@ enum class WindowSystemType : u8;
 class WindowSDL;
 } // namespace Frontend
 
-namespace Vulkan {
+namespace Render::Vk {
 
 constexpr u32 TargetVulkanApiVersion = VK_API_VERSION_1_3;
 
@@ -71,4 +71,4 @@ static T Check(vk::ResultValue<T> r) {
     return std::move(r.value);
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

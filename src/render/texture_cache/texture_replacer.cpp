@@ -24,7 +24,7 @@
 #include "render/texture_cache/image.h"
 #include "render/texture_cache/texture_replacer.h"
 
-namespace VideoCore {
+namespace Render {
 
 namespace {
 
@@ -161,8 +161,8 @@ void SaveDump(DumpJob& job) {
 
 } // Anonymous namespace
 
-TextureReplacer::TextureReplacer(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
-                                 Vulkan::Runtime& runtime_)
+TextureReplacer::TextureReplacer(const Render::Vk::Instance& instance_, Render::Vk::Scheduler& scheduler_,
+                                 Render::Vk::Runtime& runtime_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_} {
     const char* dump_env = std::getenv("INFAMOUS_DUMP_TEXTURES");
     dump_enabled = dump_env && dump_env[0] == '1';
@@ -562,4 +562,4 @@ bool TextureReplacer::WriteDump(Image& image, u64 hash, const std::filesystem::p
     return true;
 }
 
-} // namespace VideoCore
+} // namespace Render

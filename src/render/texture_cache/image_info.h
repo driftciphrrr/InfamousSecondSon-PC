@@ -25,7 +25,7 @@ namespace Shader {
 struct ImageResource;
 }
 
-namespace VideoCore {
+namespace Render {
 
 struct ImageProperties {
     u32 is_volume : 1;
@@ -86,4 +86,4 @@ struct ImageInfo {
     u32 stencil_size{};
 };
 
-} // namespace VideoCore
+} // namespace Render

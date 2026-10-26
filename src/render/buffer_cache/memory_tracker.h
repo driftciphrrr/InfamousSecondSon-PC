@@ -12,7 +12,7 @@
 #include "common/types.h"
 #include "render/buffer_cache/region_manager.h"
 
-namespace VideoCore {
+namespace Render {
 
 class MemoryTracker {
 public:
@@ -274,4 +274,4 @@ private:
     std::array<RegionManager*, NUM_HIGH_PAGES> top_tier{};
 };
 
-} // namespace VideoCore
+} // namespace Render

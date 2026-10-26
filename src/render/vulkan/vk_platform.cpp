@@ -28,7 +28,7 @@
 #include <mach-o/dyld.h>
 #endif
 
-namespace Vulkan {
+namespace Render::Vk {
 
 static const char* const VALIDATION_LAYER_NAME = "VK_LAYER_KHRONOS_validation";
 static const char* const CRASH_DIAGNOSTIC_LAYER_NAME = "VK_LAYER_LUNARG_crash_diagnostic";
@@ -456,4 +456,4 @@ vk::UniqueDebugUtilsMessengerEXT CreateDebugCallback(vk::Instance instance) {
     return std::move(messenger);
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

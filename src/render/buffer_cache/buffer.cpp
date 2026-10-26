@@ -13,7 +13,7 @@
 
 #include <vk_mem_alloc.h>
 
-namespace VideoCore {
+namespace Render {
 
 std::string_view BufferTypeName(MemoryType type) {
     switch (type) {
@@ -108,7 +108,7 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
     } else {
         buffer_ci.flags |=
             vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
-        buffer = Vulkan::Check(device.createBuffer(buffer_ci));
+        buffer = Render::Vk::Check(device.createBuffer(buffer_ci));
     }
 
     if (with_bda) {
@@ -121,7 +121,7 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
     }
 }
 
-Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
+Buffer::Buffer(const Render::Vk::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
                MemoryType mem_type_, std::string_view debug_name)
     : cpu_addr{cpu_addr_}, size_bytes{size_bytes_}, mem_type{mem_type_},
       buffer{instance.GetDevice(), instance.GetAllocator()} {
@@ -136,9 +136,9 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
 
     const auto device = instance.GetDevice();
     if (!debug_name.empty()) {
-        Vulkan::SetObjectName(device, Handle(), debug_name);
+        Render::Vk::SetObjectName(device, Handle(), debug_name);
     } else {
-        Vulkan::SetObjectName(device, Handle(), "Buffer {:#x}:{:#x}", cpu_addr, size_bytes);
+        Render::Vk::SetObjectName(device, Handle(), "Buffer {:#x}:{:#x}", cpu_addr, size_bytes);
     }
 
     if (mem_type != MemoryType::Sparse) {
@@ -169,13 +169,13 @@ void Buffer::Invalidate(u64 offset, u64 size) {
 constexpr u64 WATCHES_INITIAL_RESERVE = 0x100;
 constexpr u64 WATCHES_RESERVE_CHUNK = 0x100;
 
-StreamBuffer::StreamBuffer(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler_,
+StreamBuffer::StreamBuffer(const Render::Vk::Instance& instance, Render::Vk::Scheduler& scheduler_,
                            MemoryType mem_type, u64 size_bytes)
     : Buffer{instance, 0, size_bytes, mem_type}, scheduler{scheduler_},
       non_coherent_atom_size{instance.NonCoherentAtomSize()} {
     ReserveWatches(current_watches, WATCHES_INITIAL_RESERVE);
     ReserveWatches(previous_watches, WATCHES_INITIAL_RESERVE);
-    Vulkan::SetObjectName(instance.GetDevice(), Handle(), "StreamBuffer({}):{:#x}",
+    Render::Vk::SetObjectName(instance.GetDevice(), Handle(), "StreamBuffer({}):{:#x}",
                           BufferTypeName(mem_type), size_bytes);
 }
 
@@ -281,4 +281,4 @@ bool StreamBuffer::WaitPendingOperations(u64 requested_upper_bound, bool allow_w
     return true;
 }
 
-} // namespace VideoCore
+} // namespace Render

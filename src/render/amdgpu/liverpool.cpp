@@ -150,7 +150,7 @@ const bool ordered_readback = [] {
     return env && env[0] == '1';
 }();
 
-void RunOrderedCommand(Vulkan::Rasterizer&, const u8* data, u32) {
+void RunOrderedCommand(Render::Vk::Rasterizer&, const u8* data, u32) {
     Common::UniqueFunction<void>* callback;
     std::memcpy(&callback, data, sizeof(callback));
     (*callback)();
@@ -279,7 +279,7 @@ void Liverpool::Process(std::stop_token stoken) {
         Common::Perf::StopSamplingCurrentThread();
     };
     gpu_id = std::this_thread::get_id();
-    Vulkan::SetCheckpointThread(Vulkan::CheckpointThread::GpuCommand);
+    Render::Vk::SetCheckpointThread(Render::Vk::CheckpointThread::GpuCommand);
 #ifdef __linux__
     gpu_tid = gettid();
 #endif
@@ -295,7 +295,7 @@ void Liverpool::Process(std::stop_token stoken) {
         }
 
         Common::Perf::ScopedStall busy{Common::Perf::Stall::GpuThread};
-        VideoCore::StartCapture();
+        Render::StartCapture();
 
         curr_qid = -1;
 
@@ -355,11 +355,11 @@ void Liverpool::Process(std::stop_token stoken) {
             rasterizer->DrainDrawPipe();
         }
         if (submit_done) {
-            VideoCore::EndCapture();
+            Render::EndCapture();
             if (rasterizer) {
                 const u8 none = 0;
                 rasterizer->RunInOrder(
-                    [](Vulkan::Rasterizer& r, const u8*, u32) {
+                    [](Render::Vk::Rasterizer& r, const u8*, u32) {
                         r.OnSubmit();
                         r.Flush();
                     },
@@ -466,13 +466,13 @@ u32 PacketBytes(const PM4Header* header) {
     return (header->type3.NumWords() + 1) * sizeof(u32);
 }
 
-void WriteFence(Vulkan::Rasterizer& rasterizer, void* address, u64 data, u32 num_bytes) {
+void WriteFence(Render::Vk::Rasterizer& rasterizer, void* address, u64 data, u32 num_bytes) {
     auto* memory = Core::Memory::Instance();
     ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
     rasterizer.OnBackingWritten(reinterpret_cast<VAddr>(address), num_bytes);
 }
 
-void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data, u32) {
+void RunEventWriteEos(Render::Vk::Rasterizer& rasterizer, const u8* data, u32) {
     const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(data);
     rasterizer.OnFence();
     event_eos->SignalFence([&](void* address, u64 value, u32 num_bytes) {
@@ -487,13 +487,13 @@ void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data, u32) {
 }
 
 /// ZPASS_DONE: data = the dump's address, extra = render backend count.
-void RunOcclusionEvent(Vulkan::Rasterizer& rasterizer, const u8* data, u32 pairs) {
+void RunOcclusionEvent(Render::Vk::Rasterizer& rasterizer, const u8* data, u32 pairs) {
     VAddr address;
     std::memcpy(&address, data, sizeof(address));
     rasterizer.OcclusionEvent(address, pairs);
 }
 
-void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data, u32) {
+void RunEventWriteEop(Render::Vk::Rasterizer& rasterizer, const u8* data, u32) {
     const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(data);
     rasterizer.OnFence();
     event_eop->SignalFence(
@@ -504,7 +504,7 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data, u32) {
 }
 
 /// `extra` is the compute pipe whose interrupt to raise.
-void RunReleaseMem(Vulkan::Rasterizer& rasterizer, const u8* data, u32 pipe_id) {
+void RunReleaseMem(Render::Vk::Rasterizer& rasterizer, const u8* data, u32 pipe_id) {
     const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(data);
     rasterizer.OnFence();
     release_mem->SignalFence(
@@ -516,7 +516,7 @@ void RunReleaseMem(Vulkan::Rasterizer& rasterizer, const u8* data, u32 pipe_id) 
         });
 }
 
-void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data, u32) {
+void RunWriteData(Render::Vk::Rasterizer& rasterizer, const u8* data, u32) {
     const auto* header = reinterpret_cast<const PM4Header*>(data);
     const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(data);
     rasterizer.OnFence();
@@ -524,7 +524,7 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data, u32) {
                 (header->type3.count.Value() - 2) * sizeof(u32));
 }
 
-void RunDmaData(Vulkan::Rasterizer& rasterizer, const u8* data, u32) {
+void RunDmaData(Render::Vk::Rasterizer& rasterizer, const u8* data, u32) {
     const auto* dma_data = reinterpret_cast<const PM4DmaData*>(data);
     if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
         rasterizer.FillBuffer(dma_data->dst_addr_lo, dma_data->NumBytes(), dma_data->data, true);
@@ -694,7 +694,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     // The CPU may have written for a new submission since the last one (hot pages). Indirect
     // buffers are part of the submission that calls them.
     if (!std::exchange(entering_indirect_buffer, false)) {
-        VideoCore::BumpHotPageEpoch();
+        Render::BumpHotPageEpoch();
     }
     PrefetchCompute(dcb, mapped_queues[GfxQueueId].cs_state);
 
@@ -757,7 +757,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     // With early idle the flip (the presenter copying the frame) is made on the
                     // draw recording thread after the frame's draws, so this thread goes on with
                     // the next frame instead of waiting for them.
-                    const auto flip = [](Vulkan::Rasterizer&, const u8*, u32) {
+                    const auto flip = [](Render::Vk::Rasterizer&, const u8*, u32) {
                         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
                     };
                     if (early_idle && rasterizer) {
@@ -1302,9 +1302,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
                 // Whatever the CPU wrote before meeting the wait is copied anew (hot pages).
                 SCOPE_EXIT {
-                    VideoCore::BumpHotPageEpoch();
+                    Render::BumpHotPageEpoch();
                 };
-                VideoCore::BumpHotPageEpoch();
+                Render::BumpHotPageEpoch();
                 if (TestWait(*wait_reg_mem)) {
                     break;
                 }
@@ -1415,7 +1415,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 
     // The CPU may have written for a new submission since the last one (hot pages).
     if constexpr (!is_indirect) {
-        VideoCore::BumpHotPageEpoch();
+        Render::BumpHotPageEpoch();
     }
     auto base_addr = reinterpret_cast<VAddr>(acb.data());
     size_t acb_size = acb.size_bytes();
@@ -1646,7 +1646,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 YIELD_ASC(vqid);
             }
             // Whatever the CPU wrote before meeting the wait is copied anew (hot pages).
-            VideoCore::BumpHotPageEpoch();
+            Render::BumpHotPageEpoch();
             break;
         }
         case PM4ItOpcode::ReleaseMem: {

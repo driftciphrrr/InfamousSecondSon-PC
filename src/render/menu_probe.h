@@ -16,7 +16,7 @@
 /// While the pause menu shows, the presenter copies the list's part of the display buffer back
 /// every other frame; Analyse finds the text lines in it, which of them are items (indented under
 /// a heading) and which one is gold (the selection), in the game's 1920x1080 frame.
-namespace VideoCore::MenuProbe {
+namespace Render::MenuProbe {
 
 /// Where the list sits in the game's 1920x1080 frame (its OPTIONS page, measured): labels from
 /// x 412 (headings from 384), values right-aligned at 981, rows 35 apart from y 296 to 976.
@@ -75,4 +75,4 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
 /// The newest rows found, if any were in the last half second.
 std::optional<Layout> Latest();
 
-} // namespace VideoCore::MenuProbe
+} // namespace Render::MenuProbe

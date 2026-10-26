@@ -6,7 +6,7 @@
 #include "render/buffer_cache/buffer.h"
 #include "render/buffer_cache/range_set.h"
 
-namespace VideoCore {
+namespace Render {
 
 class BufferCache;
 
@@ -14,7 +14,7 @@ class FaultManager {
     static constexpr size_t MaxPendingFaults = 8;
 
 public:
-    explicit FaultManager(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
+    explicit FaultManager(const Render::Vk::Instance& instance, Render::Vk::Scheduler& scheduler,
                           BufferCache& buffer_cache, u32 sparse_pagebits, u64 sparse_num_pages);
 
     [[nodiscard]] Buffer* GetFaultBuffer() noexcept {
@@ -24,7 +24,7 @@ public:
     void ProcessFaultBuffer();
 
 private:
-    Vulkan::Scheduler& scheduler;
+    Render::Vk::Scheduler& scheduler;
     BufferCache& buffer_cache;
     RangeSet fault_ranges;
     u64 sparse_pagesize;
@@ -39,4 +39,4 @@ private:
     vk::UniquePipelineLayout fault_process_pipeline_layout;
 };
 
-} // namespace VideoCore
+} // namespace Render

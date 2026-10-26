@@ -15,15 +15,15 @@
 #include "render/texture_cache/image_info.h"
 #include "render/texture_cache/image_view.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 class Instance;
 class Runtime;
-} // namespace Vulkan
+} // namespace Render::Vk
 
 VK_DEFINE_HANDLE(VmaAllocation)
 VK_DEFINE_HANDLE(VmaAllocator)
 
-namespace VideoCore {
+namespace Render {
 
 enum ImageFlagBits : u32 {
     Empty = 0,
@@ -79,7 +79,7 @@ public:
 };
 
 struct Image : public Common::LRUNode<> {
-    explicit Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime,
+    explicit Image(const Render::Vk::Instance& instance, Render::Vk::Runtime& runtime,
                    Common::SlotVector<ImageView>& slot_image_views, const ImageInfo& info);
     ~Image();
 
@@ -128,7 +128,7 @@ private:
                           std::optional<SubresourceRange> subres_range);
 
 public:
-    Vulkan::Runtime* runtime;
+    Render::Vk::Runtime* runtime;
     Common::SlotVector<ImageView>* slot_image_views;
     std::mutex mutex;
     ImageInfo info;
@@ -190,4 +190,4 @@ private:
     static Common::IncrementalIdProvider<u64> global_image_uid;
 };
 
-} // namespace VideoCore
+} // namespace Render

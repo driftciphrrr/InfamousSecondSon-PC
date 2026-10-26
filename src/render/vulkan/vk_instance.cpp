@@ -22,7 +22,7 @@
 #include <array>
 #include <atomic>
 
-namespace Vulkan {
+namespace Render::Vk {
 
 /// Diagnostic (INFAMOUS_DIAG_NO_ROBUST_BUFFERS=1): buffer reads and writes out of bounds are not
 /// made safe, to measure what the checks cost the GPU. Out of bounds access may lose the device.
@@ -362,7 +362,7 @@ Instance::~Instance() {
         Dlss::Shutdown();
     }
     ImGui::Core::Shutdown(GetDevice());
-    VideoCore::DeferredFree::Instance().Flush();
+    Render::DeferredFree::Instance().Flush();
     vmaDestroyAllocator(allocator);
 }
 
@@ -1166,4 +1166,4 @@ vk::Format Instance::GetSupportedFormat(const vk::Format format,
     return format;
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

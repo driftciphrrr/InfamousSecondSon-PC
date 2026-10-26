@@ -11,9 +11,9 @@
 #include "render/texture_cache/image_info.h"
 #include "render/texture_cache/tile.h"
 
-namespace VideoCore {
+namespace Render {
 
-using namespace Vulkan;
+using namespace Render::Vk;
 using Libraries::VideoOut::TilingMode;
 using VideoOutFormat = Libraries::VideoOut::PixelFormat;
 
@@ -288,4 +288,4 @@ s32 ImageInfo::SliceOf(const ImageInfo& info, s32 mip) const {
     return addr_diff / guest_size;
 }
 
-} // namespace VideoCore
+} // namespace Render

@@ -14,7 +14,7 @@
 #include "common/types.h"
 #include "common/unique_function.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 /// One piece of pipeline creation work. Whoever needs it first runs it: a compiler worker, or the
 /// thread that waits on it if no worker has picked it up yet, so waiting never queues behind
@@ -89,4 +89,4 @@ private:
     std::vector<std::jthread> workers;
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk

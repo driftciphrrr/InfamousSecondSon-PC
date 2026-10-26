@@ -31,7 +31,7 @@
 #include "render/texture_cache/image_view.h"
 #include "render/texture_cache/texture_cache.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 struct Rasterizer::DrawWorker {
     u32 index{};
@@ -56,7 +56,7 @@ struct Rasterizer::DrawWorker {
     AmdGpu::Liverpool::DrawState state{};
     DynamicState dynamic_state{};
     CommandSegment segment;
-    VideoCore::BufferCache::WorkerStream stream{};
+    Render::BufferCache::WorkerStream stream{};
 
     /// What the draw before in this part bound, as stage B keeps it for repeats.
     Pipeline::DescriptorWrites set_writes;
@@ -78,7 +78,7 @@ struct Rasterizer::DrawWorker {
     /// What stage B reports for the part once it is replayed: buffers read (for barriers) and
     /// images used (marked used, tracked), and the draws made.
     std::vector<BoundBuffer> accesses;
-    std::vector<VideoCore::ImageId> images;
+    std::vector<Render::ImageId> images;
     u32 draws{};
 
     std::jthread thread;
@@ -110,7 +110,7 @@ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
 
 /// Builds the key a binding's image is looked up by from everything its descriptor is built from.
 template <size_t... Sizes>
-static auto MakeKey(VideoCore::TextureCache::BindingType type, u32 extra,
+static auto MakeKey(Render::TextureCache::BindingType type, u32 extra,
                     const std::array<u32, Sizes>&... parts) {
     std::array<u32, 2 + (Sizes + ...)> key{};
     key[0] = static_cast<u32>(type);
@@ -207,7 +207,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     memory->SetRasterizer(this);
 
-    scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
+    scheduler.SetSubmitCallback([this](Render::Vk::SubmitInfo& info) {
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
@@ -371,7 +371,7 @@ bool Rasterizer::DlssResolve() {
     ++dlss_stats.calls;
     ++dlss_stats.phases[Dlss::t_phase & 3];
     const auto& regs = liverpool->ActiveRegs();
-    VideoCore::TextureCache::ImageDesc out_desc{regs.color_buffers[0], liverpool->ActiveCbExtent(0)};
+    Render::TextureCache::ImageDesc out_desc{regs.color_buffers[0], liverpool->ActiveCbExtent(0)};
     auto& out = texture_cache.GetImage(texture_cache.FindImage(out_desc, true));
     const u32 width = out.info.size.width;
     const u32 height = out.info.size.height;
@@ -385,21 +385,21 @@ bool Rasterizer::DlssResolve() {
                f == vk::Format::eB8G8R8A8Unorm || f == vk::Format::eB8G8R8A8Srgb ||
                f == vk::Format::eA2B10G10R10UnormPack32;
     };
-    const auto find = [&](VAddr address, auto prefer) -> VideoCore::Image* {
+    const auto find = [&](VAddr address, auto prefer) -> Render::Image* {
         if (address == 0) {
             return nullptr;
         }
-        const VideoCore::ImageId id =
+        const Render::ImageId id =
             texture_cache.FindImageAtSize(address, width, height, prefer);
         return id ? &texture_cache.GetImage(id) : nullptr;
     };
-    VideoCore::Image* motion = find(addresses[0], [](const VideoCore::Image& image) {
+    Render::Image* motion = find(addresses[0], [](const Render::Image& image) {
         return image.info.pixel_format == vk::Format::eR16G16Sfloat;
     });
-    VideoCore::Image* in = find(addresses[1], [&](const VideoCore::Image& image) {
+    Render::Image* in = find(addresses[1], [&](const Render::Image& image) {
         return is_ldr(image.info.pixel_format);
     });
-    VideoCore::Image* depth = find(Dlss::DepthAddr, [](const VideoCore::Image& image) {
+    Render::Image* depth = find(Dlss::DepthAddr, [](const Render::Image& image) {
         return static_cast<bool>(image.info.props.is_depth);
     });
     if (in && !is_ldr(in->info.pixel_format)) {
@@ -444,9 +444,9 @@ bool Rasterizer::DlssResolve() {
                         vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderRead);
     }
     runtime.FlushBarriers();
-    const auto eval_image = [](VideoCore::Image& image, vk::ImageLayout layout, bool storage,
+    const auto eval_image = [](Render::Image& image, vk::ImageLayout layout, bool storage,
                                vk::Format view_format) {
-        VideoCore::ImageViewInfo view_info{};
+        Render::ImageViewInfo view_info{};
         view_info.type = AmdGpu::ImageType::Color2D;
         view_info.format = view_format;
         view_info.is_storage = storage;
@@ -523,13 +523,13 @@ bool Rasterizer::DlssResolve() {
         } else {
             upscaler->SceneWritten(cmdbuf);
             // The HUD draws blend onto zero and write coverage into alpha (ApplyHudLayerMask).
-            runtime.ClearImage(&out, VideoCore::SubresourceRange{},
+            runtime.ClearImage(&out, Render::SubresourceRange{},
                                vk::ClearValue{.color = vk::ClearColorValue{
                                                   std::array{0.0f, 0.0f, 0.0f, 0.0f}}});
         }
     }
-    out.flags |= VideoCore::ImageFlagBits::GpuModified;
-    out.flags &= ~VideoCore::ImageFlagBits::Dirty;
+    out.flags |= Render::ImageFlagBits::GpuModified;
+    out.flags &= ~Render::ImageFlagBits::Dirty;
     if ((dlss_stats.calls & 1023) == 1) {
         LOG_INFO(Render_Vulkan,
                  "DLSS: {} frames ({} by DLSS, {} without inputs) at {}x{}{}; jitter phase 1 {} / "
@@ -847,14 +847,14 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
         if (static_cast<u32>(regs.index_buffer_type.index_type) != last.index_type) {
             return IndexType;
         }
-        if (VideoCore::cpu_modified_generation.load(std::memory_order_acquire) !=
+        if (Render::cpu_modified_generation.load(std::memory_order_acquire) !=
             last.cpu_generation) {
             return CpuGeneration;
         }
         if (memory_epoch.load(std::memory_order_acquire) != last.memory_epoch) return MemoryEpoch;
         if (texture_cache.ImageGeneration() != last.image_generation) return ImageGeneration;
         if (texture_cache.MetaClearGeneration() != last.meta_clear_generation) return MetaClear;
-        if (!VideoCore::FastPaths::Enabled() || VideoCore::FrameTrace::Active() ||
+        if (!Render::FastPaths::Enabled() || Render::FrameTrace::Active() ||
             !AB_TEST_ON("repeat_draw")) {
             return Disabled;
         }
@@ -1040,14 +1040,14 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
     const bool all_kept = rebind_all && !repeat_stages_rebound &&
                           std::memcmp(&push_data, &last.push_data, sizeof(push_data)) == 0;
     if (all_kept) {
-        last.cpu_generation = VideoCore::cpu_modified_generation.load(std::memory_order_acquire);
+        last.cpu_generation = Render::cpu_modified_generation.load(std::memory_order_acquire);
         Common::Perf::Count(Common::Perf::Counter::RepeatDescriptorsKept);
         Common::Perf::Count(Common::Perf::Counter::RepeatFullRebinds);
     } else if (rebind_buffers || rebind_all) {
         pipeline->BindResources(set_writes, push_data);
         last.push_data = push_data;
         // Its own uploads can mark pages (hot pages left writable), which isn't a change since.
-        last.cpu_generation = VideoCore::cpu_modified_generation.load(std::memory_order_acquire);
+        last.cpu_generation = Render::cpu_modified_generation.load(std::memory_order_acquire);
         Common::Perf::Count(rebind_all ? Common::Perf::Counter::RepeatFullRebinds
                                        : Common::Perf::Counter::RepeatBufferRebinds);
     }
@@ -1077,7 +1077,7 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
     }
     scheduler.Checkpoint(static_cast<u8>(CheckpointKind::Draw),
                          pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);
-    VideoCore::GameMenu::OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);
+    Render::GameMenu::OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);
     DebugState.IncDrawCall();
     Common::Perf::Count(Common::Perf::Counter::Draws);
     Common::Perf::Count(Common::Perf::Counter::RepeatDraws);
@@ -1117,7 +1117,7 @@ void Rasterizer::RememberRepeatDraw(const GraphicsPipeline* pipeline, bool is_in
                        : attachment_feedback_loop                           ? BeforeFeedback
                        : scheduler.OpenRenderPass() == 0                    ? BeforeNoPass
                        : (repeat_draw_off || !repeat_draw_enabled ||
-                          (draw_pipe && !front_lookup) || !VideoCore::FastPaths::Enabled())
+                          (draw_pipe && !front_lookup) || !Render::FastPaths::Enabled())
                            ? BeforeOff
                            : -1;
     last.valid = reason < 0;
@@ -1133,7 +1133,7 @@ void Rasterizer::RememberRepeatDraw(const GraphicsPipeline* pipeline, bool is_in
     last.pipeline_serial = Serials().pipeline;
     last.depth_control = std::bit_cast<u32>(regs.depth_control);
     last.pass = scheduler.OpenRenderPass();
-    last.cpu_generation = VideoCore::cpu_modified_generation.load(std::memory_order_acquire);
+    last.cpu_generation = Render::cpu_modified_generation.load(std::memory_order_acquire);
     last.memory_epoch = memory_epoch.load(std::memory_order_acquire);
     last.image_generation = texture_cache.ImageGeneration();
     last.meta_clear_generation = texture_cache.MetaClearGeneration();
@@ -1371,7 +1371,7 @@ bool Rasterizer::RebindRepeatAll(const GraphicsPipeline* pipeline, bool is_index
         return false;
     }
     // A target sampled is a feedback loop, which BeginRendering sets up.
-    return std::ranges::none_of(last.targets, [&](VideoCore::ImageId image_id) {
+    return std::ranges::none_of(last.targets, [&](Render::ImageId image_id) {
         return texture_cache.GetImage(image_id).binding.is_bound != 0;
     });
 }
@@ -1440,7 +1440,7 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             continue;
         }
         const auto& hint = liverpool->ActiveCbExtent(cb);
-        const auto key = MakeKey(VideoCore::TextureCache::BindingType::RenderTarget, hint.raw,
+        const auto key = MakeKey(Render::TextureCache::BindingType::RenderTarget, hint.raw,
                                  std::bit_cast<std::array<u32, sizeof(col_buf) / 4>>(col_buf));
         image_id = bound_images.emplace_back(texture_cache.FindImageCached(
             key, desc, [&](auto& new_desc) { std::construct_at(&new_desc, col_buf, hint); }));
@@ -1454,7 +1454,7 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         const auto& hint = liverpool->ActiveDbExtent();
         auto& [image_id, desc] = db_desc;
         const auto key = MakeKey(
-            VideoCore::TextureCache::BindingType::DepthTarget, hint.raw,
+            Render::TextureCache::BindingType::DepthTarget, hint.raw,
             std::bit_cast<std::array<u32, sizeof(regs.depth_buffer) / 4>>(regs.depth_buffer),
             std::array<u32, 4>{
                 std::bit_cast<u32>(regs.depth_view), u32{regs.depth_control.depth_write_enable},
@@ -1471,12 +1471,12 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     }
 }
 
-namespace Trace = VideoCore::FrameTrace;
+namespace Trace = Render::FrameTrace;
 
 /// Resources bound for the draw or dispatch being traced, written after its own line.
 static thread_local std::string trace_resources;
 
-static std::string TraceImage(const VideoCore::Image& image) {
+static std::string TraceImage(const Render::Image& image) {
     const auto& info = image.info;
     return fmt::format("{:#x} {}x{}x{} layers {} mips {} {} {}{}{}", info.guest_address,
                        info.size.width, info.size.height, info.size.depth, info.resources.layers,
@@ -1570,7 +1570,7 @@ void Rasterizer::EliminateFastClear() {
     if (!col_buf || !col_buf.info.fast_clear) {
         return;
     }
-    VideoCore::TextureCache::ImageDesc desc(col_buf, liverpool->ActiveCbExtent(0));
+    Render::TextureCache::ImageDesc desc(col_buf, liverpool->ActiveCbExtent(0));
     const auto image_id = texture_cache.FindImage(desc);
     const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
     if (!texture_cache.IsMetaCleared(col_buf.CmaskAddress(), col_buf.view.slice_start)) {
@@ -2037,7 +2037,7 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
     }
     scheduler.ProfileWorkEnd(static_cast<u8>(CheckpointKind::Draw), DrawProfileHash(pipeline));
     scheduler.Checkpoint(static_cast<u8>(CheckpointKind::Draw), vs_info.pgm_hash);
-    VideoCore::GameMenu::OnDraw(vs_info.pgm_hash);
+    Render::GameMenu::OnDraw(vs_info.pgm_hash);
     DebugState.IncDrawCall();
     Common::Perf::Count(Common::Perf::Counter::Draws);
     if (std::exchange(last_work_compute, false)) {
@@ -2143,7 +2143,7 @@ void Rasterizer::DrawIndirectNow(bool is_indexed, const IndirectDraw& indirect) 
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, stride * max_count);
     runtime.NoteBufferRead(buffer, base, stride * max_count);
 
-    const VideoCore::Buffer* count_buffer;
+    const Render::Buffer* count_buffer;
     u64 count_offset;
     if (count_address != 0) {
         std::tie(count_buffer, count_offset) = buffer_cache.ObtainBuffer(count_address, 4, false);
@@ -2498,7 +2498,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
     struct BufferRange {
         VAddr base_address;
         VAddr end_address;
-        const VideoCore::Buffer* buffer;
+        const Render::Buffer* buffer;
         u64 offset;
 
         [[nodiscard]] size_t GetSize() const {
@@ -2660,7 +2660,7 @@ void Rasterizer::ResetBindings(bool is_compute) {
     for (auto& image_id : bound_images) {
         texture_cache.GetImage(image_id).binding = {};
     }
-    const VideoCore::Buffer* stream_buffer = &buffer_cache.GetStreamBuffer();
+    const Render::Buffer* stream_buffer = &buffer_cache.GetStreamBuffer();
     for (const auto [buffer, offset, size, is_written] : bound_buffers) {
         // Stream buffer memory is only written again once the GPU is done with it, so reads of
         // it need no tracking, and most small buffers are read from there.
@@ -2690,7 +2690,7 @@ bool Rasterizer::IsUnorderedDispatch(u32 groups) {
     // Only between small dispatches (the particle updates: hundreds of 1-group dispatches a
     // frame): left out between any dispatches, the barriers broke the lighting passes, which
     // cover the screen (black walls and sky, 2026-10-25).
-    const bool unordered = unordered_dispatches_allowed && VideoCore::FastPaths::Enabled() &&
+    const bool unordered = unordered_dispatches_allowed && Render::FastPaths::Enabled() &&
                            last_work_compute && epoch == last_dispatch_sync_epoch &&
                            queue == last_dispatch_queue && groups <= SmallDispatchGroups &&
                            last_dispatch_groups <= SmallDispatchGroups;
@@ -2797,8 +2797,8 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     }
 
     // Image copy must be valid
-    VideoCore::Image& image0 = texture_cache.GetImage(image0_id);
-    VideoCore::Image& image1 = texture_cache.GetImage(image1_id);
+    Render::Image& image0 = texture_cache.GetImage(image0_id);
+    Render::Image& image1 = texture_cache.GetImage(image1_id);
     if (image0.info.guest_size != image1.info.guest_size ||
         image0.info.pitch != image1.info.pitch || image0.info.guest_size != buf0.GetSize() ||
         image0.info.num_bits != image1.info.num_bits) {
@@ -2806,8 +2806,8 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     }
 
     // Perform image copy
-    VideoCore::Image& src_image = desc0.is_written ? image1 : image0;
-    VideoCore::Image& dst_image = desc0.is_written ? image0 : image1;
+    Render::Image& src_image = desc0.is_written ? image1 : image0;
+    Render::Image& dst_image = desc0.is_written ? image0 : image1;
     runtime.CopyColorAndDepth(&src_image, &dst_image);
     return true;
 }
@@ -2847,7 +2847,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     }
 
     // Image clear must be valid
-    VideoCore::Image& image1 = texture_cache.GetImage(image1_id);
+    Render::Image& image1 = texture_cache.GetImage(image1_id);
     if (image1.info.guest_size != buf1.GetSize() || image1.info.num_bits != buf1_bpp ||
         image1.info.props.is_depth) {
         return false;
@@ -2858,7 +2858,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     const vk::ClearValue clear = {
         .color = {.float32 = std::array<float, 4>{values[0], values[1], values[2], values[3]}},
     };
-    const VideoCore::SubresourceRange range = {
+    const Render::SubresourceRange range = {
         .base =
             {
                 .level = 0,
@@ -3222,7 +3222,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
 
     // The texture set of this stage, as TextureSetMemo keys it: every T# and how it is bound.
     const u32 memo_slot = static_cast<u32>(stage.sw_stage);
-    bool memo_eligible = VideoCore::FastPaths::Enabled() && !texture_memo_off &&
+    bool memo_eligible = Render::FastPaths::Enabled() && !texture_memo_off &&
                          !Trace::Active() && memo_slot < texture_memos.size() &&
                          !stage.images.empty();
     boost::container::small_vector<u32, 9 * 16> memo_key;
@@ -3264,7 +3264,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 const auto& image = texture_cache.GetImage(entry.ids[i]);
                 if (image.binding.needs_rebind || image.binding.is_target ||
                     image.binding.force_general ||
-                    True(image.flags & VideoCore::ImageFlagBits::Dirty) ||
+                    True(image.flags & Render::ImageFlagBits::Dirty) ||
                     image.backing->state.layout != entry.infos[i].imageLayout) {
                     return false;
                 }
@@ -3353,7 +3353,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             const u32 level = mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex
                                   ? u32{image_desc.constant_mip_index}
                                   : static_cast<u32>(i);
-            const auto key = MakeKey(VideoCore::TextureCache::BindingType::Texture, flags,
+            const auto key = MakeKey(Render::TextureCache::BindingType::Texture, flags,
                                      std::bit_cast<std::array<u32, sizeof(tsharp) / 4>>(tsharp),
                                      std::array<u32, 1>{level});
             image_id = texture_cache.FindImageCached(key, desc, [&](auto& new_desc) {
@@ -3388,7 +3388,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
     // Second pass to re-bind images that were updated after binding
     for (u32 i = 0; i < num_images; ++i) {
         auto& [image_id, desc] = image_bindings[i];
-        bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+        bool is_storage = desc.type == Render::TextureCache::BindingType::Storage;
         if (!image_id) {
             image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
             if (Trace::Active()) {
@@ -3517,7 +3517,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         const auto& [_, desc] = image_bindings[image_binding_idx];
         // A reused set has no storage images, and image_bindings still holds another stage's.
         const bool is_storage =
-            !memo_hit && desc.type == VideoCore::TextureCache::BindingType::Storage;
+            !memo_hit && desc.type == Render::TextureCache::BindingType::Storage;
         auto& set_write = set_writes[set_write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
         set_write.dstBinding = binding.unified;
@@ -3574,10 +3574,10 @@ bool Rasterizer::RenderMemoMatches(const GraphicsPipeline* pipeline) {
     }
     // Targets must be the same and untouched since: not sampled by this draw (feedback loop),
     // not to be looked up again, nothing written to them by the CPU to upload.
-    const auto usable = [&](VideoCore::ImageId image_id) {
+    const auto usable = [&](Render::ImageId image_id) {
         const auto& image = texture_cache.GetImage(image_id);
         return !image.binding.is_bound && !image.binding.needs_rebind &&
-               False(image.flags & VideoCore::ImageFlagBits::Dirty);
+               False(image.flags & Render::ImageFlagBits::Dirty);
     };
     for (u32 cb = 0; cb < num_color; ++cb) {
         const auto& [image_id, desc] = cb_descs[cb];
@@ -3703,7 +3703,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     render_memo_hit = false;
     render_memo_candidate = false;
     bool verify_memo = false;
-    if (VideoCore::FastPaths::Enabled() && !render_memo_off) {
+    if (Render::FastPaths::Enabled() && !render_memo_off) {
         if (RenderMemoMatches(pipeline)) {
             ++render_memo_hits;
             if (++render_memo_check % 64 != 0) {
@@ -3724,7 +3724,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         return !(env && env[0] == '0');
     }();
     const bool shared_reads =
-        shared_reads_env && VideoCore::FastPaths::Enabled() && AB_TEST_ON("shared_reads");
+        shared_reads_env && Render::FastPaths::Enabled() && AB_TEST_ON("shared_reads");
     const auto& regs = liverpool->ActiveRegs();
     const auto& key = pipeline->GetGraphicsKey();
     RenderState state;
@@ -3893,8 +3893,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
 void Rasterizer::Resolve() {
     const auto& mrt0_hint = liverpool->ActiveCbExtent(0);
     const auto& mrt1_hint = liverpool->ActiveCbExtent(1);
-    VideoCore::TextureCache::ImageDesc mrt0_desc{liverpool->ActiveRegs().color_buffers[0], mrt0_hint};
-    VideoCore::TextureCache::ImageDesc mrt1_desc{liverpool->ActiveRegs().color_buffers[1], mrt1_hint};
+    Render::TextureCache::ImageDesc mrt0_desc{liverpool->ActiveRegs().color_buffers[0], mrt0_hint};
+    Render::TextureCache::ImageDesc mrt1_desc{liverpool->ActiveRegs().color_buffers[1], mrt1_hint};
     auto& mrt0_image = texture_cache.GetImage(texture_cache.FindImage(mrt0_desc, true));
     auto& mrt1_image = texture_cache.GetImage(texture_cache.FindImage(mrt1_desc, true));
 
@@ -3909,17 +3909,17 @@ void Rasterizer::Resolve() {
 void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
     auto& regs = liverpool->ActiveRegs();
 
-    auto read_desc = VideoCore::TextureCache::ImageDesc(
+    auto read_desc = Render::TextureCache::ImageDesc(
         regs.depth_buffer, regs.depth_view, regs.depth_control,
         regs.depth_htile_data_base.GetAddress(), liverpool->ActiveDbExtent(), false);
-    auto write_desc = VideoCore::TextureCache::ImageDesc(
+    auto write_desc = Render::TextureCache::ImageDesc(
         regs.depth_buffer, regs.depth_view, regs.depth_control,
         regs.depth_htile_data_base.GetAddress(), liverpool->ActiveDbExtent(), true);
 
     auto& read_image = texture_cache.GetImage(texture_cache.FindImage(read_desc));
     auto& write_image = texture_cache.GetImage(texture_cache.FindImage(write_desc));
 
-    VideoCore::SubresourceRange sub_range;
+    Render::SubresourceRange sub_range;
     sub_range.base.layer = liverpool->ActiveRegs().depth_view.slice_start;
     sub_range.extent.layers = liverpool->ActiveRegs().depth_view.NumSlices() - sub_range.base.layer;
 
@@ -3945,7 +3945,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
             return;
         }
     }
-    const auto [buffer, offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
+    const auto [buffer, offset] = [&] -> std::pair<const Render::Buffer*, u64> {
         if (is_gds) {
             return {buffer_cache.GetGdsBuffer(), address};
         }
@@ -3969,7 +3969,7 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
                 // inFAMOUS Second Son copied in lighting for a new time of day. It is marked
                 // once instead, and copied on several threads.
                 InvalidateMemory(dst, num_bytes, false);
-                VideoCore::CopyPool::Instance().Copy(memory, src, std::bit_cast<u8*>(dst),
+                Render::CopyPool::Instance().Copy(memory, src, std::bit_cast<u8*>(dst),
                                                      num_bytes);
                 return;
             }
@@ -3979,13 +3979,13 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
     }
     texture_cache.InvalidateMemoryFromGPU(dst, num_bytes);
     const auto* gds_buffer = buffer_cache.GetGdsBuffer();
-    const auto [src_buffer, src_offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
+    const auto [src_buffer, src_offset] = [&] -> std::pair<const Render::Buffer*, u64> {
         if (src_gds) {
             return {gds_buffer, src};
         }
         return buffer_cache.ObtainBuffer(src, num_bytes, false, true);
     }();
-    const auto [dst_buffer, dst_offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
+    const auto [dst_buffer, dst_offset] = [&] -> std::pair<const Render::Buffer*, u64> {
         if (dst_gds) {
             return {gds_buffer, dst};
         }
@@ -4017,8 +4017,8 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
     // for them waited for the draw recording thread, which holds it for every draw: the game's
     // main thread spent two thirds of its time in faults. Images are counted on their pages
     // before they are tracked, so pages without any can't be one's.
-    const VAddr pages_start = VideoCore::PageManager::GetPageAddr(addr);
-    const VAddr pages_end = VideoCore::PageManager::GetNextPageAddr(addr + size - 1);
+    const VAddr pages_start = Render::PageManager::GetPageAddr(addr);
+    const VAddr pages_end = Render::PageManager::GetNextPageAddr(addr + size - 1);
     if (draw_pipe && !texture_cache.MayHaveImages(pages_start, pages_end - pages_start)) {
         return true;
     }
@@ -4113,7 +4113,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     // With the draw pipe the serial is the one stage A handed over with the draw (Serials()),
     // which needs the front lookup's packets.
     const bool reuse = memo_env && (!draw_pipe || front_lookup) && dynamic_state_memo_valid &&
-                       serial == dynamic_state_memo_serial && VideoCore::FastPaths::Enabled() &&
+                       serial == dynamic_state_memo_serial && Render::FastPaths::Enabled() &&
                        AB_TEST_ON("dynamic_state_memo");
     if (!reuse) {
         UpdateViewportScissorState();
@@ -4739,7 +4739,7 @@ bool Rasterizer::RunRepeatStretch() {
     const auto& last = repeat_draw;
     if (draw_workers.empty() || in_stretch || !last.valid || !last.pipeline ||
         !last.pipeline->UsesPushDescriptors() || last.has_huge_binding ||
-        !VideoCore::FastPaths::Enabled() || Trace::Active() || repeat_draw_off ||
+        !Render::FastPaths::Enabled() || Trace::Active() || repeat_draw_off ||
         texture_memo_off || needs_barrier || scheduler.OpenRenderPass() == 0 ||
         scheduler.OpenRenderPass() != last.pass) {
         return false;
@@ -4795,7 +4795,7 @@ bool Rasterizer::RunRepeatStretch() {
         .nondynamic_serial = last.nondynamic_serial,
         .depth_control = last.depth_control,
         .pass = last.pass,
-        .cpu_generation = VideoCore::cpu_modified_generation.load(std::memory_order_acquire),
+        .cpu_generation = Render::cpu_modified_generation.load(std::memory_order_acquire),
         .memory_epoch = memory_epoch.load(std::memory_order_acquire),
         .image_generation = texture_cache.ImageGeneration(),
         .meta_clear_generation = texture_cache.MetaClearGeneration(),
@@ -4845,7 +4845,7 @@ bool Rasterizer::RunRepeatStretch() {
     // if it doesn't, the rest of the run is B's too.
     u32 applied = 0;
     bool rest_serial = false;
-    const VideoCore::Buffer* stream_vk = &stream_buffer;
+    const Render::Buffer* stream_vk = &stream_buffer;
     const auto apply_to = [&](u32 to) {
         for (; applied < to; ++applied) {
             ApplyPacketState(stretch_packets[applied], *pipe_regs, pipe_cb_extent,
@@ -4893,9 +4893,9 @@ bool Rasterizer::RunRepeatStretch() {
                                      vk::AccessFlagBits2::eShaderRead, false);
             }
         }
-        std::ranges::sort(w.images, {}, [](VideoCore::ImageId id) { return id.index; });
+        std::ranges::sort(w.images, {}, [](Render::ImageId id) { return id.index; });
         const auto [first_image, last_image] =
-            std::ranges::unique(w.images, {}, [](VideoCore::ImageId id) { return id.index; });
+            std::ranges::unique(w.images, {}, [](Render::ImageId id) { return id.index; });
         w.images.erase(first_image, last_image);
         for (const auto image_id : w.images) {
             texture_cache.UpdateImage(image_id);
@@ -5013,7 +5013,7 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
         regs.depth_control.depth_func == AmdGpu::CompareFunc::Always) {
         WORKER_STOP(StopState);
     }
-    if (VideoCore::cpu_modified_generation.load(std::memory_order_acquire) !=
+    if (Render::cpu_modified_generation.load(std::memory_order_acquire) !=
             stretch.cpu_generation ||
         memory_epoch.load(std::memory_order_acquire) != stretch.memory_epoch ||
         texture_cache.ImageGeneration() != stretch.image_generation ||
@@ -5147,7 +5147,7 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
     } else {
         cmdbuf.draw(regs.num_indices, instances, vertex_offset, instance_offset);
     }
-    VideoCore::GameMenu::OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);
+    Render::GameMenu::OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);
     Common::Perf::Count(Common::Perf::Counter::Draws);
     Common::Perf::Count(Common::Perf::Counter::RepeatDraws);
     ++w.draws;
@@ -5303,7 +5303,7 @@ bool Rasterizer::WorkerBindTextures(DrawWorker& w, const Shader::Info& stage,
                 const auto& image = texture_cache.GetImage(image_id);
                 usable = !image.binding.needs_rebind && !image.binding.is_target &&
                          !image.binding.force_general &&
-                         !True(image.flags & VideoCore::ImageFlagBits::Dirty) &&
+                         !True(image.flags & Render::ImageFlagBits::Dirty) &&
                          image.backing->state.layout == entry.infos[i].imageLayout &&
                          std::ranges::find(stretch.targets, image_id) == stretch.targets.end();
             }
@@ -5371,7 +5371,7 @@ bool Rasterizer::WorkerBindVertexBuffers(DrawWorker& w, const GraphicsPipeline* 
     struct Range {
         VAddr base;
         VAddr end;
-        const VideoCore::Buffer* buffer;
+        const Render::Buffer* buffer;
         u64 offset;
     };
     VertexInputs<Range> ranges;
@@ -5496,4 +5496,4 @@ void Rasterizer::WorkerDynamicState(DrawWorker& w, const GraphicsPipeline* pipel
     dynamic_state.Commit(instance, scheduler.Cmd());
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

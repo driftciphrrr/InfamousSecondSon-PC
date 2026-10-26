@@ -14,7 +14,7 @@
 #include "core/address_space.h"
 #include "core/libraries/kernel/memory.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 class Rasterizer;
 }
 
@@ -181,7 +181,7 @@ public:
     explicit MemoryManager();
     ~MemoryManager();
 
-    void SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
+    void SetRasterizer(Render::Vk::Rasterizer* rasterizer_) {
         rasterizer = rasterizer_;
     }
 
@@ -357,7 +357,7 @@ private:
     u64 flexible_usage{};
     u64 pool_budget{};
     s32 sdk_version{};
-    Vulkan::Rasterizer* rasterizer{};
+    Render::Vk::Rasterizer* rasterizer{};
 
     struct PrtArea {
         VAddr start;

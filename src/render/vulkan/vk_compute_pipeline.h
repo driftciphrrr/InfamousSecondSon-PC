@@ -6,16 +6,16 @@
 #include "render/vulkan/vk_common.h"
 #include "render/vulkan/vk_pipeline_common.h"
 
-namespace VideoCore {
+namespace Render {
 class BufferCache;
 class TextureCache;
-} // namespace VideoCore
+} // namespace Render
 
 namespace Serialization {
 struct Archive;
 }
 
-namespace Vulkan {
+namespace Render::Vk {
 
 class Instance;
 class Scheduler;
@@ -59,11 +59,11 @@ private:
     ComputePipelineKey compute_key;
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk
 
 template <>
-struct std::hash<Vulkan::ComputePipelineKey> {
-    std::size_t operator()(const Vulkan::ComputePipelineKey& key) const noexcept {
+struct std::hash<Render::Vk::ComputePipelineKey> {
+    std::size_t operator()(const Render::Vk::ComputePipelineKey& key) const noexcept {
         return std::hash<size_t>{}(key.value);
     }
 };

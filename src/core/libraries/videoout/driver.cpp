@@ -16,7 +16,7 @@
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_presenter.h"
 
-extern std::unique_ptr<Vulkan::Presenter> presenter;
+extern std::unique_ptr<Render::Vk::Presenter> presenter;
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
 
 namespace Libraries::VideoOut {
@@ -246,7 +246,7 @@ void VideoOutDriver::Flip(const Request& req) {
         presenter->Present(req.frame);
     }
     Common::Perf::OnFlip();
-    VideoCore::FrameTrace::OnFlip();
+    Render::FrameTrace::OnFlip();
 
     // Update flip status.
     auto* port = req.port;
@@ -324,7 +324,7 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 }
 
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
-    Vulkan::Frame* frame;
+    Render::Vk::Frame* frame;
     if (index == -1) {
         frame = presenter->PrepareBlankFrame(false);
     } else {
@@ -353,7 +353,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
     Common::SetCurrentThreadName("InfamousSecondSon:Vblank");
     Common::SetCurrentThreadRealtime(vblank_period);
-    Vulkan::SetCheckpointThread(Vulkan::CheckpointThread::Vblank);
+    Render::Vk::SetCheckpointThread(Render::Vk::CheckpointThread::Vblank);
 
     Common::AccurateTimer timer{vblank_period};
 

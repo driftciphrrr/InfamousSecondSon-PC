@@ -44,7 +44,7 @@ namespace Shader {
 struct Info;
 }
 
-namespace Vulkan {
+namespace Render::Vk {
 
 class Instance;
 class Scheduler;
@@ -486,4 +486,4 @@ private:
     std::jthread driver_cache_saver;
 };
 
-} // namespace Vulkan
+} // namespace Render::Vk

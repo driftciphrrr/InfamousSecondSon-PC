@@ -11,7 +11,7 @@
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_scheduler.h"
 
-namespace Vulkan {
+namespace Render::Vk {
 
 bool AsyncComputeCompile() {
     // INFAMOUS_SYNC_COMPUTE=1 builds new compute pipelines on the GPU thread as before.
@@ -134,4 +134,4 @@ ComputePipeline::~ComputePipeline() {
     CancelCompile();
 }
 
-} // namespace Vulkan
+} // namespace Render::Vk

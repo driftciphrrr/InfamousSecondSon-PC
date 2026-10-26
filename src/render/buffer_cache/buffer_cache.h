@@ -33,14 +33,14 @@ namespace Core {
 class MemoryManager;
 }
 
-namespace Vulkan {
+namespace Render::Vk {
 class GraphicsPipeline;
 struct SubmitInfo;
 class Runtime;
 class StagingBufferPool;
-} // namespace Vulkan
+} // namespace Render::Vk
 
-namespace VideoCore {
+namespace Render {
 
 /// The game's particle arena (both halves), set once the arena hook has run (0: unknown).
 inline std::atomic<VAddr> g_particle_arena_lo{0};
@@ -71,8 +71,8 @@ class BufferCache {
     static constexpr u64 MaxSmallRewriteAlwaysBytes = 16_MB;
 
 public:
-    explicit BufferCache(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
-                         Vulkan::Runtime& runtime, AmdGpu::Liverpool* liverpool,
+    explicit BufferCache(const Render::Vk::Instance& instance, Render::Vk::Scheduler& scheduler,
+                         Render::Vk::Runtime& runtime, AmdGpu::Liverpool* liverpool,
                          TextureCache& texture_cache, PageManager& tracker);
     ~BufferCache();
 
@@ -169,7 +169,7 @@ public:
     void SynchronizeDmaBuffers();
 
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
-    void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
+    void SubmitPendingArenaBinds(Render::Vk::SubmitInfo& info);
 
 private:
     using DownloadCopies = boost::container::small_vector<vk::BufferCopy, 8>;
@@ -177,7 +177,7 @@ private:
     /// A copy of GPU modified memory back to the game, recorded and submitted by the GPU thread
     /// and waited for by the game thread that touched the memory.
     struct Readback {
-        Vulkan::StagingBufferRef staging;
+        Render::Vk::StagingBufferRef staging;
         /// Source offsets are into the arena, destination offsets into the staging buffer.
         DownloadCopies copies;
         VAddr arena_base{};
@@ -295,10 +295,10 @@ private:
 
     bool SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size);
 
-    const Vulkan::Instance& instance;
-    Vulkan::Scheduler& scheduler;
-    Vulkan::Runtime& runtime;
-    Vulkan::StagingBufferPool& staging_pool;
+    const Render::Vk::Instance& instance;
+    Render::Vk::Scheduler& scheduler;
+    Render::Vk::Runtime& runtime;
+    Render::Vk::StagingBufferPool& staging_pool;
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
     TextureCache& texture_cache;
@@ -373,7 +373,7 @@ private:
     struct ReadbackQueue {
         vk::Queue queue;
         vk::UniqueCommandPool pool;
-        std::unique_ptr<Vulkan::Semaphore> semaphore;
+        std::unique_ptr<Render::Vk::Semaphore> semaphore;
         /// Command buffers submitted, with the semaphore value each signals, oldest first.
         std::deque<std::pair<vk::CommandBuffer, u64>> in_use;
         std::vector<vk::CommandBuffer> free;
@@ -441,7 +441,7 @@ private:
     std::array<const Buffer*, NUM_ARENA_PAGES> address_space{};
     std::deque<Buffer> arenas;
     std::vector<ArenaBinds> pending_binds;
-    Vulkan::Semaphore memory_semaphore;
+    Render::Vk::Semaphore memory_semaphore;
 
     struct Backing : public Interval {
         vk::DeviceMemory memory;
@@ -483,4 +483,4 @@ private:
     std::jthread readback_thread;
 };
 
-} // namespace VideoCore
+} // namespace Render

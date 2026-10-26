@@ -7,7 +7,7 @@
 #include <string>
 #include "common/types.h"
 
-namespace VideoCore {
+namespace Render {
 
 /// Loads renderdoc dynamic library module.
 void LoadRenderDoc();
@@ -54,4 +54,4 @@ u32 ConsumeWithOverlaysScreenshotRequests();
 /// Atomically consumes and returns pending screenshot request counters.
 ScreenshotRequests ConsumeScreenshotRequests();
 
-} // namespace VideoCore
+} // namespace Render

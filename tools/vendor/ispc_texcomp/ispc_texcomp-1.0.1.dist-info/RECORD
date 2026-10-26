@@ -1,0 +1,12 @@
+ispc_texcomp-1.0.1.dist-info/INSTALLER,sha256=zuuue4knoyJ-UwPPXg8fezS7VCrXJQrAP7zeNuwvFQg,4
+ispc_texcomp-1.0.1.dist-info/METADATA,sha256=ZGcZh7_PGryhu5uXzHbagX_uNv8L5oO5DxP3zZUdaNs,4654
+ispc_texcomp-1.0.1.dist-info/RECORD,,
+ispc_texcomp-1.0.1.dist-info/REQUESTED,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+ispc_texcomp-1.0.1.dist-info/WHEEL,sha256=jIkEx4QDu45C5ur9xeJgQdaBVSKNSkpkOzFMRoeQ31M,100
+ispc_texcomp-1.0.1.dist-info/licenses/LICENSE,sha256=dOYl9B1NbVDO4C6Ab-rj3YAWLh4BfMO8LWwjPYCZje8,1090
+ispc_texcomp-1.0.1.dist-info/top_level.txt,sha256=509JkzsE-s6C6h4wrHoANOskVcA05jnbz760m7NS6H8,13
+ispc_texcomp/__init__.py,sha256=s83p3P8lYKBG2Fesz-JtC7Fpu6lSDnB-kAxfPyMmSNE,1260
+ispc_texcomp/__init__.pyi,sha256=GJ_dazXuY1R2Cge_lT9H8xi2Y8jbeQJg9kqTrEwYuqk,13736
+ispc_texcomp/__pycache__/__init__.cpython-312.pyc,,
+ispc_texcomp/_ispc_texcomp.pyd,sha256=HmnJhexqSZ9UHx1AOxaX2CVbbqB9SqYKaVfgZZO5v5g,1656320
+ispc_texcomp/py.typed,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0

@@ -1,0 +1,548 @@
+// SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "imgui/game_menu_mouse.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_timer.h>
+#include <imgui.h>
+
+#include "common/elf_info.h"
+#include "common/game_serial.h"
+#include "common/logging/log.h"
+#include "common/singleton.h"
+#include "core/cutscene_skip.h"
+#include "core/libraries/pad/pad.h"
+#include "input/input_handler.h"
+#include "imgui/game_style.h"
+#include "imgui/imgui_layer.h"
+#include "imgui/pc_settings_layer.h"
+#include "imgui/renderer/imgui_core.h"
+#include "input/controller.h"
+#include "video_core/game_menu.h"
+#include "video_core/menu_probe.h"
+#include "video_core/texture_cache/tex_replace.h"
+
+namespace ImGui::GameMenuMouse {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using Button = Libraries::Pad::OrbisPadButtonDataOffset;
+namespace Probe = VideoCore::MenuProbe;
+
+/// How long a tap holds its button, and the time between taps of a run. The game reads only the
+/// pad's latest state (scePadReadState) once a frame, ~40 fps in the pause menu, so a tap must
+/// span one of its frames, pressed and released; a step it misses the closed loop sends again.
+constexpr u32 HoldMs = 40;
+constexpr u32 SpacingMs = 80;
+/// The most taps of one run: the whole way to the pointer in most lists.
+constexpr int MaxRunSteps = 12;
+/// After the last tap, how long until the picture shows its result (the game's frame, the copy
+/// back every other frame).
+constexpr auto Settle = std::chrono::milliseconds{90};
+
+std::atomic<bool> g_over_item{false};
+std::atomic<bool> g_over_value{false};
+/// The prompt box under the pointer (MenuProbe::Zone), -1 for none.
+std::atomic<int> g_zone{-1};
+/// The pad button each prompt box stands for.
+constexpr Button ZoneButtons[] = {Button::L2, Button::R2, Button::Cross, Button::Triangle,
+                                  Button::Circle};
+/// The pointer is on the game's selected row: clicks act on it (else they only select).
+std::atomic<bool> g_over_selected{false};
+/// The pointer moved onto a row: the selection is being moved there.
+std::atomic<bool> g_follow{false};
+/// D-pad taps sent while following (logged when it ends).
+std::atomic<u32> g_taps{0};
+/// A click on a value of a row the selection is still moving to: Left or Right once it gets
+/// there (Button::None for none). Only value steps wait like this, never a confirm.
+std::atomic<Button> g_pending_step{Button::None};
+/// The left press was handled here, so its release is too.
+std::atomic<bool> g_left_handled{false};
+/// The 1080p y the pointer was at over a row, for clicks (the list may scroll under it).
+std::atomic<float> g_pointer_y{0.0f};
+/// When the selection may be judged again: the last tap's end plus Settle.
+std::atomic<Clock::rep> g_settled_at{0};
+
+Input::GameController* Pad() {
+    return (*Common::Singleton<Input::GameControllers>::Instance())[0];
+}
+
+u32 Release(void* button, SDL_TimerID, u32) {
+    Pad()->Button(static_cast<Button>(reinterpret_cast<std::uintptr_t>(button)), false);
+    return 0;
+}
+
+u32 PressThenRelease(void* button, SDL_TimerID, u32) {
+    Pad()->Button(static_cast<Button>(reinterpret_cast<std::uintptr_t>(button)), true);
+    SDL_AddTimer(HoldMs, Release, button);
+    return 0;
+}
+
+/// Taps `button` after `delay_ms` (0 = now).
+void TapAfter(Button button, u32 delay_ms) {
+    void* const data = reinterpret_cast<void*>(static_cast<std::uintptr_t>(button));
+    if (delay_ms == 0) {
+        PressThenRelease(data, 0, 0);
+    } else {
+        SDL_AddTimer(delay_ms, PressThenRelease, data);
+    }
+    const auto done = Clock::now() + std::chrono::milliseconds{delay_ms + HoldMs} + Settle;
+    g_settled_at.store(std::max(g_settled_at.load(), done.time_since_epoch().count()));
+}
+
+bool Settled(const Probe::Layout& layout) {
+    return layout.taken.time_since_epoch().count() >= g_settled_at.load();
+}
+
+/// Where the game's 1920x1080 frame sits in the window.
+struct Frame {
+    float scale;
+    ImVec2 origin;
+    ImVec2 operator()(float x, float y) const {
+        return {origin.x + x * scale, origin.y + y * scale};
+    }
+};
+
+Frame GameFrame(const ImGuiViewport* viewport) {
+    const float scale = std::min(viewport->Size.x / 1920.0f, viewport->Size.y / 1080.0f);
+    return {scale, ImVec2{viewport->Pos.x + (viewport->Size.x - 1920.0f * scale) * 0.5f,
+                          viewport->Pos.y + (viewport->Size.y - 1080.0f * scale) * 0.5f}};
+}
+
+/// The item a 1080p y is on (with the space between rows shared out), -1 for none.
+int ItemAt(const Probe::Layout& layout, float y) {
+    for (int i = 0; i < static_cast<int>(layout.items.size()); ++i) {
+        const auto& item = layout.items[i];
+        if (y >= item.top - 9.0f && y <= item.bottom + 9.0f) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void Reset() {
+    g_over_item.store(false);
+    g_over_value.store(false);
+    g_over_selected.store(false);
+    g_follow.store(false);
+    g_zone.store(-1);
+}
+
+class GameMenuMouseLayer final : public ImGui::Layer {
+public:
+    void Draw() override {
+        const bool wanted = Common::IsInfamousSecondSonTitle(
+                                Common::ElfInfo::Instance().GameSerial()) &&
+                            VideoCore::GameMenu::Visible() && !ImGui::PcSettings::IsOpen();
+        Probe::g_wanted.store(wanted, std::memory_order_relaxed);
+        if (!wanted) {
+            Reset();
+            highlight_alpha = 0.0f;
+            return;
+        }
+        const auto layout = Probe::Latest();
+        if (!layout) {
+            Reset();
+            return;
+        }
+        ImGuiViewport* viewport = ImGui::GetMainViewport();
+        const Frame f = GameFrame(viewport);
+        const auto& io = ImGui::GetIO();
+        const ImVec2 mouse{(io.MousePos.x - f.origin.x) / f.scale,
+                           (io.MousePos.y - f.origin.y) / f.scale};
+        const bool in_list = mouse.x >= 380.0f && mouse.x <= 1005.0f;
+        const int hovered = in_list ? ItemAt(*layout, mouse.y) : -1;
+        const bool over_value = hovered >= 0 && layout->items[hovered].has_value &&
+                                mouse.x >= static_cast<float>(Probe::ValueColumn) - 30.0f;
+        g_over_item.store(hovered >= 0);
+        g_over_value.store(over_value);
+        g_over_selected.store(hovered >= 0 && hovered == layout->selected);
+        int zone = -1;
+        for (int z = 0; z < static_cast<int>(Probe::Zone::Count); ++z) {
+            const auto& r = Probe::ZoneRects[z];
+            if (layout->zones[z] && mouse.x >= r.x0 && mouse.x < r.x1 && mouse.y >= r.y0 &&
+                mouse.y < r.y1) {
+                zone = z;
+            }
+        }
+        g_zone.store(zone);
+        if (zone >= 0) {
+            // A prompt box: a gold frame that breathes, as the PC settings prompt.
+            ImDrawList* list = ImGui::GetForegroundDrawList(viewport);
+            const auto& r = Probe::ZoneRects[zone];
+            const float breathe = 0.6f + 0.4f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f);
+            list->AddRectFilled(f(r.x0, r.y0), f(r.x1, r.y1),
+                                GameStyle::WithAlpha(GameStyle::Gold, 0.12f * breathe));
+            list->AddRect(f(r.x0, r.y0), f(r.x1, r.y1),
+                          GameStyle::WithAlpha(GameStyle::Gold, breathe), 0.0f, 0,
+                          std::max(1.5f, 2.0f * f.scale));
+        }
+        if (hovered >= 0) {
+            g_pointer_y.store(mouse.y);
+        }
+        // A value click waiting for the selection belongs to the row it was made on.
+        if (hovered != last_hovered) {
+            g_pending_step.store(Button::None);
+            last_hovered = hovered;
+        }
+        if (hovered >= 0 && (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f)) {
+            if (!g_follow.load()) {
+                stalls = 0;
+                last_selected = -1;
+                g_taps.store(0);
+            }
+            g_follow.store(true);
+        }
+        Steer(*layout);
+        DrawHover(*layout, f, hovered, over_value);
+        DrawHints(f);
+        // The Options page's PS4 controller diagram, while the keyboard and mouse are in use
+        // (the key icons show): our keys over it.
+        const bool card = layout->diagram && VideoCore::TexReplace::PicturesActive();
+        card_alpha = std::clamp(card_alpha + (card ? 1.0f : -1.0f) * io.DeltaTime / 0.2f, 0.0f,
+                                1.0f);
+        if (card_alpha > 0.0f) {
+            DrawControlsCard(f, card_alpha);
+        }
+    }
+
+    bool ShouldKeepDrawing() override {
+        return VideoCore::GameMenu::Visible();
+    }
+
+private:
+    /// Moves the game's selection toward the row under the pointer. It never confirms anything
+    /// by itself: the top rows of the Options page save, start a new game and load.
+    void Steer(const Probe::Layout& layout) {
+        if (!Settled(layout) || layout.selected < 0 || !g_follow.load()) {
+            return;
+        }
+        const int target = ItemAt(layout, g_pointer_y.load());
+        const auto stop = [&](const char* why) {
+            g_follow.store(false);
+            last_selected = -1;
+            const Button pending = g_pending_step.exchange(Button::None);
+            if (pending != Button::None && target >= 0 && target == layout.selected) {
+                TapAfter(pending, 0);
+            }
+            if (const u32 taps = g_taps.exchange(0); taps != 0 && logged < 200) {
+                ++logged;
+                LOG_INFO(Frontend, "Menu mouse: {} after {} D-pad taps (row {} of {})", why, taps,
+                         layout.selected, layout.items.size());
+            }
+        };
+        if (target < 0) {
+            stop("pointer left the list");
+            return;
+        }
+        if (target == layout.selected) {
+            stop("selection reached the pointer");
+            return;
+        }
+        // No change from the last run: not a list the D-pad moves; stop pulling.
+        const float selected_top = layout.items[layout.selected].top;
+        if (last_selected == layout.selected && last_selected_top == selected_top) {
+            if (++stalls >= 2) {
+                stop("selection didn't move, stopped");
+                return;
+            }
+        } else {
+            stalls = 0;
+        }
+        last_selected = layout.selected;
+        last_selected_top = selected_top;
+        const int steps = std::min(std::abs(target - layout.selected), MaxRunSteps);
+        const Button direction = target > layout.selected ? Button::Down : Button::Up;
+        for (int i = 0; i < steps; ++i) {
+            TapAfter(direction, static_cast<u32>(i) * SpacingMs);
+        }
+        g_taps.fetch_add(static_cast<u32>(steps));
+    }
+
+    /// A gold glow sliding to the row under the pointer, arrows by a value it can change.
+    void DrawHover(const Probe::Layout& layout, const Frame& f, int hovered, bool over_value) {
+        ImDrawList* list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+        const float s = f.scale;
+        const float dt = ImGui::GetIO().DeltaTime;
+        if (hovered >= 0) {
+            const auto& item = layout.items[hovered];
+            const float top = item.top - 7.0f;
+            const float bottom = item.bottom + 7.0f;
+            if (highlight_alpha <= 0.01f) {
+                highlight_top = top;
+                highlight_bottom = bottom;
+            }
+            const float k = std::min(1.0f, dt * 18.0f);
+            highlight_top += (top - highlight_top) * k;
+            highlight_bottom += (bottom - highlight_bottom) * k;
+        }
+        highlight_alpha = std::clamp(highlight_alpha + (hovered >= 0 ? dt : -dt) / 0.15f, 0.0f,
+                                     1.0f);
+        if (highlight_alpha <= 0.0f) {
+            return;
+        }
+        pulse += dt;
+        const float a = highlight_alpha * highlight_alpha * (3.0f - 2.0f * highlight_alpha);
+        const float glow = 0.85f + 0.15f * std::sin(pulse * 4.0f);
+        const ImVec2 min = f(392.0f, highlight_top);
+        const ImVec2 max = f(1000.0f, highlight_bottom);
+        const ImU32 gold = GameStyle::Gold;
+        list->AddRectFilledMultiColor(min, max, GameStyle::WithAlpha(gold, 0.16f * a),
+                                      GameStyle::WithAlpha(gold, 0.0f),
+                                      GameStyle::WithAlpha(gold, 0.0f),
+                                      GameStyle::WithAlpha(gold, 0.16f * a));
+        list->AddLine({min.x, max.y}, {max.x, max.y}, GameStyle::WithAlpha(gold, 0.25f * a),
+                      std::max(1.0f, s));
+        list->AddRectFilled(min, {min.x + 4.0f * s, max.y}, GameStyle::WithAlpha(gold, a * glow));
+        if (over_value && hovered >= 0) {
+            ImFont* font = ImGui::Core::GetGameMenuFont();
+            const float size = 30.0f * s;
+            const float mid = (highlight_top + highlight_bottom) * 0.5f;
+            const ImVec2 arrow = font->CalcTextSizeA(size, FLT_MAX, 0.0f, "<");
+            const float y = f(0.0f, mid).y - arrow.y * 0.5f;
+            list->AddText(font, size, {f(Probe::ValueColumn - 34.0f, 0.0f).x, y},
+                          GameStyle::WithAlpha(gold, a), "<");
+            list->AddText(font, size, {f(1003.0f, 0.0f).x, y}, GameStyle::WithAlpha(gold, a),
+                          ">");
+        }
+    }
+
+    /// How the mouse works this page, in a bar at the bottom left.
+    void DrawHints(const Frame& f) {
+        ImDrawList* list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+        ImFont* font = ImGui::Core::GetGameMenuFont();
+        const float s = f.scale;
+        const float size = 20.0f * s;
+        const ImVec2 min = f(40.0f, 1030.0f);
+        const ImVec2 max = f(1000.0f, 1066.0f);
+        list->AddRectFilledMultiColor(min, max, IM_COL32(8, 8, 10, 200), IM_COL32(8, 8, 10, 0),
+                                      IM_COL32(8, 8, 10, 0), IM_COL32(8, 8, 10, 200));
+        list->AddRectFilled(min, {min.x + 3.0f * s, max.y}, GameStyle::Gold);
+        float x = min.x + 16.0f * s;
+        const float y = min.y + 6.0f * s;
+        x = GameStyle::KeyChip(list, font, size, {x, y}, "MOUSE", "Point to select", s);
+        x = GameStyle::KeyChip(list, font, size, {x, y}, "LMB", "Confirm / next value", s);
+        x = GameStyle::KeyChip(list, font, size, {x, y}, "RMB", "Back / previous value", s);
+        GameStyle::KeyChip(list, font, size, {x, y}, "WHEEL", "Scroll", s);
+    }
+
+    /// The keyboard and mouse controls, in the place of the game's controller diagram (x 1100 to
+    /// 1800, y 395 to 660 in its 1080p frame), in the game's label style.
+    void DrawControlsCard(const Frame& f, float alpha) {
+        ImDrawList* list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+        ImFont* font = ImGui::Core::GetGameMenuFont();
+        const float s = f.scale;
+        const auto a = [alpha](ImU32 c, float extra = 1.0f) {
+            return GameStyle::WithAlpha(c, alpha * extra);
+        };
+        const ImVec2 min = f(1088.0f, 372.0f), max = f(1816.0f, 712.0f);
+        const float r = 10.0f * s;
+        list->AddRectFilled(min, max, a(IM_COL32(12, 12, 16, 244)), r);
+        list->AddRectFilledMultiColor(min, {max.x, min.y + 90.0f * s},
+                                      a(GameStyle::Gold, 0.12f), a(GameStyle::Gold, 0.02f),
+                                      a(GameStyle::Gold, 0.0f), a(GameStyle::Gold, 0.0f));
+        list->AddRect(min, max, a(IM_COL32(255, 255, 255, 36)), r, 0, std::max(1.0f, s));
+        list->AddRectFilled(min, {max.x, min.y + 3.0f * s}, a(GameStyle::Gold));
+        GameStyle::GlowText(list, font, 30.0f * s, f(1112.0f, 386.0f), a(GameStyle::Gold),
+                            "KEYBOARD & MOUSE", 0.3f);
+        struct Entry {
+            const char* action;
+            const char* keys;
+        };
+        // The diagram's actions with this app's keys (input_handler.cpp's preset), plus drain.
+        constexpr std::array<Entry, 6> Left{{{"MOVE", "W A S D"},
+                                             {"TURN", "MOUSE"},
+                                             {"ZOOM", "RMB"},
+                                             {"SPECIAL POWER", "MMB"},
+                                             {"MELEE", "LMB"},
+                                             {"DRAIN", "Q"}}};
+        constexpr std::array<Entry, 6> Right{{{"MAIN ATTACK", "RMB + LMB"},
+                                              {"HEAVY ATTACK", "SHIFT"},
+                                              {"KARMIC ACTIONS", "G"},
+                                              {"DASH", "E"},
+                                              {"JUMP", "SPACE"},
+                                              {"CLIMB DOWN", "CTRL"}}};
+        const float size = 24.0f * s;
+        const float key_size = 20.0f * s;
+        const auto entry = [&](float x, float right, float y, const Entry& e) {
+            list->AddText(font, size, f(x, y), a(GameStyle::White), e.action);
+            const ImVec2 k = font->CalcTextSizeA(key_size, FLT_MAX, 0.0f, e.keys);
+            const float pad = 9.0f * s;
+            const ImVec2 box_max = f(right, y + 30.0f);
+            const ImVec2 box_min{box_max.x - k.x - 2 * pad, f(0.0f, y - 2.0f).y};
+            list->AddRectFilled(box_min, box_max, a(IM_COL32(255, 255, 255, 18)), 5.0f * s);
+            list->AddRect(box_min, box_max, a(GameStyle::Gold, 0.85f), 5.0f * s, 0,
+                          std::max(1.0f, 1.5f * s));
+            list->AddText(font, key_size,
+                          {box_min.x + pad, box_min.y + (box_max.y - box_min.y - k.y) * 0.5f},
+                          a(GameStyle::Gold), e.keys);
+        };
+        float y = 440.0f;
+        for (size_t i = 0; i < Left.size(); ++i) {
+            entry(1112.0f, 1436.0f, y, Left[i]);
+            entry(1470.0f, 1792.0f, y, Right[i]);
+            list->AddLine(f(1112.0f, y + 36.0f), f(1792.0f, y + 36.0f),
+                          a(IM_COL32(255, 255, 255, 16)), std::max(1.0f, s));
+            y += 44.0f;
+        }
+    }
+
+    float card_alpha = 0.0f;
+    u32 logged = 0;
+    int stalls = 0;
+    int last_hovered = -1;
+    int last_selected = -1;
+    float last_selected_top = 0.0f;
+    float highlight_top = 0.0f;
+    float highlight_bottom = 0.0f;
+    float highlight_alpha = 0.0f;
+    float pulse = 0.0f;
+};
+
+GameMenuMouseLayer g_layer;
+
+} // Anonymous namespace
+
+void Register() {
+    ImGui::Layer::AddLayer(&g_layer);
+}
+
+void Unregister() {
+    ImGui::Layer::RemoveLayer(&g_layer);
+}
+
+bool OverList() {
+    return g_over_item.load();
+}
+
+bool OverValue() {
+    return g_over_value.load();
+}
+
+bool ClickConfirms() {
+    if (const int zone = g_zone.load(); zone >= 0) {
+        return zone == static_cast<int>(Probe::Zone::Details) ||
+               zone == static_cast<int>(Probe::Zone::OptionsAndSaves);
+    }
+    return !g_over_item.load() || (g_over_selected.load() && !g_over_value.load());
+}
+
+bool ClickGoesBack() {
+    return g_zone.load() == static_cast<int>(Probe::Zone::Back);
+}
+
+bool OnLeftDown() {
+    g_left_handled.store(false);
+    if (const int zone = g_zone.load(); zone >= 0) {
+        TapAfter(ZoneButtons[zone], 0);
+        g_left_handled.store(true);
+        return true;
+    }
+    if (!g_over_item.load()) {
+        return false;
+    }
+    if (!g_over_selected.load()) {
+        // Not the selected row yet: the click selects it, and on a value steps it once there.
+        g_pending_step.store(g_over_value.load() ? Button::Right : Button::None);
+        g_follow.store(true);
+        g_left_handled.store(true);
+        return true;
+    }
+    if (g_over_value.load()) {
+        TapAfter(Button::Right, 0);
+        g_left_handled.store(true);
+        return true;
+    }
+    return false;
+}
+
+bool OnLeftUp() {
+    return g_left_handled.exchange(false);
+}
+
+void OnRightDown() {
+    if (!g_over_value.load()) {
+        TapAfter(Button::Circle, 0);
+    } else if (g_over_selected.load()) {
+        TapAfter(Button::Left, 0);
+    } else {
+        g_pending_step.store(Button::Left);
+        g_follow.store(true);
+    }
+}
+
+void SyncPause() {
+    using VideoCore::GameMenu::game_paused;
+    using VideoCore::GameMenu::pause_mode;
+    using VideoCore::GameMenu::pause_signal_proven;
+    float scales[4];
+    if (!::Core::CutsceneSkip::ReadTimelineScales(scales)) {
+        return;
+    }
+    // Timelines B and A take the time scale slots the pause menu zeroes; C is slot 0 only.
+    const bool paused = scales[1] < 0.01f && scales[2] < 0.01f;
+    game_paused.store(paused, std::memory_order_relaxed);
+    static bool last_paused = false;
+    static bool last_mode = false;
+    static bool off_sent = false;
+    static bool on_sent = false;
+    static Clock::time_point since = Clock::now();
+    static u32 lines = 0;
+    const bool mode = pause_mode.load(std::memory_order_relaxed);
+    if (paused != last_paused || mode != last_mode) {
+        if (lines++ < 100) {
+            LOG_INFO(Frontend, "Game clock {} (timelines {:.2f} {:.2f} {:.2f} {:.2f}), menu mode {}",
+                     paused ? "stopped" : "running", scales[0], scales[1], scales[2], scales[3],
+                     mode ? "on" : "off");
+        }
+        // From a menu mode change too: Escape turns it on a few frames before the game's clock
+        // stops, and timed from the clock's last change (long ago) menu mode went off again at
+        // once, leaving the menu open without a cursor (Escape needed twice).
+        since = Clock::now();
+        last_paused = paused;
+        last_mode = mode;
+        off_sent = false;
+        on_sent = false;
+    }
+    if (paused && mode && !pause_signal_proven.exchange(true)) {
+        LOG_INFO(Frontend, "Game clock stops in the pause menu: menu mode follows it from now on");
+    }
+    if (!pause_signal_proven.load() || ImGui::PcSettings::IsOpen()) {
+        return;
+    }
+    if (mode && !paused && !off_sent && Clock::now() - since > std::chrono::milliseconds{250}) {
+        off_sent = true;
+        SDL_Event event{};
+        event.type = SDL_EVENT_MENU_MODE_OFF;
+        SDL_PushEvent(&event);
+    }
+    // The game opened its menu on an Escape while menu mode was off (it was pressed as the menu
+    // closed, before menu mode followed): the cursor comes back.
+    const u64 escape_frame = VideoCore::GameMenu::last_escape_frame.load();
+    if (!mode && paused && !on_sent && escape_frame != 0 &&
+        Common::Perf::FrameNumber() - escape_frame < 120 &&
+        Clock::now() - since > std::chrono::milliseconds{100}) {
+        on_sent = true;
+        SDL_Event event{};
+        event.type = SDL_EVENT_MENU_MODE_ON;
+        SDL_PushEvent(&event);
+    }
+}
+
+void CancelFollow() {
+    g_follow.store(false);
+}
+
+void Tap(u32 button) {
+    TapAfter(static_cast<Button>(button), 0);
+}
+
+} // namespace ImGui::GameMenuMouse

@@ -1,0 +1,78 @@
+// SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "common/types.h"
+
+/// Reads the rows of the game's list pages (Options and the like) off its picture, so the mouse can
+/// work them: the game has no pointer and doesn't say where its rows are or which one is picked.
+/// While the pause menu shows, the presenter copies the list's part of the display buffer back
+/// every other frame; Analyse finds the text lines in it, which of them are items (indented under
+/// a heading) and which one is gold (the selection), in the game's 1920x1080 frame.
+namespace VideoCore::MenuProbe {
+
+/// Where the list sits in the game's 1920x1080 frame (its OPTIONS page, measured): labels from
+/// x 412 (headings from 384), values right-aligned at 981, rows 35 apart from y 296 to 976.
+/// The whole frame is copied: the list, the controller diagram on the Options page and the
+/// prompt boxes around the edges.
+constexpr u32 RegionLeft = 0;
+constexpr u32 RegionTop = 0;
+constexpr u32 RegionRight = 1920;
+constexpr u32 RegionBottom = 1080;
+constexpr u32 ListLeft = 330;
+constexpr u32 ListTop = 230;
+constexpr u32 ListBottom = 1000;
+/// The list ends here; right of it, on the Options page, the PS4 controller diagram with its
+/// labels (ZOOM ... TURN).
+constexpr u32 ListRight = 1010;
+/// Labels and values are told apart by this x.
+constexpr u32 ValueColumn = 690;
+
+struct Item {
+    float top;    ///< 1080p y of the text line
+    float bottom;
+    bool has_value; ///< Text or a bar in the value column (a setting to change, not a button).
+};
+
+/// The pause screens' prompt boxes, clickable (1080p rects, measured on the game's pages).
+enum class Zone : u8 { PageLeft, PageRight, Details, OptionsAndSaves, Back, Count };
+struct ZoneRect {
+    u32 x0, y0, x1, y1;
+};
+constexpr ZoneRect ZoneRects[] = {
+    {0, 30, 262, 95},        // "RMB" (L2): the page to the left
+    {1656, 30, 1920, 95},    // "LMB" (R2): the page to the right
+    {0, 990, 268, 1047},     // "Spc Details" (Cross)
+    {1541, 990, 1916, 1047}, // "[G] Options and Saves" (Triangle)
+    {1636, 938, 1912, 996},  // "[E] Back" (Circle)
+};
+
+struct Layout {
+    std::vector<Item> items;
+    int selected = -1; ///< The gold item, -1 when none is.
+    /// The Options page's controller diagram is on screen (its labels on both sides).
+    bool diagram = false;
+    /// Which prompt boxes have text in them.
+    bool zones[static_cast<int>(Zone::Count)] = {};
+    std::chrono::steady_clock::time_point taken;
+};
+
+/// The pause menu is on screen and no overlay covers it: the presenter copies the list back.
+inline std::atomic<bool> g_wanted{false};
+
+/// The presenter, with the copied region (RegionLeft..Right x RegionTop..Bottom scaled to the
+/// display buffer's size): 4 bytes a pixel, blue first when `bgra`.
+void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels, bool bgra,
+             float scale_x, float scale_y);
+
+/// The newest rows found, if any were in the last half second.
+std::optional<Layout> Latest();
+
+} // namespace VideoCore::MenuProbe

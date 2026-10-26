@@ -1,0 +1,137 @@
+// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <chrono>
+#include <cstdlib>
+
+#include <boost/container/small_vector.hpp>
+
+#include "shader_recompiler/info.h"
+#include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+#include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
+
+namespace Vulkan {
+
+bool AsyncComputeCompile() {
+    // INFAMOUS_SYNC_COMPUTE=1 builds new compute pipelines on the GPU thread as before.
+    static const bool async = [] {
+        const char* value = std::getenv("INFAMOUS_SYNC_COMPUTE");
+        return !value || value[0] != '1';
+    }();
+    return async;
+}
+
+ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+                                 DescriptorHeap& desc_heap, const Shader::Profile& profile,
+                                 vk::PipelineCache pipeline_cache, ComputePipelineKey compute_key_,
+                                 const Shader::Info& info_, vk::ShaderModule module,
+                                 SerializationSupport& sdata, bool preloading,
+                                 PipelineCompiler* compiler)
+    : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache, true},
+      compute_key{compute_key_} {
+    auto& info = stages[int(Shader::SwStage::Compute)];
+    info = &info_;
+    preloaded = preloading;
+    const auto debug_str = GetDebugString();
+
+    u32 binding{};
+    boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
+    for (const auto& buffer : info->buffers) {
+        // During deserialization, we don't have access to the UD to fetch sharp data. To address
+        // this properly we need to track shaprs or portion of them in `sdata`, but since we're
+        // interested only in "is storage" flag (which is not even effective atm), we can take a
+        // shortcut there.
+        const auto sharp = preloading ? AmdGpu::Buffer{} : buffer.GetSharp(*info);
+        bindings.push_back({
+            .binding = binding++,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        });
+    }
+    for (const auto& image : info->images) {
+        const u32 num_bindings = image.NumBindings(*info);
+        bindings.push_back({
+            .binding = binding,
+            .descriptorType = image.is_written ? vk::DescriptorType::eStorageImage
+                                               : vk::DescriptorType::eSampledImage,
+            .descriptorCount = num_bindings,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        });
+        binding += num_bindings;
+    }
+    for (const auto& sampler : info->samplers) {
+        bindings.push_back({
+            .binding = binding++,
+            .descriptorType = vk::DescriptorType::eSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        });
+    }
+
+    uses_push_descriptors = binding < instance.MaxPushDescriptors();
+    const auto flags = uses_push_descriptors
+                           ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
+                           : vk::DescriptorSetLayoutCreateFlagBits{};
+    UseLayouts(bindings, flags, vk::ShaderStageFlagBits::eCompute);
+
+    // Runs on the compiler threads too, so it only reads what stays fixed after construction.
+    // Returns no pipeline if one can only come from the driver's cache and isn't there.
+    const auto create = [this, module,
+                         debug_str](vk::PipelineCreateFlags flags) -> vk::UniquePipeline {
+        const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
+            .requiredSubgroupSize = 64,
+        };
+        const vk::ComputePipelineCreateInfo compute_pipeline_ci = {
+            .flags = flags,
+            .stage{
+                .pNext = this->instance.IsSubgroupSize64Supported() ? &subgroup_size_ci : nullptr,
+                .stage = vk::ShaderStageFlagBits::eCompute,
+                .module = module,
+                .pName = "main",
+            },
+            .layout = pipeline_layout,
+        };
+        const auto start = std::chrono::steady_clock::now();
+        auto [pipeline_result, pipe] = this->instance.GetDevice().createComputePipelineUnique(
+            this->pipeline_cache, compute_pipeline_ci);
+        if (pipeline_result == vk::Result::ePipelineCompileRequired) {
+            return vk::UniquePipeline{};
+        }
+        ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
+                   vk::to_string(pipeline_result));
+        const bool optimized = !(flags & vk::PipelineCreateFlagBits::eDisableOptimization);
+        LogPipelineCreation(optimized ? "compute" : "unoptimized compute", debug_str, start);
+        SetObjectName(this->instance.GetDevice(), *pipe, "Compute Pipeline {}", debug_str);
+        return std::move(pipe);
+    };
+
+    if (compiler && (preloading || AsyncComputeCompile())) {
+        // Even one found in the driver's cache took about 3 ms to create, a dozen of them at once
+        // when a new effect comes, so a pipeline met in game is created on a compiler thread too.
+        compile_job = compiler->Submit([this, create] { pipeline = create({}); });
+    } else if (compiler && this->instance.IsPipelineCreationCacheControlSupported()) {
+        // A dispatch is waiting on a pipeline met in game, and compute work can't be skipped.
+        // One the driver built before comes from its disk cache at once. A new one took 100 ms on
+        // the GPU thread in inFAMOUS Second Son, freezing the game for seconds as a few dozen
+        // came with a new effect, so one is built without optimizations, which is several times
+        // quicker, to use now, and the optimized one replaces it once a compiler thread has it.
+        // Only with INFAMOUS_SYNC_COMPUTE=1: the NVIDIA driver builds one without optimizations
+        // no quicker, 30-370 ms each, so by default the pipeline cache skips dispatches with a
+        // pipeline still being built instead, as it does draws.
+        pipeline = create(vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+        if (!pipeline) {
+            optimize_job = compiler->Submit([this, create] { optimized_pipeline = create({}); });
+            pipeline = create(vk::PipelineCreateFlagBits::eDisableOptimization);
+        }
+    } else {
+        pipeline = create({});
+    }
+}
+
+ComputePipeline::~ComputePipeline() {
+    CancelCompile();
+}
+
+} // namespace Vulkan

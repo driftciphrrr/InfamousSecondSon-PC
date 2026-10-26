@@ -1,0 +1,31 @@
+# Keyboard / mouse icons copied over the PS4 button glyphs (src/video_core/texture_cache/tex_replace.h).
+# Texture key: XXH3-64 of the game's 512x512 UI symbol texture (lang_*_text.xpps entry 7, all languages).
+# Our own icons (tools/make_kbm_icons.py); pictures follow this app's key layout (GetInfamousSecondSonKbmBindings in src/input/input_handler.cpp).
+# key  texture-w texture-h  x y (top-left, upright picture)  png  [noflip]
+7824aa19ec8ef328 512 512 102 263 cross.png  # cross -> Space
+7824aa19ec8ef328 512 512 153 263 circle.png  # circle -> E
+7824aa19ec8ef328 512 512 0 263 square.png  # square -> left mouse button
+7824aa19ec8ef328 512 512 51 263 triangle.png  # triangle -> G
+7824aa19ec8ef328 512 512 0 212 l1.png  # L1 -> middle mouse button
+7824aa19ec8ef328 512 512 118 212 r1.png  # R1 -> Shift
+7824aa19ec8ef328 512 512 59 212 l2.png  # L2 -> right mouse button
+7824aa19ec8ef328 512 512 257 0 r2.png  # R2 -> left mouse button
+7824aa19ec8ef328 512 512 354 51 l3.png  # L3 -> C
+7824aa19ec8ef328 512 512 316 0 r3.png  # R3 -> V
+7824aa19ec8ef328 512 512 295 51 left_stick.png  # left stick -> WASD
+7824aa19ec8ef328 512 512 413 51 right_stick.png  # right stick -> mouse
+7824aa19ec8ef328 512 512 236 212 options.png  # OPTIONS (used in text) -> Esc
+7824aa19ec8ef328 512 512 177 212 options_b.png  # OPTIONS variant -> Esc
+7824aa19ec8ef328 512 512 204 263 dpad.png  # D-pad -> numpad 8 4 6 2
+7824aa19ec8ef328 512 512 255 263 dpad_right.png  # D-pad right -> numpad 6
+7824aa19ec8ef328 512 512 306 102 dpad_up.png  # D-pad up -> numpad 8
+7824aa19ec8ef328 512 512 357 102 dpad_left.png  # D-pad left -> numpad 4
+7824aa19ec8ef328 512 512 408 102 dpad_down.png  # D-pad down -> numpad 2
+7824aa19ec8ef328 512 512 255 314 big_l2.png  # big L2 -> right mouse button
+7824aa19ec8ef328 512 512 357 153 big_r2.png  # big R2 -> left mouse button
+7824aa19ec8ef328 512 512 408 153 big_l3.png  # big L3 -> C
+7824aa19ec8ef328 512 512 459 153 big_r3.png  # big R3 -> V
+7824aa19ec8ef328 512 512 204 314 big_l.png  # big L (L1) -> middle mouse button
+7824aa19ec8ef328 512 512 306 153 big_r.png  # big R (R1) -> Shift
+7824aa19ec8ef328 512 512 378 7 touchpad.png  # touchpad (drain / absorb) -> Q
+7824aa19ec8ef328 512 512 435 0 start.png  # START (older prompts) -> Esc

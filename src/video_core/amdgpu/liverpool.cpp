@@ -1,0 +1,1758 @@
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <boost/preprocessor/stringize.hpp>
+
+#include "common/assert.h"
+#include "common/debug.h"
+#include "common/perf_profiler.h"
+#include "common/polyfill_thread.h"
+#include "common/sampling_profiler.h"
+#include "common/scope_exit.h"
+#include "common/thread.h"
+#include "core/debug_state.h"
+#include "core/emulator_settings.h"
+#include "core/libraries/kernel/process.h"
+#include "core/libraries/videoout/driver.h"
+#include "core/memory.h"
+#include "core/platform.h"
+#include "video_core/amdgpu/liverpool.h"
+#include "video_core/amdgpu/pm4_cmds.h"
+#include "video_core/buffer_cache/region_manager.h"
+#include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_rasterizer.h"
+
+namespace AmdGpu {
+
+static const char* dcb_task_name{"DCB_TASK"};
+static const char* ccb_task_name{"CCB_TASK"};
+
+#define MAX_NAMES 56
+static_assert(Liverpool::NumComputeRings <= MAX_NAMES);
+
+#define NAME_NUM(z, n, name) BOOST_PP_STRINGIZE(name) BOOST_PP_STRINGIZE(n),
+#define NAME_ARRAY(name, num) {BOOST_PP_REPEAT(num, NAME_NUM, name)}
+
+static const char* acb_task_name[] = NAME_ARRAY(ACB_TASK, MAX_NAMES);
+
+namespace {
+
+/// Times the GPU command thread had to wait for the draw recording thread, by what it was about
+/// to do, logged every 10 s. GPU command thread only.
+struct DrainStats {
+    std::array<u32, 256> graphics{};
+    std::array<u32, 256> compute{};
+    u32 commands{};
+    u32 submit_done{};
+    /// Copies back handed to the draw recording thread in order, not waited for.
+    u32 ordered{};
+    std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
+
+    void Report() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_report < std::chrono::seconds{10}) {
+            return;
+        }
+        last_report = now;
+        std::vector<std::pair<u32, std::string>> counts;
+        const auto add = [&](const std::array<u32, 256>& by_opcode, std::string_view queue) {
+            for (u32 op = 0; op < by_opcode.size(); ++op) {
+                if (by_opcode[op] != 0) {
+                    const auto name = magic_enum::enum_name(static_cast<PM4ItOpcode>(op));
+                    counts.emplace_back(by_opcode[op],
+                                        fmt::format("{} {}", queue,
+                                                    name.empty() ? fmt::format("{:#x}", op)
+                                                                 : std::string{name}));
+                }
+            }
+        };
+        add(graphics, "gfx");
+        add(compute, "asc");
+        if (commands != 0) {
+            counts.emplace_back(commands, "commands from other threads");
+        }
+        if (submit_done != 0) {
+            counts.emplace_back(submit_done, "submissions done");
+        }
+        std::ranges::sort(counts, std::greater{}, &std::pair<u32, std::string>::first);
+        std::string text;
+        for (size_t i = 0; i < std::min<size_t>(counts.size(), 10); ++i) {
+            text += fmt::format("{}{} x{}", i == 0 ? "" : ", ", counts[i].second, counts[i].first);
+        }
+        if (!text.empty()) {
+            LOG_INFO(Render, "Draw pipe waits over 10 s, by what came next: {}", text);
+        }
+        if (ordered != 0) {
+            LOG_INFO(Render, "Draw pipe: {} copies back handed over in order over 10 s, not waited "
+                             "for",
+                     ordered);
+        }
+        *this = {};
+        last_report = now;
+    }
+};
+DrainStats drain_stats;
+
+} // Anonymous namespace
+
+#define YIELD(name)                                                                                \
+    FIBER_EXIT;                                                                                    \
+    co_yield {};                                                                                   \
+    FIBER_ENTER(name);
+
+#define YIELD_CE() YIELD(ccb_task_name)
+#define YIELD_GFX() YIELD(dcb_task_name)
+#define YIELD_ASC(id) YIELD(acb_task_name[id])
+
+#define RESUME(task, name)                                                                         \
+    FIBER_EXIT;                                                                                    \
+    task.handle.resume();                                                                          \
+    FIBER_ENTER(name);
+
+#define RESUME_CE(task) RESUME(task, ccb_task_name)
+#define RESUME_GFX(task) RESUME(task, dcb_task_name)
+#define RESUME_ASC(task, id) RESUME(task, acb_task_name[id])
+
+std::array<u8, 48_KB> Liverpool::ConstantEngine::constants_heap;
+
+static std::span<const u32> NextPacket(std::span<const u32> span, size_t offset) {
+    if (offset > span.size()) {
+        LOG_ERROR(
+            Lib_GnmDriver,
+            ": packet length exceeds remaining submission size. Packet dword count={}, remaining "
+            "submission dwords={}",
+            offset, span.size());
+        // Return empty subspan so check for next packet bails out
+        return {};
+    }
+
+    return span.subspan(offset);
+}
+
+Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
+    num_counter_pairs = Libraries::Kernel::sceKernelIsNeoMode() ? 16 : 8;
+    process_thread = std::jthread{std::bind_front(&Liverpool::Process, this)};
+}
+
+Liverpool::~Liverpool() {
+    process_thread.request_stop();
+    process_thread.join();
+}
+
+namespace {
+// Copies back for game threads run on the GPU command thread after the draw recording thread ran
+// dry, as other commands do, unless INFAMOUS_ORDERED_READBACK=1 hands them over in order. On by
+// default from 2026-10-21 (with the readback queue), every build since lost the device minutes
+// into play, on an RTX 5060 and a GTX 1650, also with the readback queue off; none before.
+const bool ordered_readback = [] {
+    const char* env = std::getenv("INFAMOUS_ORDERED_READBACK");
+    return env && env[0] == '1';
+}();
+
+void RunOrderedCommand(Vulkan::Rasterizer&, const u8* data, u32) {
+    Common::UniqueFunction<void>* callback;
+    std::memcpy(&callback, data, sizeof(callback));
+    (*callback)();
+    delete callback;
+}
+} // namespace
+
+void Liverpool::ProcessCommands(bool top_level) {
+    // Process incoming commands with high priority
+    while (num_commands) {
+        Common::UniqueFunction<void> callback{};
+        bool ordered = false;
+        {
+            std::scoped_lock lk{submit_mutex};
+            if (!command_queue.empty()) {
+                callback = std::move(command_queue.front());
+                command_queue.pop();
+            } else {
+                callback = std::move(ordered_command_queue.front());
+                ordered_command_queue.pop();
+                ordered = true;
+            }
+            --num_commands;
+        }
+        // A copy back for a game thread made in order with the draws handed over before: the
+        // draw recording thread makes it when it gets there, and this thread reads on. Waiting
+        // for that thread to run dry first left it without draws after (its time is the frame
+        // rate's limit), and game threads waited 0.5-1.6 ms for theirs to be taken up anyway.
+        // Not from within a command buffer being read (ServeCommands), where a draw may be half
+        // handed over.
+        if (ordered && top_level && ordered_readback && rasterizer) {
+            auto* heap = new Common::UniqueFunction<void>(std::move(callback));
+            rasterizer->RunInOrder(&RunOrderedCommand, &heap, sizeof(heap));
+            ++drain_stats.ordered;
+            continue;
+        }
+        // Commands from other threads (flips, copies back) work on the caches and the scheduler.
+        // Drained right before each: a command sent between a check up front and the loop ran
+        // while the draw recording thread was recording, and its flush handed that thread a
+        // command buffer of null.
+        if (rasterizer && rasterizer->DrainDrawPipe()) {
+            ++drain_stats.commands;
+        }
+        callback();
+    }
+}
+
+void Liverpool::NotePendingWrite(VAddr addr, u32 value, bool known) {
+    std::erase_if(pending_writes, [&](const PendingWrite& write) {
+        return write.addr == addr || rasterizer->DrawPipeReached(write.position);
+    });
+    pending_writes.push_back({addr, value, known, rasterizer->DrawPipeHead()});
+}
+
+void Liverpool::NotePendingFence(VAddr addr, DataSelect data_sel, u64 data) {
+    switch (data_sel) {
+    case DataSelect::None:
+        break;
+    case DataSelect::Data32Low:
+        NotePendingWrite(addr, static_cast<u32>(data));
+        break;
+    case DataSelect::Data64:
+        NotePendingWrite(addr, static_cast<u32>(data));
+        NotePendingWrite(addr + sizeof(u32), static_cast<u32>(data >> 32));
+        break;
+    default:
+        // Clocks and GDS contents: only the draw recording thread learns them.
+        NotePendingWrite(addr, 0, false);
+        NotePendingWrite(addr + sizeof(u32), 0, false);
+        break;
+    }
+}
+
+void Liverpool::NotePendingWriteData(const PM4CmdWriteData& write_data) {
+    // Labels are a dword or two; longer writes are data no one waits on.
+    const u32 num_dwords = std::min(write_data.header.count.Value() - 2, 4u);
+    const VAddr addr = write_data.addr64;
+    for (u32 i = 0; i < num_dwords; ++i) {
+        NotePendingWrite(addr + i * sizeof(u32), write_data.data[i]);
+    }
+}
+
+void Liverpool::NotePendingDma(const PM4DmaData& dma_data) {
+    if (dma_data.dst_sel != DmaDataDst::Memory && dma_data.dst_sel != DmaDataDst::MemoryUsingL2) {
+        return;
+    }
+    const auto addr = dma_data.DstAddress<VAddr>();
+    const u32 num_dwords = std::min(dma_data.NumBytes() / u32{sizeof(u32)}, 2u);
+    for (u32 i = 0; i < num_dwords; ++i) {
+        NotePendingWrite(addr + i * sizeof(u32), 0, false);
+    }
+}
+
+bool Liverpool::TestWait(const PM4CmdWaitRegMem& wait) {
+    if (wait.mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory) {
+        const auto addr = wait.Address<VAddr>();
+        const auto it = std::ranges::find(pending_writes, addr, &PendingWrite::addr);
+        if (it != pending_writes.end()) {
+            if (!rasterizer->DrawPipeReached(it->position)) {
+                // Memory still holds what was there before: it is about to change.
+                return it->known && wait.TestValue(it->value);
+            }
+            pending_writes.erase(it);
+        }
+    }
+    return wait.Test(regs.reg_array);
+}
+
+void Liverpool::Process(std::stop_token stoken) {
+    Common::SetCurrentThreadName("InfamousSecondSon:GpuCommandProcessor");
+    // Kept on the performance cores: the frame rate in heavy scenes is this thread's.
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
+    // Lowering the throttling isn't a promise: on a CPU with performance and efficiency cores
+    // Windows may still run it on an efficiency core, a third slower. INFAMOUS_PIN_GPU_THREAD=0
+    // leaves it to Windows.
+    const char* pin_env = std::getenv("INFAMOUS_PIN_GPU_THREAD");
+    const bool pinned =
+        !(pin_env && pin_env[0] == '0') && Common::PinCurrentThreadToPerformanceCores();
+    LOG_INFO(Render, "GPU command thread {}", pinned ? "kept on the performance cores"
+                                                     : "left to Windows to place");
+    u64 core_checks = 0, fast_core_checks = 0;
+    auto core_report = std::chrono::steady_clock::now();
+    // This thread limits the frame rate in heavy scenes, so log where its time goes.
+    Common::Perf::SampleCurrentThread("gpu");
+    SCOPE_EXIT {
+        Common::Perf::StopSamplingCurrentThread();
+    };
+    gpu_id = std::this_thread::get_id();
+    Vulkan::SetCheckpointThread(Vulkan::CheckpointThread::GpuCommand);
+#ifdef __linux__
+    gpu_tid = gettid();
+#endif
+
+    while (!stoken.stop_requested()) {
+        {
+            std::unique_lock lk{submit_mutex};
+            Common::CondvarWait(submit_cv, lk, stoken,
+                                [this] { return num_commands || num_submits || submit_done; });
+        }
+        if (stoken.stop_requested()) {
+            break;
+        }
+
+        Common::Perf::ScopedStall busy{Common::Perf::Stall::GpuThread};
+        VideoCore::StartCapture();
+
+        curr_qid = -1;
+
+        while (num_submits || num_commands) {
+            busy.Checkpoint(std::chrono::milliseconds{1});
+            ++core_checks;
+            fast_core_checks += Common::OnPerformanceCore() ? 1 : 0;
+            if (const auto now = std::chrono::steady_clock::now();
+                now - core_report >= std::chrono::seconds{10}) {
+                core_report = now;
+                LOG_INFO(Render, "GPU command thread was on a performance core {:.0f}% of the time",
+                         100.0 * static_cast<double>(fast_core_checks) /
+                             static_cast<double>(std::max<u64>(core_checks, 1)));
+                core_checks = fast_core_checks = 0;
+            }
+            ProcessCommands(true);
+
+            curr_qid = (curr_qid + 1) % num_mapped_queues;
+
+            auto& queue = mapped_queues[curr_qid];
+
+            Task::Handle task{};
+            {
+                std::scoped_lock lock{queue.m_access};
+                if (queue.submits.empty()) {
+                    continue;
+                }
+                task = queue.submits.front();
+            }
+            task.resume();
+
+            if (task.done()) {
+                task.destroy();
+                // The guest hears of submissions being done only when none is left
+                // (WaitGpuIdle, IsGpuIdle), and takes that for leave to reuse the memory their
+                // draws read, so they are made before. Fences and labels drain on their own.
+                if (rasterizer && num_submits == 1 && !early_idle &&
+                    rasterizer->DrainDrawPipe()) {
+                    ++drain_stats.submit_done;
+                }
+                drain_stats.Report();
+
+                std::scoped_lock lock{queue.m_access};
+                queue.submits.pop();
+
+                --num_submits;
+                std::scoped_lock lock2{submit_mutex};
+                submit_cv.notify_all();
+            }
+        }
+
+        // Every draw handed over is made before the guest hears the GPU is idle; with early idle
+        // (INFAMOUS_EARLY_IDLE=1) it hears so once they are all handed over, and its next frame's
+        // submit overlaps the draw recording thread's work on this one. Its labels and fences are
+        // written in order on that thread either way.
+        if (rasterizer && !early_idle) {
+            rasterizer->DrainDrawPipe();
+        }
+        if (submit_done) {
+            VideoCore::EndCapture();
+            if (rasterizer) {
+                const u8 none = 0;
+                rasterizer->RunInOrder(
+                    [](Vulkan::Rasterizer& r, const u8*, u32) {
+                        r.OnSubmit();
+                        r.Flush();
+                    },
+                    &none, 1);
+            }
+            submit_done = false;
+        }
+
+        Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+    }
+}
+
+namespace {
+
+/// DmaData to this address is skipped by its handler (thousands a frame), so it need not wait for
+/// the draw recording thread.
+bool SkippedDmaData(const PM4Header* header) {
+    return reinterpret_cast<const PM4DmaData*>(header)->dst_addr_lo == 0x3022C;
+}
+
+/// Packets the GPU command thread handles while the draw recording thread may still be making
+/// earlier draws: register writes, the draws and dispatches it hands over, and packets that
+/// touch neither the caches nor the scheduler. Every other packet first waits for the draw
+/// recording thread to run dry. Adapted from bbport's PipelinedOpcode.
+bool PipelinedOpcode(PM4ItOpcode opcode, const PM4Header* header, bool guest_markers,
+                     bool flip_in_order) {
+    switch (opcode) {
+    case PM4ItOpcode::Nop: {
+        // Flips and guest markers go to the presenter and the scheduler.
+        const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
+        if (nop->header.count.Value() == 0) {
+            return true;
+        }
+        const auto payload = nop->data_block[0];
+        if (payload == PM4CmdNop::PayloadType::PatchedFlip) {
+            // With early idle the flip is made in order on the draw recording thread.
+            return flip_in_order;
+        }
+        return !guest_markers;
+    }
+    case PM4ItOpcode::DmaData:       // In order on the draw recording thread (RunInOrder).
+    case PM4ItOpcode::EventWriteEos:
+    case PM4ItOpcode::EventWriteEop:
+    case PM4ItOpcode::WriteData:
+    case PM4ItOpcode::WaitRegMem:    // Waits for the draw recording thread only while unmet.
+    case PM4ItOpcode::ContextControl:
+    case PM4ItOpcode::ClearState:
+    case PM4ItOpcode::SetConfigReg:
+    case PM4ItOpcode::SetContextReg:
+    case PM4ItOpcode::SetShReg:
+    case PM4ItOpcode::SetUconfigReg:
+    case PM4ItOpcode::IndexType:
+    case PM4ItOpcode::NumInstances:
+    case PM4ItOpcode::IndexBase:
+    case PM4ItOpcode::IndexBufferSize:
+    case PM4ItOpcode::SetBase:
+    case PM4ItOpcode::DrawIndex2:
+    case PM4ItOpcode::DrawIndexOffset2:
+    case PM4ItOpcode::DrawIndexAuto:
+    case PM4ItOpcode::DrawIndirect: // Arguments read by the GPU, handed over like the others.
+    case PM4ItOpcode::DrawIndirectMulti:
+    case PM4ItOpcode::DrawIndexIndirect:
+    case PM4ItOpcode::DrawIndexIndirectMulti:
+    case PM4ItOpcode::DrawIndexIndirectCountMulti:
+    case PM4ItOpcode::DispatchDirect:
+    case PM4ItOpcode::IndirectBuffer:
+    case PM4ItOpcode::AcquireMem:
+    case PM4ItOpcode::PfpSyncMe:
+    case PM4ItOpcode::IncrementDeCounter:
+    case PM4ItOpcode::WaitOnCeCounter:
+    case PM4ItOpcode::EventWrite: // Occlusion results and stream out flags only.
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// Packets that neither wait, flush caches nor write memory, so dispatches with only these
+/// between them could run at the same time on the console (Liverpool::GuestSyncEpoch).
+bool UnorderedOpcode(PM4ItOpcode opcode) {
+    switch (opcode) {
+    case PM4ItOpcode::Nop:
+    case PM4ItOpcode::SetShReg:
+    case PM4ItOpcode::SetContextReg:
+    case PM4ItOpcode::SetConfigReg:
+    case PM4ItOpcode::SetUconfigReg:
+    case PM4ItOpcode::SetQueueReg:
+    case PM4ItOpcode::SetBase:
+    case PM4ItOpcode::DispatchDirect:
+    case PM4ItOpcode::DispatchIndirect:
+    case PM4ItOpcode::IndirectBuffer:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Fences, labels and DMA run in order with the draws and dispatches before them
+// (Rasterizer::RunInOrder): on the draw recording thread when the draw pipeline is in use, so
+// the guest sees a fence only once the work before it was recorded, as it did when the GPU
+// command thread waited for that thread first.
+
+u32 PacketBytes(const PM4Header* header) {
+    return (header->type3.NumWords() + 1) * sizeof(u32);
+}
+
+void WriteFence(Vulkan::Rasterizer& rasterizer, void* address, u64 data, u32 num_bytes) {
+    auto* memory = Core::Memory::Instance();
+    ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+    rasterizer.OnBackingWritten(reinterpret_cast<VAddr>(address), num_bytes);
+}
+
+void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data, u32) {
+    const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(data);
+    rasterizer.OnFence();
+    event_eos->SignalFence([&](void* address, u64 value, u32 num_bytes) {
+        WriteFence(rasterizer, address, value, num_bytes);
+    });
+    if (event_eos->command == PM4CmdEventWriteEos::Command::GdsStore) {
+        ASSERT(event_eos->size == 1);
+        rasterizer.Finish();
+        const u32 value = rasterizer.ReadDataFromGds(event_eos->gds_index);
+        *event_eos->Address() = value;
+    }
+}
+
+/// ZPASS_DONE: data = the dump's address, extra = render backend count.
+void RunOcclusionEvent(Vulkan::Rasterizer& rasterizer, const u8* data, u32 pairs) {
+    VAddr address;
+    std::memcpy(&address, data, sizeof(address));
+    rasterizer.OcclusionEvent(address, pairs);
+}
+
+void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data, u32) {
+    const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(data);
+    rasterizer.OnFence();
+    event_eop->SignalFence(
+        [&](void* address, u64 value, u32 num_bytes) {
+            WriteFence(rasterizer, address, value, num_bytes);
+        },
+        [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
+}
+
+/// `extra` is the compute pipe whose interrupt to raise.
+void RunReleaseMem(Vulkan::Rasterizer& rasterizer, const u8* data, u32 pipe_id) {
+    const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(data);
+    rasterizer.OnFence();
+    release_mem->SignalFence(
+        [pipe_id] {
+            Platform::IrqC::Instance()->Signal(static_cast<Platform::InterruptId>(pipe_id));
+        },
+        [&](VAddr dst, u16 gds_index, u16 num_dwords) {
+            rasterizer.CopyBuffer(dst, gds_index, num_dwords * sizeof(u32), false, true);
+        });
+}
+
+void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data, u32) {
+    const auto* header = reinterpret_cast<const PM4Header*>(data);
+    const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(data);
+    rasterizer.OnFence();
+    std::memcpy(write_data->Address<void*>(), write_data->data,
+                (header->type3.count.Value() - 2) * sizeof(u32));
+}
+
+void RunDmaData(Vulkan::Rasterizer& rasterizer, const u8* data, u32) {
+    const auto* dma_data = reinterpret_cast<const PM4DmaData*>(data);
+    if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
+        rasterizer.FillBuffer(dma_data->dst_addr_lo, dma_data->NumBytes(), dma_data->data, true);
+    } else if ((dma_data->src_sel == DmaDataSrc::Memory ||
+                dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
+               dma_data->dst_sel == DmaDataDst::Gds) {
+        rasterizer.CopyBuffer(dma_data->dst_addr_lo, dma_data->SrcAddress<VAddr>(),
+                              dma_data->NumBytes(), true, false);
+    } else if (dma_data->src_sel == DmaDataSrc::Data &&
+               (dma_data->dst_sel == DmaDataDst::Memory ||
+                dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
+        rasterizer.FillBuffer(dma_data->DstAddress<VAddr>(), dma_data->NumBytes(), dma_data->data,
+                              false);
+    } else if (dma_data->src_sel == DmaDataSrc::Gds &&
+               (dma_data->dst_sel == DmaDataDst::Memory ||
+                dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
+        rasterizer.CopyBuffer(dma_data->DstAddress<VAddr>(), dma_data->src_addr_lo,
+                              dma_data->NumBytes(), false, true);
+    } else if ((dma_data->src_sel == DmaDataSrc::Memory ||
+                dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
+               (dma_data->dst_sel == DmaDataDst::Memory ||
+                dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
+        rasterizer.CopyBuffer(dma_data->DstAddress<VAddr>(), dma_data->SrcAddress<VAddr>(),
+                              dma_data->NumBytes(), false, false);
+    } else {
+        UNREACHABLE_MSG("WriteData src_sel = {}, dst_sel = {}", u32(dma_data->src_sel),
+                        u32(dma_data->dst_sel));
+    }
+}
+
+} // Anonymous namespace
+
+Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
+    FIBER_ENTER(ccb_task_name);
+
+    while (!ccb.empty()) {
+        // Resumed from within a packet of the draw command buffer.
+        ProcessCommands(false);
+
+        const auto* header = reinterpret_cast<const PM4Header*>(ccb.data());
+        const u32 type = header->type;
+        if (type != 3) {
+            // No other types of packets were spotted so far
+            UNREACHABLE_MSG("Invalid PM4 type {}", type);
+        }
+
+        const PM4ItOpcode opcode = header->type3.opcode;
+        const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
+        switch (opcode) {
+        case PM4ItOpcode::Nop: {
+            // const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
+            break;
+        }
+        case PM4ItOpcode::WriteConstRam: {
+            const auto* write_const = reinterpret_cast<const PM4WriteConstRam*>(header);
+            memcpy(cblock.constants_heap.data() + write_const->Offset(), &write_const->data,
+                   write_const->Size());
+            break;
+        }
+        case PM4ItOpcode::DumpConstRam: {
+            // Earlier draws on the draw recording thread may still read the memory written.
+            if (rasterizer) {
+                rasterizer->DrainDrawPipe();
+            }
+            const auto* dump_const = reinterpret_cast<const PM4DumpConstRam*>(header);
+            memcpy(dump_const->Address<void*>(),
+                   cblock.constants_heap.data() + dump_const->Offset(), dump_const->Size());
+            break;
+        }
+        case PM4ItOpcode::IncrementCeCounter: {
+            ++cblock.ce_count;
+            break;
+        }
+        case PM4ItOpcode::WaitOnDeCounterDiff: {
+            const auto diff = it_body[0];
+            while ((cblock.de_count - cblock.ce_count) >= diff) {
+                YIELD_CE();
+            }
+            break;
+        }
+        case PM4ItOpcode::IndirectBufferConst: {
+            const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
+            auto task =
+                ProcessCeUpdate({indirect_buffer->Address<const u32>(), indirect_buffer->ib_size});
+            RESUME_CE(task);
+
+            while (!task.handle.done()) {
+                YIELD_CE();
+                RESUME_CE(task);
+            }
+            break;
+        }
+        default:
+            const u32 count = header->type3.NumWords();
+            UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
+                            static_cast<u32>(opcode), count);
+        }
+        ccb = NextPacket(ccb, header->type3.NumWords() + 1);
+    }
+
+    FIBER_EXIT;
+}
+
+void Liverpool::PrefetchCompute(std::span<const u32> cb, const ComputeProgram& start_state) {
+    if (!rasterizer || !rasterizer->WantsComputePrefetch()) {
+        return;
+    }
+    const auto start_time = std::chrono::steady_clock::now();
+    ComputeProgram state = start_state;
+    // Dispatches mostly come in runs with the same shader and user data; told once per run.
+    u64 told_address = 0;
+    decltype(state.user_data) told_user_data{};
+    while (!cb.empty()) {
+        const auto* header = reinterpret_cast<const PM4Header*>(cb.data());
+        if (header->type == 2) {
+            cb = cb.subspan(1);
+            continue;
+        }
+        if (header->type != 3) {
+            break;
+        }
+        const u32 words = header->type3.NumWords() + 1;
+        if (words > cb.size()) {
+            break;
+        }
+        switch (header->type3.opcode) {
+        case PM4ItOpcode::SetShReg: {
+            const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
+            const u32 count = header->type3.NumWords() - 1;
+            if (set_data->reg_offset >= 0x200 &&
+                set_data->reg_offset + count <= 0x200 + sizeof(ComputeProgram) / sizeof(u32)) {
+                std::memcpy(reinterpret_cast<u32*>(&state) + (set_data->reg_offset - 0x200),
+                            header + 2, count * sizeof(u32));
+            }
+            break;
+        }
+        case PM4ItOpcode::DispatchDirect:
+        case PM4ItOpcode::DispatchIndirect:
+            if (state.address != told_address || state.user_data != told_user_data) {
+                told_address = state.address;
+                told_user_data = state.user_data;
+                rasterizer->PrefetchCompute(state);
+            }
+            break;
+        default:
+            break;
+        }
+        cb = cb.subspan(words);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    prefetch_scan_ns +=
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_time).count();
+    ++prefetch_scans;
+    if (now - prefetch_log_time >= std::chrono::seconds{10}) {
+        if (prefetch_log_time != std::chrono::steady_clock::time_point{}) {
+            LOG_INFO(Render, "Shader prefetch: {} command buffers scanned in {:.1f} ms over 10 s",
+                     prefetch_scans, prefetch_scan_ns / 1e6);
+        }
+        prefetch_log_time = now;
+        prefetch_scan_ns = 0;
+        prefetch_scans = 0;
+    }
+}
+
+Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb) {
+    FIBER_ENTER(dcb_task_name);
+    // The CPU may have written for a new submission since the last one (hot pages). Indirect
+    // buffers are part of the submission that calls them.
+    if (!std::exchange(entering_indirect_buffer, false)) {
+        VideoCore::BumpHotPageEpoch();
+    }
+    PrefetchCompute(dcb, mapped_queues[GfxQueueId].cs_state);
+
+    cblock.Reset();
+
+    // TODO: potentially, ASCs also can depend on CE and in this case the
+    // CE task should be moved into more global scope
+    Task ce_task{};
+
+    if (!ccb.empty()) {
+        // In case of CCB provided kick off CE asap to have the constant heap ready to use
+        ce_task = ProcessCeUpdate(ccb);
+        RESUME_GFX(ce_task);
+    }
+
+    const auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
+    while (!dcb.empty()) {
+        // Between packets: nothing is half handed over to the draw recording thread.
+        ProcessCommands(true);
+
+        const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
+        // The packets ahead, read once this one's draw, which evicts much, is done: reading each
+        // header was a cache miss. A prefetch past the end of the buffer can't fault.
+        __builtin_prefetch(reinterpret_cast<const char*>(header) + 256);
+        const u32 type = header->type;
+
+        switch (type) {
+        default:
+            UNREACHABLE_MSG("Wrong PM4 type {}", type);
+            break;
+        case 0:
+            UNREACHABLE_MSG("Unimplemented PM4 type 0, base reg: {}, size: {}",
+                            header->type0.base.Value(), header->type0.NumWords());
+            break;
+        case 2:
+            // Type-2 packet are used for padding purposes
+            dcb = NextPacket(dcb, 1);
+            continue;
+        case 3:
+            const u32 count = header->type3.NumWords();
+            const PM4ItOpcode opcode = header->type3.opcode;
+            if (!UnorderedOpcode(opcode)) {
+                ++guest_sync_epoch;
+            }
+            if (rasterizer && !PipelinedOpcode(opcode, header, guest_markers_enabled, early_idle) &&
+                rasterizer->DrainDrawPipe()) {
+                ++drain_stats.graphics[static_cast<u32>(opcode) & 0xFF];
+            }
+            switch (opcode) {
+            case PM4ItOpcode::Nop: {
+                const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
+                if (nop->header.count.Value() == 0) {
+                    break;
+                }
+
+                switch (nop->data_block[0]) {
+                case PM4CmdNop::PayloadType::PatchedFlip: {
+                    // There is no evidence that GPU CP drives flip events by parsing
+                    // special NOP packets. For convenience lets assume that it does.
+                    // With early idle the flip (the presenter copying the frame) is made on the
+                    // draw recording thread after the frame's draws, so this thread goes on with
+                    // the next frame instead of waiting for them.
+                    const auto flip = [](Vulkan::Rasterizer&, const u8*, u32) {
+                        Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                    };
+                    if (early_idle && rasterizer) {
+                        const u8 none = 0;
+                        rasterizer->RunInOrder(flip, &none, 1);
+                    } else {
+                        Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                    }
+                    break;
+                }
+                case PM4CmdNop::PayloadType::DebugMarkerPush: {
+                    if (guest_markers_enabled) {
+                        const auto marker_sz = nop->header.count.Value() * 2;
+                        const std::string_view label{
+                            reinterpret_cast<const char*>(&nop->data_block[1]), marker_sz};
+                        rasterizer->ScopeMarkerBegin(label, true);
+                    }
+                    break;
+                }
+                case PM4CmdNop::PayloadType::DebugColorMarkerPush: {
+                    if (guest_markers_enabled) {
+                        const auto marker_sz = nop->header.count.Value() * 2;
+                        const std::string_view label{
+                            reinterpret_cast<const char*>(&nop->data_block[1]), marker_sz};
+                        const u32 color = *reinterpret_cast<const u32*>(
+                            reinterpret_cast<const u8*>(&nop->data_block[1]) + marker_sz);
+                        rasterizer->ScopedMarkerInsertColor(label, color, true);
+                    }
+                    break;
+                }
+                case PM4CmdNop::PayloadType::DebugMarkerPop: {
+                    if (guest_markers_enabled) {
+                        rasterizer->ScopeMarkerEnd(true);
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+                break;
+            }
+            case PM4ItOpcode::ContextControl: {
+                break;
+            }
+            case PM4ItOpcode::ClearState: {
+                regs.SetDefaults();
+                pipe_dirty.MarkAll();
+                break;
+            }
+            case PM4ItOpcode::SetConfigReg: {
+                const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
+                const auto reg_addr = Regs::ConfigRegWordOffset + set_data->reg_offset;
+                const auto* payload = reinterpret_cast<const u32*>(header + 2);
+                const bool changed = std::memcmp(&regs.reg_array[reg_addr], payload,
+                                                 (count - 1) * sizeof(u32)) != 0;
+                std::memcpy(&regs.reg_array[reg_addr], payload, (count - 1) * sizeof(u32));
+                pipe_dirty.Mark(reg_addr, count - 1, changed);
+                break;
+            }
+            case PM4ItOpcode::SetContextReg: {
+                const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
+                const auto reg_addr = Regs::ContextRegWordOffset + set_data->reg_offset;
+                const auto* payload = reinterpret_cast<const u32*>(header + 2);
+
+                const bool changed = std::memcmp(&regs.reg_array[reg_addr], payload,
+                                                 (count - 1) * sizeof(u32)) != 0;
+                std::memcpy(&regs.reg_array[reg_addr], payload, (count - 1) * sizeof(u32));
+                // VGT_INDX_OFFSET (the base vertex) set alone is per draw: nothing worked out
+                // from the state serial reads it (GetDrawOffsets reads it for each draw), and
+                // objects drawn one after another mostly differ by it alone.
+                static constexpr u32 IndexOffsetWord =
+                    static_cast<u32>(offsetof(Regs, index_offset) / sizeof(u32));
+                if (count - 1 == 1 && reg_addr == IndexOffsetWord) {
+                    pipe_dirty.MarkBlocks(reg_addr, 1);
+                } else {
+                    pipe_dirty.Mark(reg_addr, count - 1, changed);
+                }
+
+                // In the case of HW, render target memory has alignment as color block operates on
+                // tiles. There is no information of actual resource extents stored in CB context
+                // regs, so any deduction of it from slices/pitch will lead to a larger surface
+                // created. The same applies to the depth targets. Fortunately, the guest always
+                // sends a trailing NOP packet right after the context regs setup, so we can use the
+                // heuristic below and extract the hint to determine actual resource dims.
+
+                switch (reg_addr) {
+                case ContextRegs::CbColor0Base:
+                case ContextRegs::CbColor1Base:
+                case ContextRegs::CbColor2Base:
+                case ContextRegs::CbColor3Base:
+                case ContextRegs::CbColor4Base:
+                case ContextRegs::CbColor5Base:
+                case ContextRegs::CbColor6Base:
+                case ContextRegs::CbColor7Base: {
+                    const auto col_buf_id = (reg_addr - ContextRegs::CbColor0Base) /
+                                            (ContextRegs::CbColor1Base - ContextRegs::CbColor0Base);
+                    ASSERT(col_buf_id < NUM_COLOR_BUFFERS);
+
+                    const auto nop_offset = header->type3.count;
+                    if (nop_offset == 0x0e || nop_offset == 0x0d || nop_offset == 0x0b) {
+                        ASSERT_MSG(payload[nop_offset] == 0xc0001000,
+                                   "NOP hint is missing in CB setup sequence");
+                        last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
+                    } else {
+                        last_cb_extent[col_buf_id].raw = 0;
+                    }
+                    break;
+                }
+                case ContextRegs::CbColor0Cmask:
+                case ContextRegs::CbColor1Cmask:
+                case ContextRegs::CbColor2Cmask:
+                case ContextRegs::CbColor3Cmask:
+                case ContextRegs::CbColor4Cmask:
+                case ContextRegs::CbColor5Cmask:
+                case ContextRegs::CbColor6Cmask:
+                case ContextRegs::CbColor7Cmask: {
+                    const auto col_buf_id =
+                        (reg_addr - ContextRegs::CbColor0Cmask) /
+                        (ContextRegs::CbColor1Cmask - ContextRegs::CbColor0Cmask);
+                    ASSERT(col_buf_id < NUM_COLOR_BUFFERS);
+
+                    const auto nop_offset = header->type3.count;
+                    if (nop_offset == 0x04) {
+                        ASSERT_MSG(payload[nop_offset] == 0xc0001000,
+                                   "NOP hint is missing in CB setup sequence");
+                        last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
+                    }
+                    break;
+                }
+                case ContextRegs::DbZInfo: {
+                    if (header->type3.count == 8) {
+                        ASSERT_MSG(payload[20] == 0xc0001000,
+                                   "NOP hint is missing in DB setup sequence");
+                        last_db_extent.raw = payload[21];
+                    } else {
+                        last_db_extent.raw = 0;
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+                break;
+            }
+            case PM4ItOpcode::SetShReg: {
+                const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
+                const auto set_size = (count - 1) * sizeof(u32);
+
+                if (set_data->reg_offset >= 0x200 &&
+                    set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4)) {
+                    ASSERT(set_size <= sizeof(ComputeProgram));
+                    auto* addr = reinterpret_cast<u32*>(&mapped_queues[GfxQueueId].cs_state) +
+                                 (set_data->reg_offset - 0x200);
+                    std::memcpy(addr, header + 2, set_size);
+                } else {
+                    std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
+                                header + 2, set_size);
+                    pipe_dirty.Mark(Regs::ShRegWordOffset + set_data->reg_offset, count - 1);
+                }
+                break;
+            }
+            case PM4ItOpcode::SetUconfigReg: {
+                const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
+                u32* const dst = &regs.reg_array[Regs::UconfigRegWordOffset + set_data->reg_offset];
+                const bool changed = std::memcmp(dst, header + 2, (count - 1) * sizeof(u32)) != 0;
+                std::memcpy(dst, header + 2, (count - 1) * sizeof(u32));
+                pipe_dirty.Mark(Regs::UconfigRegWordOffset + set_data->reg_offset, count - 1,
+                                changed);
+                break;
+            }
+            case PM4ItOpcode::SetPredication: {
+                LOG_WARNING(Render, "Unimplemented IT_SET_PREDICATION");
+                break;
+            }
+            case PM4ItOpcode::IndexType: {
+                const auto* index_type = reinterpret_cast<const PM4CmdDrawIndexType*>(header);
+                if (regs.index_buffer_type.raw != index_type->raw) {
+                    regs.index_buffer_type.raw = index_type->raw;
+                    pipe_dirty.MarkField(regs, regs.index_buffer_type);
+                } else {
+                    pipe_dirty.MarkDrawField(regs, regs.index_buffer_type);
+                }
+                break;
+            }
+            case PM4ItOpcode::DrawIndex2: {
+                const auto* draw_index = reinterpret_cast<const PM4CmdDrawIndex2*>(header);
+                regs.max_index_size = draw_index->max_size;
+                regs.index_base_address.base_addr_lo = draw_index->index_base_lo;
+                regs.index_base_address.base_addr_hi = draw_index->index_base_hi;
+                regs.num_indices = draw_index->index_count;
+                regs.draw_initiator = draw_index->draw_initiator;
+                pipe_dirty.MarkDrawField(regs, regs.max_index_size);
+                pipe_dirty.MarkDrawField(regs, regs.index_base_address);
+                pipe_dirty.MarkDrawField(regs, regs.num_indices);
+                pipe_dirty.MarkDrawField(regs, regs.draw_initiator);
+                if (DebugState.DumpingCurrentReg()) {
+                    DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
+                }
+                if (!rasterizer) {
+                    break;
+                }
+                const auto cmd_address = reinterpret_cast<const void*>(header);
+                rasterizer->ScopeMarker("gfx:{}:DrawIndex2", fmt::make_format_args(cmd_address),
+                                        [&] { rasterizer->Draw(true); });
+                break;
+            }
+            case PM4ItOpcode::DrawIndexOffset2: {
+                const auto* draw_index_off =
+                    reinterpret_cast<const PM4CmdDrawIndexOffset2*>(header);
+                regs.max_index_size = draw_index_off->max_size;
+                regs.num_indices = draw_index_off->index_count;
+                regs.draw_initiator = draw_index_off->draw_initiator;
+                pipe_dirty.MarkDrawField(regs, regs.max_index_size);
+                pipe_dirty.MarkDrawField(regs, regs.num_indices);
+                pipe_dirty.MarkDrawField(regs, regs.draw_initiator);
+                if (DebugState.DumpingCurrentReg()) {
+                    DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
+                }
+                if (!rasterizer) {
+                    break;
+                }
+                const auto cmd_address = reinterpret_cast<const void*>(header);
+                rasterizer->ScopeMarker(
+                    "gfx:{}:DrawIndexOffset2", fmt::make_format_args(cmd_address),
+                    [&] { rasterizer->Draw(true, draw_index_off->index_offset); });
+                break;
+            }
+            case PM4ItOpcode::DrawIndexAuto: {
+                const auto* draw_index = reinterpret_cast<const PM4CmdDrawIndexAuto*>(header);
+                regs.num_indices = draw_index->index_count;
+                regs.draw_initiator = draw_index->draw_initiator;
+                pipe_dirty.MarkDrawField(regs, regs.num_indices);
+                pipe_dirty.MarkDrawField(regs, regs.draw_initiator);
+                if (DebugState.DumpingCurrentReg()) {
+                    DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
+                }
+                if (!rasterizer) {
+                    break;
+                }
+                const auto cmd_address = reinterpret_cast<const void*>(header);
+                rasterizer->ScopeMarker("gfx:{}:DrawIndexAuto", fmt::make_format_args(cmd_address),
+                                        [&] { rasterizer->Draw(false); });
+                break;
+            }
+            case PM4ItOpcode::DrawIndirect: {
+                const auto* draw_indirect = reinterpret_cast<const PM4CmdDrawIndirect*>(header);
+                const auto offset = draw_indirect->data_offset;
+                const auto stride = sizeof(DrawIndirectArgs);
+                if (DebugState.DumpingCurrentReg()) {
+                    DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
+                }
+                if (!rasterizer) {
+                    break;
+                }
+                const auto cmd_address = reinterpret_cast<const void*>(header);
+                rasterizer->ScopeMarker(
+                    "gfx:{}:DrawIndirect", fmt::make_format_args(cmd_address), [&] {
+                        rasterizer->DrawIndirect(false, indirect_args_addr, offset, stride, 1, 0,
+                                                 draw_indirect->base_vtx_loc,
+                                                 draw_indirect->start_inst_loc);
+                    });
+                break;
+            }
+            case PM4ItOpcode::DrawIndirectMulti: {
+                const auto* draw_indirect =
+                    reinterpret_cast<const PM4CmdDrawIndirectMulti*>(header);
+                const auto offset = draw_indirect->data_offset;
+                if (DebugState.DumpingCurrentReg()) {
+                    DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
+                }
+                if (!rasterizer) {
+                    break;
+                }
+                const auto cmd_address = reinterpret_cast<const void*>(header);
+                rasterizer->ScopeMarker(
+                    "gfx:{}:DrawIndirectMulti", fmt::make_format_args(cmd_address), [&] {
+                        rasterizer->DrawIndirect(false, indirect_args_addr, offset,
+                                                 draw_indirect->stride, draw_indirect->count, 0,
+                                                 draw_indirect->base_vtx_loc,
+                                                 draw_indirect->start_inst_loc);
+                    });
+                break;
+            }
+            case PM4ItOpcode::DrawIndexIndirect: {
+                const auto* draw_index_indirect =
+                    reinterpret_cast<const PM4CmdDrawIndexIndirect*>(header);
+                const auto offset = draw_index_indirect->data_offset;
+                const auto stride = sizeof(DrawIndexedIndirectArgs);
+                if (DebugState.DumpingCurrentReg()) {
+                    DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
+                }
+                if (!rasterizer) {
+                    break;
+                }
+                const auto cmd_address = reinterpret_cast<const void*>(header);
+                rasterizer->ScopeMarker(
+                    "gfx:{}:DrawIndexIndirect", fmt::make_format_args(cmd_address), [&] {
+                        rasterizer->DrawIndirect(true, indirect_args_addr, offset, stride, 1, 0,
+                                                 draw_index_indirect->base_vtx_loc,
+                                                 draw_index_indirect->start_inst_loc);
+                    });
+                break;
+            }
+            case PM4ItOpcode::DrawIndexIndirectMulti: {
+                const auto* draw_index_indirect =
+                    reinterpret_cast<const PM4CmdDrawIndexIndirectMulti*>(header);
+                const auto offset = draw_index_indirect->data_offset;
+                if (DebugState.DumpingCurrentReg()) {
+                    DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
+                }
+                if (!rasterizer) {
+                    break;
+                }
+                const auto cmd_address = reinterpret_cast<const void*>(header);
+                rasterizer->ScopeMarker(
+                    "gfx:{}:DrawIndexIndirectMulti", fmt::make_format_args(cmd_address), [&] {
+                        rasterizer->DrawIndirect(
+                            true, indirect_args_addr, offset, draw_index_indirect->stride,
+                            draw_index_indirect->count, 0, draw_index_indirect->base_vtx_loc,
+                            draw_index_indirect->start_inst_loc);
+                    });
+                break;
+            }
+            case PM4ItOpcode::DrawIndexIndirectCountMulti: {
+                const auto* draw_index_indirect =
+                    reinterpret_cast<const PM4CmdDrawIndexIndirectCountMulti*>(header);
+                const auto offset = draw_index_indirect->data_offset;
+                if (DebugState.DumpingCurrentReg()) {
+                    DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
+                }
+                if (!rasterizer) {
+                    break;
+                }
+                const auto cmd_address = reinterpret_cast<const void*>(header);
+                rasterizer->ScopeMarker(
+                    "gfx:{}:DrawIndexIndirectCountMulti", fmt::make_format_args(cmd_address), [&] {
+                        rasterizer->DrawIndirect(
+                            true, indirect_args_addr, offset, draw_index_indirect->stride,
+                            draw_index_indirect->count,
+                            draw_index_indirect->count_indirect_enable.Value()
+                                ? draw_index_indirect->count_addr
+                                : 0,
+                            draw_index_indirect->base_vtx_loc, draw_index_indirect->start_inst_loc);
+                    });
+                break;
+            }
+            case PM4ItOpcode::DispatchDirect: {
+                const auto* dispatch_direct = reinterpret_cast<const PM4CmdDispatchDirect*>(header);
+                auto& cs_program = GetCsRegs();
+                cs_program.dim_x = dispatch_direct->dim_x;
+                cs_program.dim_y = dispatch_direct->dim_y;
+                cs_program.dim_z = dispatch_direct->dim_z;
+                cs_program.dispatch_initiator = dispatch_direct->dispatch_initiator;
+                if (DebugState.DumpingCurrentReg()) {
+                    DebugState.PushRegsDumpCompute(base_addr, reinterpret_cast<uintptr_t>(header),
+                                                   cs_program);
+                }
+                if (!rasterizer || (cs_program.dispatch_initiator & 1) == 0) {
+                    break;
+                }
+                const auto cmd_address = reinterpret_cast<const void*>(header);
+                rasterizer->ScopeMarker("gfx:{}:DispatchDirect", fmt::make_format_args(cmd_address),
+                                        [&] { rasterizer->DispatchDirect(); });
+                break;
+            }
+            case PM4ItOpcode::DispatchIndirect: {
+                const auto* dispatch_indirect =
+                    reinterpret_cast<const PM4CmdDispatchIndirect*>(header);
+                auto& cs_program = GetCsRegs();
+                const auto offset = dispatch_indirect->data_offset;
+                const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
+                if (DebugState.DumpingCurrentReg()) {
+                    DebugState.PushRegsDumpCompute(base_addr, reinterpret_cast<uintptr_t>(header),
+                                                   cs_program);
+                }
+                if (!rasterizer || (cs_program.dispatch_initiator & 1) == 0) {
+                    break;
+                }
+                const auto cmd_address = reinterpret_cast<const void*>(header);
+                rasterizer->ScopeMarker(
+                    "gfx:{}:DispatchIndirect", fmt::make_format_args(cmd_address),
+                    [&] { rasterizer->DispatchIndirect(indirect_args_addr, offset, size); });
+                break;
+            }
+            case PM4ItOpcode::NumInstances: {
+                const auto* num_instances = reinterpret_cast<const PM4CmdDrawNumInstances*>(header);
+                regs.num_instances.num_instances = num_instances->num_instances;
+                pipe_dirty.MarkDrawField(regs, regs.num_instances);
+                break;
+            }
+            case PM4ItOpcode::IndexBase: {
+                const auto* index_base = reinterpret_cast<const PM4CmdDrawIndexBase*>(header);
+                regs.index_base_address.base_addr_lo = index_base->addr_lo;
+                regs.index_base_address.base_addr_hi = index_base->addr_hi;
+                pipe_dirty.MarkDrawField(regs, regs.index_base_address);
+                break;
+            }
+            case PM4ItOpcode::IndexBufferSize: {
+                const auto* index_size = reinterpret_cast<const PM4CmdDrawIndexBufferSize*>(header);
+                regs.num_indices = index_size->num_indices;
+                pipe_dirty.MarkDrawField(regs, regs.num_indices);
+                break;
+            }
+            case PM4ItOpcode::SetBase: {
+                const auto* set_base = reinterpret_cast<const PM4CmdSetBase*>(header);
+                ASSERT(set_base->base_index == PM4CmdSetBase::BaseIndex::DrawIndexIndirPatchTable);
+                indirect_args_addr = set_base->Address<u64>();
+                break;
+            }
+            case PM4ItOpcode::EventWrite: {
+                const auto* event = reinterpret_cast<const PM4CmdEventWrite*>(header);
+                LOG_DEBUG(Render, "Encountered EventWrite: event_type = {}, event_index = {}",
+                          magic_enum::enum_name(event->event_type.Value()),
+                          magic_enum::enum_name(event->event_index.Value()));
+                if (event->event_type.Value() == EventType::SoVgtStreamoutFlush) {
+                    // TODO: handle proper synchronization, for now signal that update is done
+                    // immediately
+                    regs.cp_strmout_cntl.offset_update_done = 1;
+                    pipe_dirty.MarkField(regs, regs.cp_strmout_cntl);
+                } else if (event->event_index.Value() == EventIndex::ZpassDone) {
+                    // Real occlusion queries (INFAMOUS_OCCLUSION=0: counts made up as before).
+                    static const bool real_occlusion = [] {
+                        const char* v = std::getenv("INFAMOUS_OCCLUSION");
+                        return !(v && v[0] == '0');
+                    }();
+                    if (event->event_type.Value() == EventType::PixelPipeStatDump && rasterizer &&
+                        real_occlusion) {
+                        const VAddr address = event->Address<VAddr>();
+                        rasterizer->RunInOrder(&RunOcclusionEvent, &address, sizeof(address),
+                                               static_cast<u32>(num_counter_pairs));
+                    } else if (event->event_type.Value() == EventType::PixelPipeStatDump) {
+                        static constexpr u64 OcclusionCounterValidMask = 0x8000000000000000ULL;
+                        static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
+                        u64* results = event->Address<u64*>();
+                        for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
+                            *results = pixel_counter | OcclusionCounterValidMask;
+                        }
+                        pixel_counter += OcclusionCounterStep;
+                    }
+                }
+                break;
+            }
+            case PM4ItOpcode::EventWriteEos: {
+                const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
+                if (rasterizer) {
+                    if (rasterizer->RunInOrder(&RunEventWriteEos, header, sizeof(*event_eos))) {
+                        const bool fence =
+                            event_eos->command == PM4CmdEventWriteEos::Command::SignalFence;
+                        NotePendingWrite(event_eos->Address<VAddr>(), event_eos->DataDWord(),
+                                         fence);
+                    }
+                } else {
+                    event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
+                        ASSERT(Core::Memory::Instance()->TryWriteBacking(address, &data,
+                                                                         num_bytes));
+                    });
+                }
+                break;
+            }
+            case PM4ItOpcode::EventWriteEop: {
+                const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
+                if (rasterizer) {
+                    if (rasterizer->RunInOrder(&RunEventWriteEop, header, sizeof(*event_eop))) {
+                        NotePendingFence(reinterpret_cast<VAddr>(event_eop->Address<u8>()),
+                                         event_eop->data_sel.Value(), event_eop->DataQWord());
+                    }
+                } else {
+                    event_eop->SignalFence(
+                        [](void* address, u64 data, u32 num_bytes) {
+                            ASSERT(Core::Memory::Instance()->TryWriteBacking(address, &data,
+                                                                             num_bytes));
+                        },
+                        [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
+                }
+                break;
+            }
+            case PM4ItOpcode::DmaData: {
+                const auto* dma_data = reinterpret_cast<const PM4DmaData*>(header);
+                if (dma_data->dst_addr_lo == 0x3022C || !rasterizer) {
+                    break;
+                }
+                ASSERT(dma_data->command.das == 0);
+                if (rasterizer->RunInOrder(&RunDmaData, header, sizeof(PM4DmaData))) {
+                    NotePendingDma(*dma_data);
+                }
+                break;
+            }
+            case PM4ItOpcode::WriteData: {
+                const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
+                ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
+                if (write_data->wr_one_addr.Value()) {
+                    UNREACHABLE();
+                }
+                if (rasterizer) {
+                    if (rasterizer->RunInOrder(&RunWriteData, header, PacketBytes(header))) {
+                        NotePendingWriteData(*write_data);
+                    }
+                } else {
+                    std::memcpy(write_data->Address<void*>(), write_data->data,
+                                (header->type3.count.Value() - 2) * sizeof(u32));
+                }
+                break;
+            }
+            case PM4ItOpcode::CopyData: {
+                const auto* copy_data = reinterpret_cast<const PM4CmdCopyData*>(header);
+                LOG_WARNING(Render,
+                            "unhandled IT_COPY_DATA src_sel = {}, dst_sel = {}, "
+                            "count_sel = {}, wr_confirm = {}, engine_sel = {}",
+                            u32(copy_data->src_sel.Value()), u32(copy_data->dst_sel.Value()),
+                            copy_data->count_sel.Value(), copy_data->wr_confirm.Value(),
+                            u32(copy_data->engine_sel.Value()));
+                break;
+            }
+            case PM4ItOpcode::MemSemaphore: {
+                const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
+                if (mem_semaphore->IsSignaling()) {
+                    mem_semaphore->Signal();
+                } else {
+                    while (!mem_semaphore->Signaled()) {
+                        YIELD_GFX();
+                    }
+                    mem_semaphore->Decrement();
+                }
+                break;
+            }
+            case PM4ItOpcode::AcquireMem: {
+                // const auto* acquire_mem = reinterpret_cast<PM4CmdAcquireMem*>(header);
+                break;
+            }
+            case PM4ItOpcode::Rewind: {
+                if (!rasterizer) {
+                    break;
+                }
+                const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
+                while (!rewind->Valid()) {
+                    YIELD_GFX();
+                }
+                break;
+            }
+            case PM4ItOpcode::WaitRegMem: {
+                const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+                // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
+                // Whatever the CPU wrote before meeting the wait is copied anew (hot pages).
+                SCOPE_EXIT {
+                    VideoCore::BumpHotPageEpoch();
+                };
+                VideoCore::BumpHotPageEpoch();
+                if (TestWait(*wait_reg_mem)) {
+                    break;
+                }
+                // Not drained: TestWait follows the fences and labels the draw recording thread
+                // has yet to write, and that thread goes on by itself while this one yields.
+                // Draining here (thousands a second) kept the two threads taking turns.
+                const u64* wait_addr = wait_reg_mem->Address<u64*>();
+                // Waiting on a VO label is waiting on presentation, anything else on the game.
+                Common::Perf::ScopedStall wait{vo_port->IsVoLabel(wait_addr)
+                                                   ? Common::Perf::Stall::FrameWait
+                                                   : Common::Perf::Stall::GuestWait};
+                // Optimization: VO label waits are special because the emulator
+                // will write to the label when presentation is finished. So if
+                // there are no other submits to yield to we can sleep the thread
+                // instead and allow other tasks to run.
+                if (vo_port->IsVoLabel(wait_addr) &&
+                    num_submits == mapped_queues[GfxQueueId].submits.size()) {
+                    vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
+                    break;
+                }
+                while (!TestWait(*wait_reg_mem)) {
+                    YIELD_GFX();
+                }
+                break;
+            }
+            case PM4ItOpcode::IndirectBuffer: {
+                const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
+                entering_indirect_buffer = true;
+                auto task = ProcessGraphics(
+                    {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {});
+                RESUME_GFX(task);
+
+                while (!task.handle.done()) {
+                    YIELD_GFX();
+                    RESUME_GFX(task);
+                }
+                break;
+            }
+            case PM4ItOpcode::IncrementDeCounter: {
+                ++cblock.de_count;
+                break;
+            }
+            case PM4ItOpcode::WaitOnCeCounter: {
+                while (cblock.ce_count <= cblock.de_count && !ce_task.handle.done()) {
+                    RESUME_GFX(ce_task);
+                }
+                break;
+            }
+            case PM4ItOpcode::PfpSyncMe: {
+                break;
+            }
+            case PM4ItOpcode::StrmoutBufferUpdate: {
+                const auto* strmout = reinterpret_cast<const PM4CmdStrmoutBufferUpdate*>(header);
+                LOG_WARNING(Render_Vulkan,
+                            "Unimplemented IT_STRMOUT_BUFFER_UPDATE, update_memory = {}, "
+                            "source_select = {}, buffer_select = {}",
+                            strmout->update_memory.Value(),
+                            magic_enum::enum_name(strmout->source_select.Value()),
+                            strmout->buffer_select.Value());
+                break;
+            }
+            case PM4ItOpcode::GetLodStats: {
+                LOG_WARNING(Render_Vulkan, "Unimplemented IT_GET_LOD_STATS");
+                break;
+            }
+            case PM4ItOpcode::CondExec: {
+                const auto* cond_exec = reinterpret_cast<const PM4CmdCondExec*>(header);
+                if (cond_exec->command.Value() != 0) {
+                    LOG_WARNING(Render, "IT_COND_EXEC used a reserved command");
+                }
+                const auto skip = *cond_exec->Address() == false;
+                if (skip) {
+                    dcb = NextPacket(dcb,
+                                     header->type3.NumWords() + 1 + cond_exec->exec_count.Value());
+                    continue;
+                }
+                break;
+            }
+            default:
+                UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
+                                static_cast<u32>(opcode), count);
+            }
+            dcb = NextPacket(dcb, header->type3.NumWords() + 1);
+            break;
+        }
+    }
+
+    if (ce_task.handle) {
+        while (!ce_task.handle.done()) {
+            RESUME_GFX(ce_task);
+        }
+        ce_task.handle.destroy();
+    }
+
+    FIBER_EXIT;
+}
+
+template <bool is_indirect>
+Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+    FIBER_ENTER(acb_task_name[vqid]);
+    auto& queue = asc_queues[{vqid}];
+
+    struct IndirectPatch {
+        const PM4Header* header;
+        VAddr indirect_addr;
+    };
+    boost::container::small_vector<IndirectPatch, 4> indirect_patches;
+
+    // The CPU may have written for a new submission since the last one (hot pages).
+    if constexpr (!is_indirect) {
+        VideoCore::BumpHotPageEpoch();
+    }
+    auto base_addr = reinterpret_cast<VAddr>(acb.data());
+    size_t acb_size = acb.size_bytes();
+    if (queue.tmp_dwords == 0) {
+        PrefetchCompute(acb, mapped_queues[vqid + 1].cs_state);
+    }
+    while (!acb.empty()) {
+        ProcessCommands(true);
+
+        auto* header = reinterpret_cast<const PM4Header*>(acb.data());
+        u32 next_dw_off = header->type3.NumWords() + 1;
+
+        // If we have a buffered packet, use it.
+        if (queue.tmp_dwords > 0) [[unlikely]] {
+            header = reinterpret_cast<const PM4Header*>(queue.tmp_packet.data());
+            next_dw_off = header->type3.NumWords() + 1 - queue.tmp_dwords;
+            std::memcpy(queue.tmp_packet.data() + queue.tmp_dwords, acb.data(),
+                        next_dw_off * sizeof(u32));
+            queue.tmp_dwords = 0;
+        }
+
+        // If the packet is split across ring boundary, buffer until next submission
+        if (next_dw_off > acb.size()) [[unlikely]] {
+            std::memcpy(queue.tmp_packet.data(), acb.data(), acb.size_bytes());
+            queue.tmp_dwords = acb.size();
+            if constexpr (!is_indirect) {
+                *queue.read_addr += acb.size();
+                *queue.read_addr %= queue.ring_size_dw;
+            }
+            break;
+        }
+
+        if (header->type == 2) {
+            // Type-2 packet are used for padding purposes
+            next_dw_off = 1;
+            acb = NextPacket(acb, next_dw_off);
+            if constexpr (!is_indirect) {
+                *queue.read_addr += next_dw_off;
+                *queue.read_addr %= queue.ring_size_dw;
+            }
+            continue;
+        }
+
+        if (header->type != 3) {
+            // No other types of packets were spotted so far
+            UNREACHABLE_MSG("Invalid PM4 type {}", header->type.Value());
+        }
+
+        const PM4ItOpcode opcode = header->type3.opcode;
+        if (!UnorderedOpcode(opcode)) {
+            ++guest_sync_epoch;
+        }
+
+        const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
+        // Compute queue packets other than these work on the caches or wait on memory the draw
+        // recording thread may still write, so they wait for it first. Fences, labels and DMA
+        // run in order on it instead, and WaitRegMem waits for it only while unmet.
+        if (rasterizer && opcode != PM4ItOpcode::Nop && opcode != PM4ItOpcode::SetShReg &&
+            opcode != PM4ItOpcode::SetQueueReg && opcode != PM4ItOpcode::AcquireMem &&
+            opcode != PM4ItOpcode::DispatchDirect && opcode != PM4ItOpcode::IndirectBuffer &&
+            opcode != PM4ItOpcode::DmaData && opcode != PM4ItOpcode::WriteData &&
+            opcode != PM4ItOpcode::ReleaseMem && opcode != PM4ItOpcode::WaitRegMem &&
+            rasterizer->DrainDrawPipe()) {
+            ++drain_stats.compute[static_cast<u32>(opcode) & 0xFF];
+        }
+        switch (opcode) {
+        case PM4ItOpcode::Nop: {
+            const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
+            break;
+        }
+        case PM4ItOpcode::IndirectBuffer: {
+            const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
+            auto task = ProcessCompute<true>(
+                {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, vqid);
+            RESUME_ASC(task, vqid);
+
+            while (!task.handle.done()) {
+                YIELD_ASC(vqid);
+                RESUME_ASC(task, vqid);
+            }
+            break;
+        }
+        case PM4ItOpcode::DmaData: {
+            const auto* dma_data = reinterpret_cast<const PM4DmaData*>(header);
+            if (dma_data->dst_addr_lo == 0x3022C || !rasterizer) {
+                break;
+            }
+            ASSERT(dma_data->command.das == 0);
+            if ((dma_data->src_sel == DmaDataSrc::Memory ||
+                 dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
+                (dma_data->dst_sel == DmaDataDst::Memory ||
+                 dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
+                // A copy of dispatch dimensions into this command buffer makes the dispatch an
+                // indirect one.
+                const u32 num_bytes = dma_data->NumBytes();
+                const VAddr src_addr = dma_data->SrcAddress<VAddr>();
+                const VAddr dst_addr = dma_data->DstAddress<VAddr>();
+                const PM4Header* patched =
+                    reinterpret_cast<const PM4Header*>(dst_addr - sizeof(PM4Header));
+                if (dst_addr >= base_addr && dst_addr < base_addr + acb_size &&
+                    num_bytes == sizeof(PM4CmdDispatchIndirect::GroupDimensions) &&
+                    patched->type == 3 && patched->type3.opcode == PM4ItOpcode::DispatchDirect) {
+                    indirect_patches.emplace_back(patched, src_addr);
+                    break;
+                }
+            }
+            if (rasterizer->RunInOrder(&RunDmaData, header, sizeof(PM4DmaData))) {
+                NotePendingDma(*dma_data);
+            }
+            break;
+        }
+        case PM4ItOpcode::AcquireMem: {
+            break;
+        }
+        case PM4ItOpcode::Rewind: {
+            if (!rasterizer) {
+                break;
+            }
+            const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
+            while (!rewind->Valid()) {
+                YIELD_ASC(vqid);
+            }
+            break;
+        }
+        case PM4ItOpcode::SetShReg: {
+            const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
+            const auto set_size = (header->type3.NumWords() - 1) * sizeof(u32);
+
+            if (set_data->reg_offset >= 0x200 &&
+                set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4)) {
+                ASSERT(set_size <= sizeof(ComputeProgram));
+                auto* addr = reinterpret_cast<u32*>(&mapped_queues[vqid + 1].cs_state) +
+                             (set_data->reg_offset - 0x200);
+                std::memcpy(addr, header + 2, set_size);
+            } else {
+                std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
+                            header + 2, set_size);
+                pipe_dirty.Mark(Regs::ShRegWordOffset + set_data->reg_offset,
+                                static_cast<u32>(set_size / sizeof(u32)));
+            }
+            break;
+        }
+        case PM4ItOpcode::SetQueueReg: {
+            const auto* set_data = reinterpret_cast<const PM4CmdSetQueueReg*>(header);
+            LOG_WARNING(Render, "Encountered compute SetQueueReg: vqid = {}, reg_offset = {:#x}",
+                        set_data->vqid.Value(), set_data->reg_offset.Value());
+            break;
+        }
+        case PM4ItOpcode::DispatchDirect: {
+            const auto* dispatch_direct = reinterpret_cast<const PM4CmdDispatchDirect*>(header);
+            if (auto it = std::ranges::find(indirect_patches, header, &IndirectPatch::header);
+                it != indirect_patches.end()) {
+                const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
+                rasterizer->DrainDrawPipe();
+                rasterizer->DispatchIndirect(it->indirect_addr, 0, size);
+                break;
+            }
+            auto& cs_program = GetCsRegs();
+            cs_program.dim_x = dispatch_direct->dim_x;
+            cs_program.dim_y = dispatch_direct->dim_y;
+            cs_program.dim_z = dispatch_direct->dim_z;
+            cs_program.dispatch_initiator = dispatch_direct->dispatch_initiator;
+            if (DebugState.DumpingCurrentReg()) {
+                DebugState.PushRegsDumpCompute(base_addr, reinterpret_cast<uintptr_t>(header),
+                                               cs_program);
+            }
+            if (!rasterizer || (cs_program.dispatch_initiator & 1) == 0) {
+                break;
+            }
+            const auto cmd_address = reinterpret_cast<const void*>(header);
+            rasterizer->ScopeMarker("asc[{}]:{}:DispatchDirect",
+                                    fmt::make_format_args(vqid, cmd_address),
+                                    [&] { rasterizer->DispatchDirect(); });
+            break;
+        }
+        case PM4ItOpcode::DispatchIndirect: {
+            const auto* dispatch_indirect =
+                reinterpret_cast<const PM4CmdDispatchIndirectMec*>(header);
+            auto& cs_program = GetCsRegs();
+            const auto ib_address = dispatch_indirect->Address<VAddr>();
+            const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
+            if (DebugState.DumpingCurrentReg()) {
+                DebugState.PushRegsDumpCompute(base_addr, reinterpret_cast<uintptr_t>(header),
+                                               cs_program);
+            }
+            if (!rasterizer || (cs_program.dispatch_initiator & 1) == 0) {
+                break;
+            }
+            const auto cmd_address = reinterpret_cast<const void*>(header);
+            rasterizer->ScopeMarker("asc[{}]:{}:DispatchIndirect",
+                                    fmt::make_format_args(vqid, cmd_address),
+                                    [&] { rasterizer->DispatchIndirect(ib_address, 0, size); });
+            break;
+        }
+        case PM4ItOpcode::WriteData: {
+            const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
+            ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
+            if (write_data->wr_one_addr.Value()) {
+                UNREACHABLE();
+            }
+            if (rasterizer) {
+                if (rasterizer->RunInOrder(&RunWriteData, header, PacketBytes(header))) {
+                    NotePendingWriteData(*write_data);
+                }
+            } else {
+                std::memcpy(write_data->Address<void*>(), write_data->data,
+                            (header->type3.count.Value() - 2) * sizeof(u32));
+            }
+            break;
+        }
+        case PM4ItOpcode::MemSemaphore: {
+            const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
+            if (mem_semaphore->IsSignaling()) {
+                mem_semaphore->Signal();
+            } else {
+                while (!mem_semaphore->Signaled()) {
+                    YIELD_ASC(vqid);
+                }
+                mem_semaphore->Decrement();
+            }
+            break;
+        }
+        case PM4ItOpcode::WaitRegMem: {
+            const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+            ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
+            // Not drained: TestWait follows the fences the draw recording thread has yet to write.
+            while (!TestWait(*wait_reg_mem)) {
+                YIELD_ASC(vqid);
+            }
+            // Whatever the CPU wrote before meeting the wait is copied anew (hot pages).
+            VideoCore::BumpHotPageEpoch();
+            break;
+        }
+        case PM4ItOpcode::ReleaseMem: {
+            const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(header);
+            if (rasterizer) {
+                if (rasterizer->RunInOrder(&RunReleaseMem, header, sizeof(*release_mem),
+                                           static_cast<u32>(queue.pipe_id))) {
+                    NotePendingFence(release_mem->Address<VAddr>(), release_mem->data_sel.Value(),
+                                     release_mem->DataQWord());
+                }
+            } else {
+                release_mem->SignalFence(
+                    [pipe_id = queue.pipe_id] {
+                        Platform::IrqC::Instance()->Signal(
+                            static_cast<Platform::InterruptId>(pipe_id));
+                    },
+                    [](VAddr, u16, u16) {});
+            }
+            break;
+        }
+        case PM4ItOpcode::EventWrite: {
+            // const auto* event = reinterpret_cast<const PM4CmdEventWrite*>(header);
+            break;
+        }
+        default:
+            UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
+                            static_cast<u32>(opcode), header->type3.NumWords());
+        }
+
+        acb = NextPacket(acb, next_dw_off);
+
+        if constexpr (!is_indirect) {
+            *queue.read_addr += next_dw_off;
+            *queue.read_addr %= queue.ring_size_dw;
+        }
+    }
+
+    FIBER_EXIT;
+}
+
+Liverpool::CmdBuffer Liverpool::CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb) {
+    auto& queue = mapped_queues[GfxQueueId];
+    ASSERT_MSG(queue.dcb_buffer.capacity() >= queue.dcb_buffer_offset + dcb.size(),
+               "dcb copy buffer out of reserved space");
+    ASSERT_MSG(queue.ccb_buffer.capacity() >= queue.ccb_buffer_offset + ccb.size(),
+               "ccb copy buffer out of reserved space");
+
+    queue.dcb_buffer.resize(
+        std::max(queue.dcb_buffer.size(), queue.dcb_buffer_offset + dcb.size()));
+    queue.ccb_buffer.resize(
+        std::max(queue.ccb_buffer.size(), queue.ccb_buffer_offset + ccb.size()));
+
+    const u32 prev_dcb_buffer_offset = queue.dcb_buffer_offset;
+    const u32 prev_ccb_buffer_offset = queue.ccb_buffer_offset;
+    if (!dcb.empty()) {
+        std::memcpy(queue.dcb_buffer.data() + queue.dcb_buffer_offset, dcb.data(),
+                    dcb.size_bytes());
+        queue.dcb_buffer_offset += dcb.size();
+        dcb = std::span<const u32>{queue.dcb_buffer.begin() + prev_dcb_buffer_offset,
+                                   queue.dcb_buffer.begin() + queue.dcb_buffer_offset};
+    }
+
+    if (!ccb.empty()) {
+        std::memcpy(queue.ccb_buffer.data() + queue.ccb_buffer_offset, ccb.data(),
+                    ccb.size_bytes());
+        queue.ccb_buffer_offset += ccb.size();
+        ccb = std::span<const u32>{queue.ccb_buffer.begin() + prev_ccb_buffer_offset,
+                                   queue.ccb_buffer.begin() + queue.ccb_buffer_offset};
+    }
+
+    return std::make_pair(dcb, ccb);
+}
+
+void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
+    auto& queue = mapped_queues[GfxQueueId];
+
+    if (EmulatorSettings.IsCopyGpuBuffers()) {
+        std::tie(dcb, ccb) = CopyCmdBuffers(dcb, ccb);
+    }
+
+    auto task = ProcessGraphics(dcb, ccb);
+    {
+        std::scoped_lock lock{queue.m_access};
+        queue.submits.emplace(task.handle);
+    }
+
+    std::scoped_lock lk{submit_mutex};
+    ++num_submits;
+    submit_cv.notify_one();
+}
+
+void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
+    ASSERT_MSG(gnm_vqid > 0 && gnm_vqid < NumTotalQueues, "Invalid virtual ASC queue index");
+    auto& queue = mapped_queues[gnm_vqid];
+
+    const auto vqid = gnm_vqid - 1;
+    const auto& task = ProcessCompute(acb, vqid);
+    {
+        std::scoped_lock lock{queue.m_access};
+        queue.submits.emplace(task.handle);
+    }
+
+    std::scoped_lock lk{submit_mutex};
+    num_mapped_queues = std::max(num_mapped_queues, gnm_vqid + 1);
+    ++num_submits;
+    submit_cv.notify_one();
+}
+
+} // namespace AmdGpu

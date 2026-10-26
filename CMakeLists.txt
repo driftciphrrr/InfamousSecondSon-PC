@@ -1191,9 +1191,6 @@ set(SHADNET src/shadnet/client.cpp
             src/shadnet/server_probe.h
             "${SHADNET_PROTO_OUT}/shadnet.pb.cc"
 )
-if (APPLE)
-    list(APPEND EMULATOR src/sdl_window_apple.mm)
-endif()
 
 if(NOT ENABLE_TESTS)
 
@@ -1292,47 +1289,6 @@ if (WIN32)
 endif()
 target_include_directories(InfamousSecondSon PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
-if (APPLE)
-    if (NOT ENABLE_SYSTEM_VULKAN)
-        # Bundle Vulkan loader and KosmicKrisp driver with the emulator.
-        set_property(TARGET InfamousSecondSon APPEND PROPERTY BUILD_RPATH "@executable_path")
-
-        set(LOADER_DEST "${CMAKE_CURRENT_BINARY_DIR}/libvulkan.dylib")
-        set(DRIVER_DEST "${CMAKE_CURRENT_BINARY_DIR}/libvulkan_kosmickrisp.dylib")
-        set(ICD_DEST "${CMAKE_CURRENT_BINARY_DIR}/kosmickrisp_mesa_icd.json")
-
-        add_custom_command(
-            OUTPUT ${LOADER_DEST}
-            DEPENDS ${VULKAN_LOADER_PATH} vulkan
-            COMMAND ${CMAKE_COMMAND} -E copy ${VULKAN_LOADER_PATH} ${LOADER_DEST})
-        add_custom_command(
-            OUTPUT ${DRIVER_DEST}
-            DEPENDS ${VULKAN_DRIVER_PATH} kosmickrisp
-            COMMAND ${CMAKE_COMMAND} -E copy ${VULKAN_DRIVER_PATH} ${DRIVER_DEST})
-        add_custom_command(
-            OUTPUT ${ICD_DEST}
-            DEPENDS ${VULKAN_ICD_PATH} kosmickrisp
-            COMMAND ${CMAKE_COMMAND} -E copy ${VULKAN_ICD_PATH} ${ICD_DEST})
-
-        add_custom_target(CopyVulkanDriver DEPENDS ${LOADER_DEST} ${DRIVER_DEST} ${ICD_DEST})
-        add_dependencies(InfamousSecondSon CopyVulkanDriver)
-    endif()
-
-    if (ARCHITECTURE STREQUAL "x86_64")
-        # Reserve system-managed memory space.
-        target_link_options(InfamousSecondSon PRIVATE -Wl,-ld_classic,-no_pie,-no_fixup_chains,-no_huge,-pagezero_size,0x4000,-segaddr,TCB_SPACE,0x4000,-segaddr,SYSTEM_MANAGED,0x400000,-segaddr,SYSTEM_RESERVED,0x7FFFFC000,-segaddr,USER_AREA,0x7000000000,-image_base,0x700000000000)
-    endif()
-
-    # Replacement for std::chrono::time_zone
-    target_link_libraries(infamous_engine PUBLIC date::date-tz epoll-shim)
-
-    # Create and embed Info.plist
-    set(INFO_PLIST_PATH ${CMAKE_CURRENT_BINARY_DIR}/src/dist/Info.plist)
-    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/dist/MacOSBundleInfo.plist.in ${INFO_PLIST_PATH})
-    target_link_options(InfamousSecondSon PRIVATE LINKER:-sectcreate,__TEXT,__info_plist,${INFO_PLIST_PATH})
-elseif (${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD")
-    target_link_libraries(infamous_engine PUBLIC date::date-tz epoll-shim)
-endif()
 
 if (WIN32)
     target_link_libraries(infamous_engine PUBLIC mincore wepoll wbemuuid winmm)

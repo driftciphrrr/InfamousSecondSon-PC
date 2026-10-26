@@ -32,9 +32,9 @@
 #include "imgui/renderer/imgui_core.h"
 #include "imgui_internal.h"
 #include "input/input_handler.h"
-#include "video_core/game_menu.h"
-#include "video_core/renderer_vulkan/vk_dlss.h"
-#include "video_core/renderer_vulkan/vk_presenter.h"
+#include "render/game_menu.h"
+#include "render/vulkan/vk_dlss.h"
+#include "render/vulkan/vk_presenter.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 

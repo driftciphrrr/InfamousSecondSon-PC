@@ -25,9 +25,9 @@
 #include "imgui/pc_settings_layer.h"
 #include "imgui/renderer/imgui_core.h"
 #include "input/controller.h"
-#include "video_core/game_menu.h"
-#include "video_core/menu_probe.h"
-#include "video_core/texture_cache/tex_replace.h"
+#include "render/game_menu.h"
+#include "render/menu_probe.h"
+#include "render/texture_cache/tex_replace.h"
 
 namespace ImGui::GameMenuMouse {
 

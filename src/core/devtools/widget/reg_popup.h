@@ -5,8 +5,8 @@
 
 #include <imgui.h>
 #include "common/types.h"
-#include "video_core/amdgpu/regs_color.h"
-#include "video_core/amdgpu/regs_depth.h"
+#include "render/amdgpu/regs_color.h"
+#include "render/amdgpu/regs_depth.h"
 
 namespace Core::Devtools::Widget {
 

@@ -1,0 +1,565 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+
+#include "render/vulkan/vk_common.h"
+
+#include <stb_image_write.h>
+#include <vulkan/vulkan_format_traits.hpp>
+#include <xxhash.h>
+
+#include "common/elf_info.h"
+#include "common/logging/log.h"
+#include "common/path_util.h"
+#include "core/memory.h"
+#include "render/buffer_cache/buffer.h"
+#include "render/vulkan/vk_instance.h"
+#include "render/vulkan/vk_runtime.h"
+#include "render/vulkan/vk_scheduler.h"
+#include "render/texture_cache/image.h"
+#include "render/texture_cache/texture_replacer.h"
+
+namespace VideoCore {
+
+namespace {
+
+constexpr u32 MaxDumps = 50000;
+/// UI art fits; bigger pictures are video frames and scene textures.
+constexpr u32 MaxDumpSize = 2048;
+/// Host memory the readbacks of dumps may take before the writer catches up.
+constexpr u64 MaxPendingBytes = 256ull << 20;
+/// The same for a frame dump, which writes a few hundred textures at once.
+constexpr u64 MaxFramePendingBytes = 1024ull << 20;
+
+/// The DXGI format a .dds file names for a Vulkan format, 0 for formats not dumped as .dds.
+u32 ToDxgi(vk::Format format) {
+    switch (format) {
+    case vk::Format::eBc1RgbaUnormBlock:
+    case vk::Format::eBc1RgbUnormBlock:
+        return 71;
+    case vk::Format::eBc1RgbaSrgbBlock:
+    case vk::Format::eBc1RgbSrgbBlock:
+        return 72;
+    case vk::Format::eBc2UnormBlock:
+        return 74;
+    case vk::Format::eBc2SrgbBlock:
+        return 75;
+    case vk::Format::eBc3UnormBlock:
+        return 77;
+    case vk::Format::eBc3SrgbBlock:
+        return 78;
+    case vk::Format::eBc4UnormBlock:
+        return 80;
+    case vk::Format::eBc4SnormBlock:
+        return 81;
+    case vk::Format::eBc5UnormBlock:
+        return 83;
+    case vk::Format::eBc5SnormBlock:
+        return 84;
+    case vk::Format::eBc6HUfloatBlock:
+        return 95;
+    case vk::Format::eBc6HSfloatBlock:
+        return 96;
+    case vk::Format::eBc7UnormBlock:
+        return 98;
+    case vk::Format::eBc7SrgbBlock:
+        return 99;
+    case vk::Format::eR8G8B8A8Unorm:
+        return 28;
+    case vk::Format::eR8G8B8A8Srgb:
+        return 29;
+    case vk::Format::eB8G8R8A8Unorm:
+        return 87;
+    case vk::Format::eB8G8R8A8Srgb:
+        return 91;
+    case vk::Format::eR8Unorm:
+        return 61;
+    case vk::Format::eR8G8Unorm:
+        return 49;
+    case vk::Format::eR16G16B16A16Sfloat:
+        return 10;
+    case vk::Format::eA2B10G10R10UnormPack32:
+        return 24;
+    default:
+        return 0;
+    }
+}
+
+/// A texture's size and format as replacements are matched by. Unorm and sRGB of a format store
+/// the same data, and their DXGI numbers only differ in the lowest bit.
+u64 Shape(u32 width, u32 height, u32 dxgi_format) {
+    return u64{width} << 40 | u64{height} << 16 | (dxgi_format | 1);
+}
+
+bool IsSrgb(vk::Format format) {
+    const std::string_view name = vk::componentNumericFormat(format, 0);
+    return name == "SRGB";
+}
+
+u64 MipBytes(vk::Format format, u32 width, u32 height, u32 mip) {
+    const auto block = vk::blockExtent(format);
+    const u32 w = std::max(width >> mip, 1u);
+    const u32 h = std::max(height >> mip, 1u);
+    return u64{(w + block[0] - 1) / block[0]} * ((h + block[1] - 1) / block[1]) *
+           vk::blockSize(format);
+}
+
+void WriteDds(const std::filesystem::path& path, u32 dxgi_format, u32 width, u32 height,
+              u32 num_mips, std::span<const u8> data, u64 mip0_bytes) {
+    std::array<u32, 32> header{};
+    header[0] = 0x20534444; // "DDS "
+    header[1] = 124;
+    header[2] = 0x1 | 0x2 | 0x4 | 0x1000 | 0x20000 | 0x80000;
+    header[3] = height;
+    header[4] = width;
+    header[5] = static_cast<u32>(mip0_bytes);
+    header[7] = num_mips;
+    header[19] = 32;         // Pixel format size.
+    header[20] = 0x4;        // Four CC.
+    header[21] = 0x30315844; // "DX10"
+    header[27] = 0x1000 | (num_mips > 1 ? 0x8 | 0x400000 : 0);
+    const std::array<u32, 5> dx10{dxgi_format, 3, 0, 1, 0};
+    std::ofstream file{path, std::ios::binary};
+    file.write(reinterpret_cast<const char*>(header.data()), sizeof(header));
+    file.write(reinterpret_cast<const char*>(dx10.data()), sizeof(dx10));
+    file.write(reinterpret_cast<const char*>(data.data()), data.size());
+}
+
+/// What a dump keeps alive until the GPU is done copying the texture out.
+struct DumpJob {
+    std::filesystem::path stem;
+    vk::Format format{};
+    u32 width{};
+    u32 height{};
+    u32 num_mips{};
+    u32 dxgi_format{};
+    u64 mip0_bytes{};
+    u64 dds_bytes{};
+    std::unique_ptr<Buffer> dds_buffer;
+    std::unique_ptr<Buffer> png_buffer;
+    std::unique_ptr<UniqueImage> png_image;
+};
+
+void SaveDump(DumpJob& job) {
+    if (job.dds_buffer) {
+        job.dds_buffer->Invalidate(0, job.dds_bytes);
+        WriteDds(job.stem.string() + ".dds", job.dxgi_format, job.width, job.height,
+                 job.num_mips, job.dds_buffer->mapped_data.first(job.dds_bytes), job.mip0_bytes);
+    }
+    if (job.png_buffer) {
+        job.png_buffer->Invalidate(0, u64{job.width} * job.height * 4);
+        const auto path = job.stem.string() + ".png";
+        stbi_write_png(path.c_str(), static_cast<int>(job.width), static_cast<int>(job.height),
+                       4, job.png_buffer->mapped_data.data(), static_cast<int>(job.width * 4));
+    }
+}
+
+} // Anonymous namespace
+
+TextureReplacer::TextureReplacer(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
+                                 Vulkan::Runtime& runtime_)
+    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_} {
+    const char* dump_env = std::getenv("INFAMOUS_DUMP_TEXTURES");
+    dump_enabled = dump_env && dump_env[0] == '1';
+    const auto textures_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "textures";
+    if (dump_enabled) {
+        dump_dir = textures_dir / "dump";
+        std::filesystem::create_directories(dump_dir);
+        // Textures dumped in earlier runs aren't written again.
+        for (const auto& entry : std::filesystem::directory_iterator{dump_dir}) {
+            const auto name = entry.path().filename().string();
+            if (name.size() >= 16) {
+                dumped.insert(std::strtoull(name.substr(0, 16).c_str(), nullptr, 16));
+            }
+        }
+        LOG_INFO(Render_Vulkan, "Dumping textures to {} ({} dumped before)", dump_dir.string(),
+                 dumped.size());
+    }
+    std::error_code error;
+    std::filesystem::create_directories(textures_dir / "replace", error);
+    ScanReplacements();
+}
+
+TextureReplacer::~TextureReplacer() = default;
+
+void TextureReplacer::ScanReplacements() {
+    const auto replace_dir =
+        Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "textures" / "replace";
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator{replace_dir, error}) {
+        const auto& path = entry.path();
+        const auto name = path.filename().string();
+        if (path.extension() != ".dds" || name.size() < 16) {
+            continue;
+        }
+        char* end{};
+        const u64 hash = std::strtoull(name.substr(0, 16).c_str(), &end, 16);
+        // The size and format are read from the file's header.
+        std::ifstream file{path, std::ios::binary};
+        std::array<u32, 37> header{};
+        if (!file.read(reinterpret_cast<char*>(header.data()), sizeof(header)) ||
+            header[0] != 0x20534444 || header[21] != 0x30315844) {
+            LOG_WARNING(Render_Vulkan, "Texture replacement {} isn't a .dds file with a DX10 header",
+                        name);
+            continue;
+        }
+        Replacement replacement{.path = path, .width = header[4], .height = header[3]};
+        replacement_shapes.insert(Shape(replacement.width, replacement.height, header[32]));
+        replacements.insert_or_assign(hash, std::move(replacement));
+    }
+    if (!replacements.empty()) {
+        LOG_INFO(Render_Vulkan, "{} texture replacements in {}", replacements.size(),
+                 replace_dir.string());
+    }
+}
+
+namespace {
+/// Button prompt pictures (128x128 BC3, as the heal / execute and aim prompts): each new one is
+/// kept in textures\prompts, so a prompt seen once while playing (Subdue's triangle) can get our
+/// key picture without a dump run.
+bool IsPromptShape(const Image& image) {
+    return image.info.size.width == 128 && image.info.size.height == 128 &&
+           image.info.resources.layers == 1 &&
+           (image.info.pixel_format == vk::Format::eBc3UnormBlock ||
+            image.info.pixel_format == vk::Format::eBc3SrgbBlock);
+}
+} // Anonymous namespace
+
+bool TextureReplacer::Wants(const Image& image) const {
+    if (image.info.num_samples > 1 || image.info.props.is_volume) {
+        return false;
+    }
+    if (dump_enabled || IsPromptShape(image)) {
+        return true;
+    }
+    // Replacements are single 2D pictures.
+    return image.info.resources.layers == 1 &&
+           replacement_shapes.contains(Shape(image.info.size.width, image.info.size.height,
+                                             ToDxgi(image.info.pixel_format)));
+}
+
+u64 TextureReplacer::Hash(const Image& image) {
+    // Grown as needed and never cleared: zeroing it before every copy took a sixth of the time.
+    thread_local std::unique_ptr<u8[]> data;
+    thread_local u64 capacity = 0;
+    const u64 size = image.info.guest_size;
+    if (size > capacity) {
+        data = std::make_unique_for_overwrite<u8[]>(size);
+        capacity = size;
+    }
+    Core::Memory::Instance()->CopySparseMemory(image.info.guest_address, data.get(), size);
+    return XXH3_64bits(data.get(), size);
+}
+
+bool TextureReplacer::Load(Replacement& replacement) {
+    if (replacement.data || replacement.failed) {
+        return !replacement.failed;
+    }
+    replacement.failed = true;
+    std::ifstream file{replacement.path, std::ios::binary | std::ios::ate};
+    const auto size = static_cast<size_t>(file.tellg());
+    auto data = std::make_shared<std::vector<u8>>(size);
+    file.seekg(0);
+    if (size < 148 || !file.read(reinterpret_cast<char*>(data->data()), size)) {
+        LOG_ERROR(Render_Vulkan, "Couldn't read texture replacement {}", replacement.path.string());
+        return false;
+    }
+    u32 header[37];
+    std::memcpy(header, data->data(), sizeof(header));
+    if (header[21] != 0x30315844) {
+        LOG_ERROR(Render_Vulkan, "Texture replacement {} needs a DX10 .dds header",
+                  replacement.path.string());
+        return false;
+    }
+    replacement.num_mips = std::max(header[7], 1u);
+    replacement.dxgi_format = header[32];
+    replacement.data_offset = 148;
+    replacement.data = std::move(data);
+    replacement.failed = false;
+    return true;
+}
+
+bool TextureReplacer::TryReplace(Image& image, u64 hash) {
+    const auto it = replacements.find(hash);
+    if (it == replacements.end()) {
+        return false;
+    }
+    auto& replacement = it->second;
+    const auto format = image.info.pixel_format;
+    const u32 width = image.info.size.width;
+    const u32 height = image.info.size.height;
+    if (!Load(replacement)) {
+        return false;
+    }
+    const u32 dxgi_format = ToDxgi(format);
+    // Unorm and sRGB of a format store the same data.
+    const bool same_format = dxgi_format == replacement.dxgi_format ||
+                             (dxgi_format != 0 && (dxgi_format | 1) == (replacement.dxgi_format | 1));
+    if (replacement.width != width || replacement.height != height || !same_format) {
+        if (!std::exchange(replacement.failed, true)) {
+            LOG_ERROR(Render_Vulkan,
+                      "Texture replacement {} is {}x{} DXGI {}, the texture {}x{} {} (DXGI {})",
+                      replacement.path.filename().string(), replacement.width, replacement.height,
+                      replacement.dxgi_format, width, height, vk::to_string(format), dxgi_format);
+        }
+        return false;
+    }
+
+    const u32 num_mips = std::min<u32>(replacement.num_mips, image.info.resources.levels);
+    std::vector<vk::BufferImageCopy> copies;
+    u64 offset = 0;
+    for (u32 mip = 0; mip < num_mips; ++mip) {
+        copies.push_back({
+            .bufferOffset = offset,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource{
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .mipLevel = mip,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {std::max(width >> mip, 1u), std::max(height >> mip, 1u), 1},
+        });
+        offset += MipBytes(format, width, height, mip);
+    }
+    const auto& data = *replacement.data;
+    if (replacement.data_offset + offset > data.size()) {
+        LOG_ERROR(Render_Vulkan, "Texture replacement {} is too short for its mips",
+                  replacement.path.filename().string());
+        replacement.failed = true;
+        return false;
+    }
+    const auto staging =
+        runtime.GetStagingPool().Request(offset, MemoryType::HostUncached, vk::blockSize(format));
+    std::memcpy(staging.mapped, data.data() + replacement.data_offset, offset);
+    staging.Flush();
+    for (auto& copy : copies) {
+        copy.bufferOffset += staging.offset;
+    }
+    runtime.UploadImage(&image, staging.buffer, copies);
+    if (!std::exchange(replacement.used, true)) {
+        LOG_INFO(Render_Vulkan, "Replaced texture {:016x} with {}", hash,
+                 replacement.path.filename().string());
+    }
+    return true;
+}
+
+namespace {
+std::atomic<bool> frame_dump_requested{false};
+
+bool Dumpable(const Image& image, u32 max_size = MaxDumpSize) {
+    const auto& info = image.info;
+    return info.resources.layers == 1 && info.size.width >= 8 && info.size.height >= 8 &&
+           info.size.width <= max_size && info.size.height <= max_size &&
+           bool(image.aspect_mask & vk::ImageAspectFlagBits::eColor) &&
+           vk::componentCount(info.pixel_format) != 0;
+}
+} // Anonymous namespace
+
+void TextureReplacer::RequestFrameDump() {
+    frame_dump_requested.store(true, std::memory_order_relaxed);
+}
+
+bool TextureReplacer::TakeFrameDumpRequest() {
+    return frame_dump_requested.exchange(false, std::memory_order_relaxed);
+}
+
+void TextureReplacer::DumpToFolder(Image& image, u64 hash, const std::filesystem::path& folder) {
+    if (Dumpable(image)) {
+        WriteDump(image, hash, folder, MaxFramePendingBytes);
+    }
+}
+
+bool TextureReplacer::DumpForTrace(Image& image, u64 name, const std::filesystem::path& folder) {
+    // Render targets of the whole screen too, so larger than textures dumped otherwise.
+    return Dumpable(image, 4096) && WriteDump(image, name, folder, MaxFramePendingBytes);
+}
+
+void TextureReplacer::Dump(Image& image, u64 hash) {
+    if (!dump_enabled && IsPromptShape(image)) {
+        static const auto prompt_dir = [] {
+            auto dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "textures" /
+                       "prompts";
+            std::error_code error;
+            std::filesystem::create_directories(dir, error);
+            return dir;
+        }();
+        static std::unordered_set<u64> kept = [] {
+            std::unordered_set<u64> set;
+            std::error_code error;
+            for (const auto& entry : std::filesystem::directory_iterator{prompt_dir, error}) {
+                const auto name = entry.path().filename().string();
+                if (name.size() >= 16) {
+                    set.insert(std::strtoull(name.substr(0, 16).c_str(), nullptr, 16));
+                }
+            }
+            return set;
+        }();
+        if (kept.size() < 600 && !kept.contains(hash) &&
+            WriteDump(image, hash, prompt_dir, MaxPendingBytes)) {
+            kept.insert(hash);
+        }
+        return;
+    }
+    if (!dump_enabled || num_dumped >= MaxDumps || dumped.contains(hash) || !Dumpable(image)) {
+        return;
+    }
+    // Font atlases gain glyphs as text is shown, so small pictures are dumped more often.
+    auto& dumps_here = dumps_at[image.info.guest_address];
+    if (dumps_here >= (image.info.size.width < 1024 && image.info.size.height < 1024 ? 32u : 2u)) {
+        return;
+    }
+    if (WriteDump(image, hash, dump_dir, MaxPendingBytes)) {
+        ++dumps_here;
+        dumped.insert(hash);
+        ++num_dumped;
+    }
+}
+
+bool TextureReplacer::WriteDump(Image& image, u64 hash, const std::filesystem::path& folder,
+                                u64 max_pending) {
+    const auto& info = image.info;
+    const auto format = info.pixel_format;
+    const u32 width = info.size.width;
+    const u32 height = info.size.height;
+    // Skipped while the writer is behind; dumped when next loaded.
+    const u64 job_bytes = info.guest_size + u64{width} * height * 4;
+    if (pending_bytes->load(std::memory_order_relaxed) + job_bytes > max_pending) {
+        return false;
+    }
+    const bool blit = instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eBlitSrc);
+    if (!ToDxgi(format) && !blit) {
+        return false;
+    }
+    pending_bytes->fetch_add(job_bytes, std::memory_order_relaxed);
+
+    std::error_code error;
+    std::filesystem::create_directories(folder, error);
+    auto job = std::make_shared<DumpJob>();
+    job->stem = folder / fmt::format("{:016x}_{}x{}_{}", hash, width, height,
+                                     vk::to_string(format));
+    job->format = format;
+    job->width = width;
+    job->height = height;
+    job->num_mips = info.resources.levels;
+    job->dxgi_format = ToDxgi(format);
+    job->mip0_bytes = MipBytes(format, width, height, 0);
+
+    scheduler.EndRendering();
+    runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
+                    vk::PipelineStageFlagBits2::eAllTransfer, vk::AccessFlagBits2::eTransferRead);
+    runtime.FlushBarriers();
+    const auto cmdbuf = scheduler.CommandBuffer();
+
+    if (job->dxgi_format) {
+        std::vector<vk::BufferImageCopy> copies;
+        for (u32 mip = 0; mip < job->num_mips; ++mip) {
+            copies.push_back({
+                .bufferOffset = job->dds_bytes,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource{
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .mipLevel = mip,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {std::max(width >> mip, 1u), std::max(height >> mip, 1u), 1},
+            });
+            job->dds_bytes += MipBytes(format, width, height, mip);
+        }
+        job->dds_buffer =
+            std::make_unique<Buffer>(instance, 0, job->dds_bytes, MemoryType::HostCached);
+        cmdbuf.copyImageToBuffer(image.GetImage(), vk::ImageLayout::eTransferSrcOptimal,
+                                 job->dds_buffer->Handle(), copies);
+    }
+
+    if (blit) {
+        // To 8 bits a channel, in the same color space, for a .png to look at.
+        const auto png_format =
+            IsSrgb(format) ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm;
+        job->png_image =
+            std::make_unique<UniqueImage>(instance.GetDevice(), instance.GetAllocator());
+        job->png_image->Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = png_format,
+            .extent = {width, height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        const vk::Image png_image = *job->png_image;
+        const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+        const auto barrier = [&](vk::ImageLayout from, vk::ImageLayout to,
+                                 vk::AccessFlags2 src_access, vk::AccessFlags2 dst_access) {
+            const vk::ImageMemoryBarrier2 image_barrier{
+                .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+                .srcAccessMask = src_access,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+                .dstAccessMask = dst_access,
+                .oldLayout = from,
+                .newLayout = to,
+                .image = png_image,
+                .subresourceRange = range,
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .imageMemoryBarrierCount = 1,
+                .pImageMemoryBarriers = &image_barrier,
+            });
+        };
+        barrier(vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal, {},
+                vk::AccessFlagBits2::eTransferWrite);
+        const vk::ImageBlit region{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
+                                     vk::Offset3D{s32(width), s32(height), 1}},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
+                                     vk::Offset3D{s32(width), s32(height), 1}},
+        };
+        cmdbuf.blitImage(image.GetImage(), vk::ImageLayout::eTransferSrcOptimal, png_image,
+                         vk::ImageLayout::eTransferDstOptimal, region, vk::Filter::eNearest);
+        barrier(vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eTransferSrcOptimal,
+                vk::AccessFlagBits2::eTransferWrite, vk::AccessFlagBits2::eTransferRead);
+        job->png_buffer = std::make_unique<Buffer>(instance, 0, u64{width} * height * 4,
+                                                   MemoryType::HostCached);
+        const vk::BufferImageCopy copy{
+            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .imageExtent = {width, height, 1},
+        };
+        cmdbuf.copyImageToBuffer(png_image, vk::ImageLayout::eTransferSrcOptimal,
+                                 job->png_buffer->Handle(), copy);
+    }
+
+    // The copies are read on the CPU once the GPU is done with them.
+    const vk::MemoryBarrier2 host_barrier{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+        .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+    };
+    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &host_barrier,
+    });
+    scheduler.DeferPriorityOperation(
+        [job = std::move(job), pending = pending_bytes, job_bytes]() mutable {
+            SaveDump(*job);
+            job.reset();
+            pending->fetch_sub(job_bytes, std::memory_order_relaxed);
+        });
+    return true;
+}
+
+} // namespace VideoCore

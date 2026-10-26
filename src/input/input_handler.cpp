@@ -32,9 +32,9 @@
 #include "input/controller.h"
 #include "input/input_mouse.h"
 #include "imgui/kbm_help_layer.h"
-#include "video_core/fast_paths.h"
-#include "video_core/renderer_vulkan/vk_dlss.h"
-#include "video_core/texture_cache/texture_replacer.h"
+#include "render/fast_paths.h"
+#include "render/vulkan/vk_dlss.h"
+#include "render/texture_cache/texture_replacer.h"
 
 namespace Input {
 /*

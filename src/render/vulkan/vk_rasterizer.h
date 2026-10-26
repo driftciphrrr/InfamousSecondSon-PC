@@ -1,0 +1,812 @@
+// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <array>
+#include <cstdlib>
+#include <mutex>
+#include <optional>
+
+#include <tsl/robin_set.h>
+
+#include "common/recursive_lock.h"
+#include "common/shared_first_mutex.h"
+#include "render/amdgpu/liverpool.h"
+#include "render/buffer_cache/buffer_cache.h"
+#include "render/page_manager.h"
+#include "render/vulkan/vk_draw_pipe.h"
+#include "render/vulkan/vk_merge_census.h"
+#include "render/vulkan/vk_pipeline_cache.h"
+#include "render/vulkan/vk_scheduler.h"
+#include "render/texture_cache/texture_cache.h"
+
+namespace AmdGpu {
+struct Liverpool;
+}
+
+namespace Core {
+class MemoryManager;
+}
+
+namespace Vulkan {
+
+class GraphicsPipeline;
+class Runtime;
+
+/// Far shadow / reflection detail picked in PC settings while playing (triangles under which
+/// small objects are left out, 0 = all drawn); ~0 = as settings.ini had it at start.
+inline std::atomic<u32> g_shadow_cull{~0u};
+inline std::atomic<u32> g_reflection_cull{~0u};
+
+class Rasterizer {
+public:
+    explicit Rasterizer(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
+                        AmdGpu::Liverpool* liverpool);
+    ~Rasterizer();
+
+    [[nodiscard]] Scheduler& GetScheduler() noexcept {
+        return scheduler;
+    }
+
+    [[nodiscard]] Runtime& GetRuntime() noexcept {
+        return runtime;
+    }
+
+    [[nodiscard]] VideoCore::BufferCache& GetBufferCache() noexcept {
+        return buffer_cache;
+    }
+
+    [[nodiscard]] VideoCore::TextureCache& GetTextureCache() noexcept {
+        return texture_cache;
+    }
+
+    /// A direct draw; handed to the draw recording thread when the draw pipeline is in use.
+    void Draw(bool is_indexed, u32 index_offset = 0);
+    void DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 size, u32 max_count,
+                      VAddr count_address, u16 vertex_sgpr_offset, u16 instance_sgpr_offset);
+
+    /// A direct dispatch; handed over like a draw.
+    void DispatchDirect();
+    /// A dispatch further on in a command buffer will use this compute state: its shader and
+    /// pipeline are started ahead, see PipelineCache::PrefetchCompute.
+    void PrefetchCompute(const AmdGpu::ComputeProgram& cs);
+    /// Whether command buffers are worth scanning for PrefetchCompute.
+    [[nodiscard]] bool WantsComputePrefetch() const {
+        return !draw_pipe && pipeline_cache.WantsComputePrefetch();
+    }
+
+    /// Waits for the draw recording thread to make every draw handed to it, before the GPU
+    /// command thread does anything else on the caches or the scheduler.
+    /// Returns whether the draw recording thread was still busy and had to be waited for.
+    bool DrainDrawPipe() {
+        if (draw_pipe && !DrawPipe::OnStageB()) {
+            return draw_pipe->Drain();
+        }
+        return false;
+    }
+
+    /// Work of the guest's command stream that is neither a draw nor a dispatch: fences, labels,
+    /// DMA. Gets a copy of the bytes handed to RunInOrder and the extra value.
+    using OrderedTask = void (*)(Rasterizer& rasterizer, const u8* data, u32 extra);
+
+    /// Runs a task in order with the draws and dispatches before it: handed to the draw
+    /// recording thread when the draw pipeline is in use, so the GPU command thread need not
+    /// wait for it to run dry. `data` is copied. Returns whether it was handed over.
+    bool RunInOrder(OrderedTask task, const void* data, u32 size, u32 extra = 0);
+    /// A ZPASS_DONE pixel count dump (occlusion query begin or end) at `address`, `pairs`
+    /// render backends: a real Vulkan occlusion query around the draws in between.
+    void OcclusionEvent(VAddr address, u32 pairs);
+
+    /// The draw pipeline position after the last packet handed over, 0 without the pipeline.
+    [[nodiscard]] u64 DrawPipeHead() const noexcept {
+        return draw_pipe ? draw_pipe->Head() : 0;
+    }
+
+    /// Whether the draw recording thread has run every packet up to `position`.
+    [[nodiscard]] bool DrawPipeReached(u64 position) const noexcept {
+        return !draw_pipe || draw_pipe->Reached(position);
+    }
+
+    /// Whether the calling thread records GPU work: the GPU command thread or the draw
+    /// recording thread.
+    bool IsGpuSideThread();
+    void DispatchIndirect(VAddr address, u32 offset, u32 size);
+
+    void ScopeMarker(fmt::string_view fmt, fmt::format_args args, auto&& func) {
+        if (host_markers_enabled) {
+            ScopeMarkerBegin(fmt::vformat(fmt, args));
+            func();
+            ScopeMarkerEnd();
+        } else {
+            func();
+        }
+    }
+
+    void ScopeMarkerBegin(const std::string_view& str, bool from_guest = false);
+    void ScopeMarkerEnd(bool from_guest = false);
+    void ScopedMarkerInsert(const std::string_view& str, bool from_guest = false);
+    void ScopedMarkerInsertColor(const std::string_view& str, const u32 color,
+                                 bool from_guest = false);
+
+    void FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds);
+    void CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds);
+    u32 ReadDataFromGds(u32 gsd_offset);
+    bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false);
+    /// Marks buffer memory a game thread is about to write as CPU modified ahead of it.
+    void InvalidateBuffersAhead(VAddr addr, u64 size);
+    bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
+    /// Notes memory written past its page protection, like fence values.
+    void OnBackingWritten(VAddr addr, u64 size);
+    bool IsMapped(VAddr addr, u64 size);
+    void MapMemory(VAddr addr, u64 size);
+    void RegisterMemory(VAddr addr, u64 size);
+    void UnmapMemory(VAddr addr, u64 size);
+
+    u64 Flush();
+    void Finish();
+    void OnSubmit();
+    void OnFence();
+
+    PipelineCache& GetPipelineCache() {
+        return pipeline_cache;
+    }
+
+    template <typename Func>
+    void ForEachMappedRangeInRange(VAddr addr, u64 size, Func&& func) {
+        const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+        Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+        for (const auto& mapped_range : (mapped_ranges & range)) {
+            func(mapped_range);
+        }
+    }
+
+    std::thread::id GetGpuCommandProcessorThread();
+#ifdef __linux__
+    u32 GetGpuCommandProcessorThreadId();
+#endif
+
+private:
+    enum class PipeKind : u32 { Draw, Dispatch, Task, DrawIndirect };
+    /// The arguments of an indirect draw handed over.
+    struct IndirectDraw {
+        VAddr arg_address;
+        VAddr count_address;
+        u32 offset;
+        u32 stride;
+        u32 max_count;
+        u16 vertex_sgpr_offset;
+        u16 instance_sgpr_offset;
+    };
+    /// Stage A: writes a draw or dispatch with the registers written since the last into the
+    /// draw pipeline. With the front lookup, `front` is set and `looked_up` is the pipeline found
+    /// for it here (null for a draw FilterDraw stops), whose stages' user data, flattened user
+    /// data and program base go along.
+    void HandOver(PipeKind kind, bool is_indexed, u32 index_offset,
+                  const IndirectDraw* indirect = nullptr, bool front = false,
+                  const Pipeline* looked_up = nullptr);
+    /// Stage B: applies a packet to its copy of the registers and makes the draw or dispatch.
+    static void RunPipePacket(void* context, const u8* packet, u32 size);
+    /// Stage B, run dry: lets go of cache_mutex, kept from one packet to the next.
+    static void PipeIdle(void* context);
+    /// Stage A, with the front lookup: makes sure the buffer bounds stage B may ask for of the
+    /// draw's vertex shader are known (PipelineCache::GetBufferBounds), as it can't find them.
+    void FindBufferBoundsAhead(const GraphicsPipeline* pipeline);
+    void DrawNow(bool is_indexed, u32 index_offset);
+    void DrawIndirectNow(bool is_indexed, const IndirectDraw& indirect);
+    void DispatchDirectNow();
+
+    void PrepareRenderState(const GraphicsPipeline* pipeline);
+    RenderState BeginRendering(const GraphicsPipeline* pipeline);
+    void Resolve();
+    void DepthStencilCopy(bool is_depth, bool is_stencil);
+    void EliminateFastClear();
+    /// The game's temporal anti-aliasing resolve, made by DLSS (vk_dlss.h). False: not made, the
+    /// game's own draw runs.
+    bool DlssResolve();
+    struct {
+        u64 calls{};
+        u64 evaluated{};
+        u64 missing{};
+        u64 relocated{}; ///< Resolve draws met at an address FilterDraw didn't know.
+        std::array<u64, 4> phases{}; ///< By jitter phase: unknown / 1 / 2 / T2x off.
+    } dlss_stats;
+
+    void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
+    void UpdateViewportScissorState() const;
+    void UpdateDepthStencilState() const;
+    void UpdatePrimitiveState(bool is_indexed) const;
+    void UpdateRasterizationState() const;
+    void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
+
+    bool FilterDraw();
+    /// Frame trace lines of a draw recorded, see render/frame_trace.h.
+    void TraceDraw(const GraphicsPipeline* pipeline, std::string_view kind, u32 count);
+    /// Frame trace line of a draw or dispatch not made.
+    void TraceSkip(std::string_view kind, std::string_view why, u64 hash = 0);
+
+    void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
+                     Shader::PushData& push_data);
+    /// Binds one buffer of a stage into descriptor write `write_index`.
+    void BindBuffer(const Shader::Info& stage, const Shader::BufferResource& desc, u32 write_index,
+                    u32 unified_binding, u32 buffer_binding, Shader::PushData& push_data);
+    void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);
+    /// What the descriptor writes and push constants hold, one entry per descriptor, for
+    /// checking a partial rebind against a full one (see RebindRepeatAll).
+    struct DescriptorEntry {
+        u32 type{};
+        u32 binding{};
+        u64 handle{};
+        u64 offset{};
+        u64 range{};
+        u64 extra{};
+    };
+    void SnapshotDescriptors(std::vector<DescriptorEntry>& out);
+    bool SameDescriptors(const std::vector<DescriptorEntry>& a,
+                         const std::vector<DescriptorEntry>& b);
+    bool BindResources(const Pipeline* pipeline);
+
+    void BindVertexBuffers(const GraphicsPipeline* pipeline);
+    void BindIndexBuffer(u32 index_offset = 0);
+
+    void ResetBindings(bool is_compute);
+
+    bool IsComputeMetaClear(const Pipeline* pipeline);
+    bool IsComputeImageCopy(const Pipeline* pipeline);
+    bool IsComputeImageClear(const Pipeline* pipeline);
+
+private:
+    friend class VideoCore::BufferCache;
+
+    const Instance& instance;
+    Scheduler& scheduler;
+    Runtime& runtime;
+    VideoCore::PageManager page_manager;
+    VideoCore::BufferCache buffer_cache;
+    VideoCore::TextureCache texture_cache;
+    AmdGpu::Liverpool* liverpool;
+    Core::MemoryManager* memory;
+    boost::icl::interval_set<VAddr> mapped_ranges;
+    Common::SharedFirstMutex mapped_ranges_mutex;
+    PipelineCache pipeline_cache;
+    const bool host_markers_enabled;
+    const bool guest_markers_enabled;
+
+    struct ImageBinding {
+        VideoCore::ImageId image_id;
+        VideoCore::TextureCache::ImageDesc desc;
+    };
+    std::array<ImageBinding, Shader::NUM_IMAGES> image_bindings;
+    std::array<ImageBinding, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
+    std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
+
+    /// Room for several draws' worth: repeats binding only some stages add theirs after the
+    /// infos the kept stages' descriptor writes point at (RebindRepeatAll).
+    boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES * 8> image_infos;
+    boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS * 8>
+        buffer_infos;
+
+    struct BoundBuffer {
+        const VideoCore::Buffer* buffer;
+        u64 offset;
+        u32 size;
+        bool is_written;
+    };
+    /// Shader buffers, vertex buffers and the index buffer.
+    boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS + MaxVertexBufferCount + 1>
+        bound_buffers;
+    boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;
+
+    u32 set_write_index{};
+    Pipeline::DescriptorWrites set_writes;
+    Shader::PushData push_data;
+
+    /// Which draws could be merged with the one before (see vk_merge_census.h): the vertex and
+    /// index buffers last bound, and the census itself. Single thread only.
+    MergeCensus::DrawState census_bindings{};
+    MergeCensus merge_census;
+    /// Records the draw about to be made in the census, on the frames it looks at.
+    void CensusDraw(const GraphicsPipeline* pipeline, bool is_indexed);
+
+    /// The vertex input last set in the command buffer, valid unless the dynamic state of the
+    /// scheduler says it is dirty.
+    VertexInputs<vk::VertexInputAttributeDescription2EXT> last_vertex_attributes;
+    VertexInputs<vk::VertexInputBindingDescription2EXT> last_vertex_bindings;
+
+    /// The render state of the last draw. Nearly every draw continues the render pass of the one
+    /// before, and BeginRendering redid the target lookups, image updates and layout checks for
+    /// each; the next draw takes this instead while its pass is still open and what it was made
+    /// from is unchanged (VideoCore::FastPaths, Home key). Not kept for states with clears.
+    struct RenderStateMemo {
+        u64 pass{};
+        u64 image_generation{};
+        u64 meta_clear_generation{};
+        u32 num_color{};
+        std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS> color_ids{};
+        std::array<VideoCore::ImageViewInfo, AmdGpu::NUM_COLOR_BUFFERS> color_views{};
+        std::array<u8, AmdGpu::NUM_COLOR_BUFFERS> color_samples{};
+        VideoCore::ImageId depth_id{};
+        VideoCore::ImageViewInfo depth_view{};
+        u32 depth_control{};
+        u32 depth_render_control{};
+        RenderState state{};
+    } render_memo;
+    /// Whether the render state made last can be remembered, set by BeginRendering, and whether
+    /// it came from the memo.
+    bool render_memo_candidate{};
+    bool render_memo_hit{};
+    u64 render_memo_hits{};
+    u64 render_memo_misses{};
+    u64 render_memo_log_frame{};
+    /// Every so often a reused state is also made the full way and compared; on a difference
+    /// the memo is turned off for the session, so a case it misses cannot keep drawing wrong.
+    u32 render_memo_check{};
+    bool render_memo_off{};
+    /// The textures a shader stage bound last. Most draws sample exactly what the draw before
+    /// did; while the T#s are the same and the images unchanged (same layout, clean, no image
+    /// added or removed since), their views are bound again without looking them up
+    /// (VideoCore::FastPaths). Not kept for stages writing images.
+    struct TextureSetMemo {
+        bool valid{};
+        u64 pgm_hash{};
+        u64 image_generation{};
+        boost::container::small_vector<u32, 9 * 16> key;
+        boost::container::small_vector<VideoCore::ImageId, 16> ids;
+        boost::container::small_vector<vk::DescriptorImageInfo, 16> infos;
+        boost::container::small_vector<u32, 16> array_sizes;
+        /// The memory of its images and the start of each T#: it still holds when images were
+        /// added or removed elsewhere only (TextureCache::ImagesUnchangedSince).
+        boost::container::small_vector<std::pair<VAddr, u64>, 16> ranges;
+    };
+    /// Recent texture sets of each stage, found by a hash of the shader and its T#s in two slots
+    /// (two-way): four kept round robin hit only ~50% in city views, which draw hundreds of
+    /// materials a frame in turn.
+    static constexpr size_t TextureMemosPerStage = 64;
+    struct StageTextureMemos {
+        std::array<TextureSetMemo, TextureMemosPerStage> entries;
+        /// Per pair of slots, which one to replace next.
+        std::array<u8, TextureMemosPerStage / 2> next_victim{};
+    };
+    std::array<StageTextureMemos, 8> texture_memos;
+    u64 texture_memo_hits{};
+    u64 texture_memo_misses{};
+    u32 texture_memo_check{};
+    bool texture_memo_off{};
+
+    /// The draw whose resources are being bound, for buffer windows.
+    struct DrawInfo {
+        bool valid{};
+        bool indexed{};
+        u32 index_offset{};
+        u32 vertex_offset{};
+        u32 instance_offset{};
+        /// The index range, scanned once per draw rather than once per huge binding.
+        bool index_range_scanned{};
+        std::optional<std::pair<u32, u32>> index_range;
+    } current_draw;
+    /// Read-only bindings from this size on are made resident and kept up to date only within
+    /// the part the draw reads, when that can be worked out (Shader::BufferBounds). Off with
+    /// INFAMOUS_BUFFER_WINDOWS=0.
+    static constexpr u64 HugeBindingBytes = 64ULL << 20;
+    const bool buffer_windows_enabled = [] {
+        const char* env = std::getenv("INFAMOUS_BUFFER_WINDOWS");
+        return !env || env[0] != '0';
+    }();
+    struct BufferWindowStats {
+        u64 windowed{};
+        u64 window_bytes{};
+        u64 ranges{};
+        u64 no_bounds{};
+        u64 no_draw{};
+        /// Why the part read couldn't be told: the index buffer was written by the GPU (or too
+        /// big), a value the address is made of was in memory the GPU wrote, outside its buffer,
+        /// or the arithmetic couldn't be bounded.
+        u64 index_unreadable{};
+        /// 16-bit index buffers that couldn't be read, bounded by the index type instead.
+        u64 index_type_bounded{};
+        u64 value_gpu_written{};
+        u64 value_outside{};
+        u64 eval_other{};
+    } buffer_window_stats;
+    using BufferWindows = boost::container::small_vector<std::pair<u64, u64>, 8>;
+    /// The byte ranges of a huge read-only binding the draw reads, or false if not known.
+    bool BufferWindow(const Shader::Info& stage, u32 buffer_index, u64 size,
+                      BufferWindows& windows);
+    /// The smallest and largest index of the draw's index buffer, or nothing if it can't be read.
+    std::optional<std::pair<u32, u32>> DrawIndexRange();
+
+    bool RenderMemoMatches(const GraphicsPipeline* pipeline);
+    void RememberRenderState(const GraphicsPipeline* pipeline, const RenderState& state);
+
+    bool attachment_feedback_loop{};
+    bool needs_barrier{};
+    /// Whether the draw being made reads memory in ways no accesses are kept for.
+    bool untracked_access{};
+    /// Whether the last work recorded was a dispatch, to count switches between draws and
+    /// dispatches.
+    bool last_work_compute{};
+
+    /// Whether the dispatch being bound ran unordered with the one before on the console: same
+    /// queue, nothing between them that waits, flushes or writes memory. Its buffers then need
+    /// no barrier against that one's (and earlier such ones'), while nothing else touched them
+    /// since the last barrier. In inFAMOUS Second Son ~350 particle dispatches a frame each
+    /// write their own part of one 12 MB buffer, and a barrier before each made the GPU run them
+    /// one at a time. Off with VideoCore::FastPaths or INFAMOUS_UNORDERED_DISPATCH=0.
+    bool unordered_dispatch{};
+    bool unordered_dispatches_allowed{true};
+    u64 last_dispatch_sync_epoch{~0ULL};
+    s32 last_dispatch_queue{-1};
+    u32 last_dispatch_groups{~0u};
+    u64 unordered_barriers_skipped{};
+    u64 unordered_dispatches{};
+    u64 unordered_log_frame{};
+    bool IsUnorderedDispatch(u32 groups);
+    /// Dispatches of this many workgroups or fewer may run unordered with each other.
+    static constexpr u32 SmallDispatchGroups = 8;
+    /// Whether a buffer hazard found while binding needs a barrier.
+    bool NeedsBufferBarrier(bool hazard);
+
+    /// Shadow detail (settings.ini shadow_detail, INFAMOUS_SHADOW_CULL = triangles). The sun's
+    /// shadow map is a 2048x2048 depth-only atlas whose cascades each start with a full-tile
+    /// clear draw (depth test Always). In city views from up high the far cascade alone takes
+    /// ~1950 draws a frame, ~60% of them casters under 200 triangles (signs, rails, rooftop
+    /// clutter) that add ~9% of its triangles and nothing visible at its texel size, while each
+    /// costs a whole draw on this thread. Opaque casters (pixel shader sampling no texture)
+    /// under the triangle count in cascades from shadow_cull_cascade on are left out. 0 = off.
+    const u32 shadow_cull_start = [] {
+        const char* env = std::getenv("INFAMOUS_SHADOW_CULL");
+        return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
+    }();
+    /// The level now: PC settings changes it while playing (g_shadow_cull, ~0 = as started).
+    u32 ShadowCullLevel() const {
+        const u32 live = g_shadow_cull.load(std::memory_order_relaxed);
+        return live == ~0u ? shadow_cull_start : live;
+    }
+    const u32 shadow_cull_cascade = [] {
+        const char* env = std::getenv("INFAMOUS_SHADOW_CULL_CASCADE");
+        return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 2u;
+    }();
+    /// settings.ini shadow_far_update = half (INFAMOUS_SHADOW_FAR_HALF=1): the same far cascades
+    /// are drawn every other shadow pass only, keeping the last pass's tile in between (their
+    /// shadows trail the camera by one frame). The far cascade is ~70% of shadow draws.
+    const bool shadow_far_half = [] {
+        const char* env = std::getenv("INFAMOUS_SHADOW_FAR_HALF");
+        return env && env[0] == '1';
+    }();
+    /// Repeat draws: the distant city is ~2800 impostor draws a frame from up high, each the
+    /// same shaders, buffers, textures and state as the draw before but for its index range.
+    /// While nothing but the per-draw fields was written since the last draw (Liverpool's state
+    /// serial and the shader registers), no memory the CPU or a DMA wrote since
+    /// (cpu_modified_generation, memory_epoch), no image added or cleared, and its render pass
+    /// still open, the draw only binds its index buffer and is recorded. The draw before must not
+    /// have written memory, used buffer windows, address-based reads, feedback loops, or memory
+    /// left CPU-writable (streamed or rewritten copies). Every 64th one is made the full way and
+    /// compared; on a difference repeat draws are off for the session. Off with
+    /// VideoCore::FastPaths (Home), INFAMOUS_REPEAT_DRAW=0, the draw pipeline or a frame trace.
+    struct RepeatDraw {
+        bool valid{};
+        bool indexed{};
+        const GraphicsPipeline* pipeline{};
+        u64 state_serial{};
+        u64 nondynamic_serial{};
+        u64 pipeline_serial{};
+        /// DB_DEPTH_CONTROL: other depth/stencil tests are dynamic state, but its enable bits
+        /// decide the depth target's layout in the render pass.
+        u32 depth_control{};
+        u64 pass{};
+        u64 cpu_generation{};
+        u64 image_generation{};
+        u64 meta_clear_generation{};
+        u64 memory_epoch{};
+        u32 num_instances{};
+        u32 index_type{};
+        u32 vertex_offset{};
+        u32 instance_offset{};
+        std::array<AmdGpu::ShaderProgram, 6> programs{};
+        Shader::PushData push_data{};
+        /// What the draw's shaders bound (CollectStageSharps): a draw whose shader registers
+        /// differ (impostors each point at their own vertex V# table) is still a repeat when its
+        /// pipeline is the same and this comes out equal; its vertex buffers are bound anew.
+        /// Image, sampler and vertex format part, and buffer part (with flattened user data).
+        /// With only the buffer part different (objects with their own constants), the buffer
+        /// descriptors are bound again in place, the textures and the rest kept.
+        boost::container::small_vector<u32, 256> sharps;
+        boost::container::small_vector<u32, 128> buffer_sharps;
+        /// Whether `sharps` was collected for this draw (see repeat_scores).
+        bool sharps_valid{};
+        /// Whether it had a huge read binding: repeats bind their buffers again.
+        bool has_huge_binding{};
+        /// Its render targets (cb_descs, db_desc), marked as targets again by a repeat that
+        /// binds its textures anew, so one sampling a target is seen.
+        boost::container::small_vector<VideoCore::ImageId, 9> targets;
+        /// Per stage (as GetStages orders them), what its descriptors were made from when a
+        /// repeat bound it (StageSignature); a stage whose registers changed but that comes out
+        /// the same (impostors: only the vertex table pointer differs) keeps its bindings.
+        /// Emptied by full draws and pipeline changes.
+        std::array<boost::container::small_vector<u32, 320>, 8> stage_sigs;
+        u32 stage_sigs_valid{};
+    } repeat_draw;
+    /// Every buffer, image and sampler descriptor of a stage and the flattened user data it
+    /// uploads: what BindBuffers and BindTextures make its bindings from. `buffer_ends`: where
+    /// each buffer's part ends (the textures' part follows the last).
+    void StageSignature(const Shader::Info& stage, boost::container::small_vector<u32, 320>& out,
+                        boost::container::small_vector<u32, 32>* buffer_ends = nullptr) const;
+    /// Repeats bind only the buffers and textures of a changed stage that differ; every 64th
+    /// such rebind is checked against a full one, a difference turning this off.
+    bool repeat_partial_off{};
+    u32 repeat_partial_check{};
+    /// Per buffer/texture set rebinding within a changed stage: measured neutral in the city
+    /// (2026-10-20, in-run A/B 64.8 vs 64.5 fps) while the GPU command thread was the limit; on
+    /// since the draw recording thread is (it does less binding). INFAMOUS_RESOURCE_REBIND=0
+    /// turns it off.
+    const bool repeat_resource_rebind = [] {
+        const char* env = std::getenv("INFAMOUS_RESOURCE_REBIND");
+        return !(env && env[0] == '0');
+    }();
+    /// Repeats that bind everything anew: draws with other user data bind all their buffers and
+    /// textures again (no sharps compared), and a draw with another pipeline in the same render
+    /// pass is a repeat when its targets come out the same (RenderCompatible). Off with
+    /// INFAMOUS_REPEAT_REBIND_ALL=0 (back to the sharps comparison).
+    const bool repeat_rebind_all = [] {
+        const char* env = std::getenv("INFAMOUS_REPEAT_REBIND_ALL");
+        return !(env && env[0] == '0');
+    }();
+    /// Binds the draw's resources again, the render pass and targets kept; false if a texture
+    /// is one of the targets or images were added on the way (the full way is taken then).
+    /// `changed_hw_stages`: bits of the hardware stages whose registers differ from the draw
+    /// before's, the only ones bound again (~0u = all, through BindResources).
+    bool RebindRepeatAll(const GraphicsPipeline* pipeline, bool is_indexed, u32 index_offset,
+                         u32 changed_hw_stages);
+    /// INFAMOUS_REPEAT_LOOKUP=0: repeats with other user data look up the whole pipeline.
+    const bool repeat_lookup_enabled = [] {
+        const char* env = std::getenv("INFAMOUS_REPEAT_LOOKUP");
+        return !(env && env[0] == '0');
+    }();
+    bool repeat_lookup_off{};
+    /// Whether RebindRepeatAll bound any stage anew.
+    bool repeat_stages_rebound{};
+    u32 repeat_lookup_check{};
+    /// INFAMOUS_REPEAT_PARTIAL=0: repeats bind all stages again.
+    const bool repeat_partial_rebind = [] {
+        const char* env = std::getenv("INFAMOUS_REPEAT_PARTIAL");
+        return !(env && env[0] == '0');
+    }();
+    /// The pipeline a repeat checked by a full draw must have come out with.
+    const GraphicsPipeline* repeat_verify_pipeline{};
+    /// Where each stage's descriptor writes started in the last BindResources.
+    struct StageBindStart {
+        u32 set_write{};
+        Shader::Backend::Bindings binding{};
+    };
+    std::array<StageBindStart, 8> stage_bind_starts{};
+    /// Per pipeline, how often draws with other user data turned out repeats: collecting what a
+    /// draw bound costs every draw, so pipelines whose draws each bind other buffers (most
+    /// objects have their own constants) collect it only now and then. Collected while >= 0.
+    std::unordered_map<const GraphicsPipeline*, s32> repeat_scores;
+    void CollectStageSharps(const GraphicsPipeline* pipeline,
+                            boost::container::small_vector<u32, 256>& out,
+                            boost::container::small_vector<u32, 128>& buffers_out) const;
+    /// Binds the draw's buffers again into the descriptor writes of the draw before.
+    bool RebindRepeatBuffers(const GraphicsPipeline* pipeline, bool is_indexed, u32 index_offset);
+    const bool repeat_draw_enabled = [] {
+        const char* env = std::getenv("INFAMOUS_REPEAT_DRAW");
+        return !(env && env[0] == '0');
+    }();
+    bool repeat_draw_off{};
+    /// Why draws weren't repeats, logged every 600 frames: see RepeatReason in the .cpp, and
+    /// which dwords of which shader stage's registers changed when those differed.
+    std::array<u64, 24> repeat_reasons{};
+    std::array<std::array<u32, sizeof(AmdGpu::ShaderProgram) / 4>, 6> repeat_sh_diffs{};
+    u64 repeat_log_frame{};
+    /// First register of the write that last changed the state, when that stopped a repeat.
+    std::unordered_map<u32, u32> repeat_reg_words;
+    void LogRepeatReasons();
+    /// Whether the draw being bound has a read binding of HugeBindingBytes or more.
+    bool draw_has_huge_binding{};
+    u32 repeat_draw_check{};
+    /// The draw being made the full way to check a repeat draw.
+    bool repeat_draw_verify{};
+    /// Whether that check compares push constants (not when the buffers were bound anew).
+    bool repeat_draw_verify_push{};
+    /// Bumped by game thread faults, DMA and mapping changes: memory a draw reads may differ.
+    std::atomic<u64> memory_epoch{};
+    /// Counters of copies that leave memory CPU-writable, before binding a draw.
+    std::array<u64, 4> unprotected_copy_counts{};
+    std::array<u64, 4> UnprotectedCopyCounts() const;
+    /// Makes the draw as a repeat of the one before if it can, or skips it if it is a small
+    /// shadow caster; `early_cull` returns the shadow decision taken for the full path.
+    /// `looked_up` returns the pipeline if it was looked up, for the full way to take.
+    bool TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 index_offset,
+                       std::optional<int>& early_cull, const GraphicsPipeline*& looked_up);
+    void RememberRepeatDraw(const GraphicsPipeline* pipeline, bool is_indexed,
+                            bool eligible_bindings);
+    /// settings.ini reflection_detail = reduced (INFAMOUS_REFLECTION_CULL = triangles): the
+    /// quarter-resolution reflection view the water and glass sample (~350 draws of a simple
+    /// shader over the whole city) leaves out objects under this many triangles, a pixel or two
+    /// of a blurred reflection each. 0 = off.
+    const u32 reflection_cull_start = [] {
+        const char* env = std::getenv("INFAMOUS_REFLECTION_CULL");
+        return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
+    }();
+    u32 ReflectionCull() const {
+        const u32 live = g_reflection_cull.load(std::memory_order_relaxed);
+        return live == ~0u ? reflection_cull_start : live;
+    }
+    bool IsSmallReflectionDraw(const AmdGpu::Regs& regs) const;
+    const bool shadow_cull_middle = [] {
+        const char* env = std::getenv("INFAMOUS_SHADOW_CULL_MIDDLE");
+        return env && env[0] == '1';
+    }();
+    /// The shadow atlas being drawn and the cascade in it, from the clear draws seen this frame.
+    VAddr shadow_atlas{};
+    u32 shadow_cascade{};
+    u64 shadow_frame{~0ULL};
+    /// Shadow passes seen, and whether the cascade being drawn is left out this pass.
+    u64 shadow_passes{};
+    bool shadow_skip_cascade{};
+    enum class ShadowCull { Draw, SkipIfOpaque, SkipIfOpaqueInMap, Skip };
+    /// Draw: not thinned out. SkipIfOpaque: a far caster small enough to leave out if its pixel
+    /// shader samples nothing; SkipIfOpaqueInMap the same in the rain occlusion map. Skip: part
+    /// of a far cascade kept from the last pass.
+    /// Objects under this many triangles are left out of the rain occlusion map (a 1024x1024
+    /// depth map from above; 142 of its 231 draws in a city view), with shadow_detail on.
+    static constexpr u32 OcclusionMapCullTriangles = 200;
+    ShadowCull CheckShadowDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline,
+                               bool indirect);
+
+    /// The draw recording thread's copy of what a draw or dispatch reads, and the view of it
+    /// that thread installs (AmdGpu::Liverpool::draw_state).
+    std::unique_ptr<AmdGpu::Regs> pipe_regs;
+    AmdGpu::ComputeProgram pipe_cs_regs{};
+    /// UpdateDynamicState: register state serial its values were worked out at, and counts.
+    mutable u64 dynamic_state_memo_serial{};
+    mutable bool dynamic_state_memo_valid{};
+    mutable u64 dynamic_state_hits{};
+    mutable u64 dynamic_state_misses{};
+    /// Stage A's queue and sync epoch for the packet stage B is running (IsUnorderedDispatch).
+    s32 pipe_queue{};
+    u64 pipe_sync_epoch{};
+    std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS> pipe_cb_extent{};
+    AmdGpu::CbDbExtent pipe_db_extent{};
+    AmdGpu::Liverpool::DrawState pipe_state{};
+    /// Whether RunInOrder hands tasks over; INFAMOUS_ORDERED_TASKS=0 runs them on the GPU
+    /// command thread after the draw recording thread ran dry, as before.
+    bool ordered_tasks{};
+    /// The texture cache isn't thread safe. With the draw pipeline on, the draw recording thread
+    /// holds this while it makes a draw, and game threads hold it while they work on the cache
+    /// (page faults on images, freeing memory). Game threads changing the cache under a draw
+    /// handed it freed images and crashed the driver.
+    std::recursive_mutex cache_mutex;
+    /// Stage B holds cache_mutex between packets (RunPipePacket, PipeIdle).
+    bool pipe_lock_held{};
+
+public:
+    /// Locks the texture cache against the draw recording thread, for game threads.
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> LockCacheForGameThread() {
+        std::unique_lock lock{cache_mutex, std::defer_lock};
+        if (draw_pipe && !IsGpuSideThread()) {
+            // Told to the draw recording thread, which otherwise takes the lock again right
+            // after each draw, before a waiting thread gets it.
+            cache_waiters.fetch_add(1, std::memory_order_seq_cst);
+            lock.lock();
+            cache_waiters.fetch_sub(1, std::memory_order_seq_cst);
+        }
+        return lock;
+    }
+
+private:
+    /// Game threads waiting for cache_mutex.
+    std::atomic<u32> cache_waiters{0};
+
+    /// INFAMOUS_FRONT_LOOKUP=1 (settings.ini front_lookup, with the draw pipeline): the GPU
+    /// command thread (stage A) finds each draw's and dispatch's pipeline itself and hands it
+    /// over with the packet, so the draw recording thread (stage B) only binds and records, as in
+    /// axylpup's command processor split. The pipeline cache then belongs to stage A; each
+    /// thread keeps its own copy of a program's per-draw fields (Shader::t_draw_fields).
+    bool front_lookup{};
+    /// Stage B: the packet being run came with a pipeline found ahead, front_graphics or
+    /// front_compute (null for a draw FilterDraw stops).
+    bool front_packet{};
+    const GraphicsPipeline* front_graphics{};
+    const ComputePipeline* front_compute{};
+    /// Stage B: the user data of each stage of front_graphics or front_compute, which the
+    /// stages' info points at while the draw is made.
+    std::array<std::array<u32, Shader::ShaderParams::NumShaderUserData>, Shader::MaxStageTypes>
+        front_user_data{};
+    /// The register state serials of the draw being made (AmdGpu::RegDirty): Liverpool's, or on
+    /// stage B the ones stage A had when it handed the draw over. Memos keyed on them (repeat
+    /// draws, dynamic state) work on stage B too that way.
+    struct DrawSerials {
+        u64 state{};
+        u64 nondynamic{};
+        u64 pipeline{};
+        u32 last_bump_word{};
+    };
+    DrawSerials pipe_serials{};
+    [[nodiscard]] DrawSerials Serials() const noexcept {
+        if (DrawPipe::OnStageB()) {
+            return pipe_serials;
+        }
+        const auto& dirty = liverpool->pipe_dirty;
+        return {dirty.state_serial, dirty.nondynamic_serial, dirty.pipeline_serial,
+                dirty.last_bump_word};
+    }
+    /// Stage A: vertex shaders whose buffer bounds were looked for (FindBufferBoundsAhead).
+    tsl::robin_set<u64> front_bounds_found;
+    /// Stage A: draws and dispatches not handed over while their shaders translate.
+    u64 front_skipped{};
+
+private:
+    /// Draw workers: settings.ini [Advanced] draw_workers = N (INFAMOUS_DRAW_WORKERS, 1 to
+    /// Shader::MaxDrawWorkers; needs the draw pipeline, the front lookup and the recording
+    /// thread). After a draw that a repeat may follow, stage B looks at the packets published
+    /// behind it; a run of repeats there (the same pipeline, render pass and non-dynamic state)
+    /// is split over the workers and stage B itself. Each makes its part the way a repeat is
+    /// made, but only with what reads the caches (ObtainBufferForWorker, texture sets B
+    /// remembered, existing samplers), into a CommandSegment the recording thread replays in
+    /// order. A part that meets anything else stops there: stage B replays the parts before,
+    /// drops those after and makes the rest of the run itself. See RunRepeatStretch.
+    struct DrawWorker;
+    struct StretchBase {
+        const GraphicsPipeline* pipeline{};
+        vk::Pipeline handle{};
+        bool indexed{};
+        u32 index_type{};
+        u64 nondynamic_serial{};
+        u32 depth_control{};
+        u64 pass{};
+        u64 cpu_generation{};
+        u64 memory_epoch{};
+        u64 image_generation{};
+        u64 meta_clear_generation{};
+        boost::container::small_vector<VideoCore::ImageId, 9> targets;
+    } stretch;
+    std::vector<std::unique_ptr<DrawWorker>> draw_workers;
+    /// Stage B's own part of a run.
+    std::unique_ptr<DrawWorker> own_worker;
+    /// The packets of the run being made, and their payload sizes.
+    std::vector<const u8*> stretch_packets;
+    std::vector<u32> stretch_sizes;
+    bool in_stretch{};
+    /// Behind a run found too short, the next packets aren't looked at again until here.
+    u64 stretch_skip_until{};
+    struct {
+        u64 stretches{};
+        u64 draws{};
+        u64 serial_draws{};
+        u64 stopped{};
+        u64 first_draw_stops{};
+        u64 dropped{};
+        u64 parts{};
+        std::array<u64, 16> stop_reasons{};
+        u64 log_frame{};
+    } worker_stats;
+    void StartDrawWorkers(u32 count);
+    /// Stage B, after running a draw packet: makes the run of repeats behind it on the
+    /// workers if there is one, and has the pipe go on after it. Returns whether it did.
+    bool RunRepeatStretch();
+    void DrawWorkerLoop(DrawWorker& worker, std::stop_token token);
+    /// Makes a worker's part of the run, on the calling thread.
+    void RunWorkerPart(DrawWorker& worker);
+    /// A worker's draw of one packet. False: stage B is to make it (nothing of it recorded
+    /// counts then).
+    bool WorkerDraw(DrawWorker& w, const u8* data);
+    bool WorkerBindBuffer(DrawWorker& w, const Shader::Info& stage,
+                          const Shader::BufferResource& desc, u32 write_index,
+                          u32 unified_binding, u32 buffer_binding);
+    bool WorkerBindTextures(DrawWorker& w, const Shader::Info& stage,
+                            Shader::Backend::Bindings& binding, u32& write_index);
+    bool WorkerBindVertexBuffers(DrawWorker& w, const GraphicsPipeline* pipeline);
+    bool WorkerBindIndexBuffer(DrawWorker& w, u32 index_offset);
+    void WorkerDynamicState(DrawWorker& w, const GraphicsPipeline* pipeline, bool is_indexed);
+    /// Applies a packet's register blocks and render target extents to a register copy.
+    static void ApplyPacketState(const u8* data, AmdGpu::Regs& regs,
+                                 std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS>& cb,
+                                 AmdGpu::CbDbExtent& db);
+    void LogDrawWorkers();
+
+    /// Declared last: its thread is stopped before the state above goes.
+    std::unique_ptr<DrawPipe> draw_pipe;
+};
+
+} // namespace Vulkan

@@ -15,8 +15,8 @@
 #include "core/emulator_settings.h"
 #include "imgui/imgui_std.h"
 #include "sdl_window.h"
-#include "video_core/renderer_vulkan/vk_presenter.h"
-#include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "render/vulkan/vk_presenter.h"
+#include "render/vulkan/vk_rasterizer.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 

@@ -41,8 +41,8 @@
 #include "core/memory.h"
 #include "core/user_settings.h"
 #include "emulator.h"
-#include "video_core/cache_storage.h"
-#include "video_core/renderdoc.h"
+#include "render/cache_storage.h"
+#include "render/renderdoc.h"
 
 #ifdef _WIN32
 #include <WinSock2.h>

@@ -20,10 +20,10 @@
 #include "core/libraries/videoout/video_out.h"
 #include "core/memory.h"
 #include "core/platform.h"
-#include "video_core/amdgpu/liverpool.h"
-#include "video_core/amdgpu/pm4_cmds.h"
-#include "video_core/renderer_vulkan/vk_dlss.h"
-#include "video_core/renderer_vulkan/vk_presenter.h"
+#include "render/amdgpu/liverpool.h"
+#include "render/amdgpu/pm4_cmds.h"
+#include "render/vulkan/vk_dlss.h"
+#include "render/vulkan/vk_presenter.h"
 
 extern Frontend::WindowSDL* g_window;
 std::unique_ptr<Vulkan::Presenter> presenter;

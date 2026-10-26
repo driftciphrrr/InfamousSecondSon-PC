@@ -258,7 +258,7 @@ bool DlssFilesPresent() {
 }
 
 /// DLSS upscaling (settings.ini dlss = quality, balanced or performance): the game renders this
-/// share of the window per side, and DLSS upscales it (video_core/renderer_vulkan/vk_dlss.h).
+/// share of the window per side, and DLSS upscales it (render/vulkan/vk_dlss.h).
 /// Quality used to keep the game's own 1920x1080, which in a 1080p window is DLAA's cost for
 /// DLSS's name. ultra_performance is performance: its third of a 1080p or 1440p window is under
 /// the 854x480 floor (and froze the picture when switched to while playing). DLAA renders the

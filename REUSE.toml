@@ -101,6 +101,6 @@ SPDX-FileCopyrightText = "Copyright (c) 2017 vector-of-bool <vectorofbool@gmail.
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
-path = "src/video_core/host_shaders/fsr/*"
+path = "src/render/host_shaders/fsr/*"
 SPDX-FileCopyrightText = "Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved."
 SPDX-License-Identifier = "MIT"

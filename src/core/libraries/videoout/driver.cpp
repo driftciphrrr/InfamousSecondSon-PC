@@ -11,10 +11,10 @@
 #include "core/libraries/videoout/driver.h"
 #include "core/libraries/videoout/videoout_error.h"
 #include "imgui/renderer/imgui_core.h"
-#include "video_core/amdgpu/liverpool.h"
-#include "video_core/frame_trace.h"
-#include "video_core/renderer_vulkan/vk_instance.h"
-#include "video_core/renderer_vulkan/vk_presenter.h"
+#include "render/amdgpu/liverpool.h"
+#include "render/frame_trace.h"
+#include "render/vulkan/vk_instance.h"
+#include "render/vulkan/vk_presenter.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;

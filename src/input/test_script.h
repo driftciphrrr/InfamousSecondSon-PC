@@ -15,8 +15,8 @@
 #include "common/logging/log.h"
 #include "core/libraries/pad/pad.h"
 #include "input/controller.h"
-#include "video_core/frame_trace.h"
-#include "video_core/renderdoc.h"
+#include "render/frame_trace.h"
+#include "render/renderdoc.h"
 
 namespace Input {
 

@@ -1,4 +1,4 @@
-# Keyboard / mouse icons copied over the PS4 button glyphs (src/video_core/texture_cache/tex_replace.h).
+# Keyboard / mouse icons copied over the PS4 button glyphs (src/render/texture_cache/tex_replace.h).
 # Texture key: XXH3-64 of the game's 512x512 UI symbol texture (lang_*_text.xpps entry 7, all languages).
 # Our own icons (tools/make_kbm_icons.py); pictures follow this app's key layout (GetInfamousSecondSonKbmBindings in src/input/input_handler.cpp).
 # key  texture-w texture-h  x y (top-left, upright picture)  png  [noflip]

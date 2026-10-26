@@ -11,9 +11,9 @@
 #include <queue>
 
 #include "common/types.h"
-#include "shader_recompiler/runtime_info.h"
-#include "video_core/amdgpu/regs.h"
-#include "video_core/renderer_vulkan/vk_common.h"
+#include "shader_translator/runtime_info.h"
+#include "render/amdgpu/regs.h"
+#include "render/vulkan/vk_common.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN

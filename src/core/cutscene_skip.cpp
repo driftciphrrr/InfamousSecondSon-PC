@@ -19,7 +19,7 @@
 #include "core/libraries/audio/audioout_backend.h"
 #include "imgui/game_style.h"
 #include "imgui/renderer/imgui_core.h"
-#include "video_core/game_menu.h"
+#include "render/game_menu.h"
 
 #if defined(ARCH_X86_64) && defined(_WIN32)
 #define MOVIE_HOOK_SUPPORTED 1

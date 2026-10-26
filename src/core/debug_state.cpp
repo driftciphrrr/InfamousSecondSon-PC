@@ -11,8 +11,8 @@
 #include "devtools/widget/common.h"
 #include "libraries/kernel/time.h"
 #include "libraries/system/msgdialog.h"
-#include "video_core/amdgpu/pm4_cmds.h"
-#include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "render/amdgpu/pm4_cmds.h"
+#include "render/vulkan/vk_pipeline_cache.h"
 
 using namespace DebugStateType;
 

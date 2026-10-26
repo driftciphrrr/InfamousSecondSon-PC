@@ -12,8 +12,8 @@
 #include "frame_dump.h"
 #include "imgui_internal.h"
 #include "imgui_memory_editor.h"
-#include "video_core/amdgpu/liverpool.h"
-#include "video_core/amdgpu/pm4_cmds.h"
+#include "render/amdgpu/liverpool.h"
+#include "render/amdgpu/pm4_cmds.h"
 
 #define CONTEXT_SPACE_START 0x0000a000
 #define PERSISTENT_SPACE_START 0x00002c00

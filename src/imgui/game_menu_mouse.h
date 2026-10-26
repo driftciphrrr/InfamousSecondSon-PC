@@ -9,7 +9,7 @@
 /// the selection follows the pointer; a click on the selected row confirms it (Cross), on its
 /// value changes it (left click forward, right click back); a click on another row only selects
 /// it; right click elsewhere goes back. The game has no
-/// pointer, so this reads its rows off the picture (video_core/menu_probe.h) and presses the
+/// pointer, so this reads its rows off the picture (render/menu_probe.h) and presses the
 /// D-pad, Cross and Circle for the player.
 namespace ImGui::GameMenuMouse {
 

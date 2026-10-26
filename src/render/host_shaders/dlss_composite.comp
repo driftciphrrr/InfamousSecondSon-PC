@@ -1,0 +1,139 @@
+// SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+
+// DLSS upscaling (vk_dlss_upscale.cpp): the frame at the output size = the game's HUD layer over
+// the DLSS output. The HUD draws blend premultiplied (ONE / ONE_MINUS_SRC_ALPHA) onto a target
+// cleared to zero, so rgb = HUD colour and a = coverage, in the sRGB-encoded space the game
+// blends in; decoded at the end, as the post pass expects what sampling the display buffer gives.
+// Adapted from axylpup's shadPS4 fork (src/render/host_shaders/dlss_composite.comp).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D hud_layer; // render resolution, RGBA8 UNORM
+layout(set = 0, binding = 1) uniform texture2D scene;     // output size, RGBA8 UNORM (DLSS)
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D frame_out;
+layout(set = 0, binding = 3) uniform sampler linear_sampler;
+// The layer as it started: the DLSS output scaled down (with_base), so the game's draws after
+// its resolve blended onto the scene. Pixels they changed come from the layer, the rest from
+// the full size DLSS output.
+layout(set = 0, binding = 4) uniform texture2D layer_base;
+layout(push_constant) uniform Mode {
+    uint with_base;
+    // Contrast adaptive sharpening of the DLSS output (AMD's RCAS), 0 = off, 1 = the most.
+    float sharpness;
+};
+
+vec3 SrgbToLinear(vec3 c) {
+    const vec3 lo = c / 12.92;
+    const vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, greaterThan(c, vec3(0.04045)));
+}
+
+vec3 Scene(ivec2 pos, ivec2 size) {
+    return texelFetch(sampler2D(scene, linear_sampler), clamp(pos, ivec2(0), size - 1), 0).rgb;
+}
+
+// RCAS (AMD FidelityFX FSR 1, MIT): sharpens by the local contrast, limited so it never
+// overshoots the four neighbours.
+vec3 SharpenedScene(ivec2 pos, ivec2 size) {
+    const vec3 e = Scene(pos, size);
+    if (sharpness <= 0.0) {
+        return e;
+    }
+    const vec3 b = Scene(pos + ivec2(0, -1), size);
+    const vec3 d = Scene(pos + ivec2(-1, 0), size);
+    const vec3 f = Scene(pos + ivec2(1, 0), size);
+    const vec3 h = Scene(pos + ivec2(0, 1), size);
+    const vec3 mn4 = min(min(b, d), min(f, h));
+    const vec3 mx4 = max(max(b, d), max(f, h));
+    const vec3 hit_min = min(mn4, e) / max(4.0 * mx4, vec3(1.0 / 255.0));
+    const vec3 hit_max = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3(-1.0 / 255.0));
+    const vec3 lobe3 = max(-hit_min, hit_max);
+    const float lobe = max(-0.1875, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * sharpness;
+    return clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
+}
+
+vec4 LayerTexel(ivec2 p, ivec2 layer_size) {
+    return texelFetch(sampler2D(hud_layer, linear_sampler), clamp(p, ivec2(0), layer_size - 1),
+                      0);
+}
+
+// The HUD layer at a point of the output: Catmull-Rom (text and icons sharper than bilinear when
+// the layer is smaller than the output), clamped to its 2x2 neighbourhood so edges don't ring.
+// 1:1 it is the texel itself.
+vec4 SampleLayer(vec2 uv, ivec2 layer_size, bool scaled) {
+    const vec2 texel = uv * vec2(layer_size) - 0.5;
+    const vec2 base = floor(texel);
+    if (!scaled) {
+        return LayerTexel(ivec2(base + 0.5), layer_size);
+    }
+    const vec2 t = texel - base;
+    // Catmull-Rom weights, folded into 3 bilinear taps per axis (9 in all).
+    const vec2 w0 = t * (-0.5 + t * (1.0 - 0.5 * t));
+    const vec2 w1 = 1.0 + t * t * (-2.5 + 1.5 * t);
+    const vec2 w2 = t * (0.5 + t * (2.0 - 1.5 * t));
+    const vec2 w3 = t * t * (-0.5 + 0.5 * t);
+    const vec2 w12 = w1 + w2;
+    const vec2 inv = 1.0 / vec2(layer_size);
+    const vec2 p0 = (base - 0.5) * inv;
+    const vec2 p3 = (base + 2.5) * inv;
+    const vec2 p12 = (base + 0.5 + w2 / w12) * inv;
+    vec4 sum = vec4(0.0);
+    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p0.x, p0.y)) * w0.x * w0.y;
+    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p12.x, p0.y)) * w12.x * w0.y;
+    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p3.x, p0.y)) * w3.x * w0.y;
+    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p0.x, p12.y)) * w0.x * w12.y;
+    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p12.x, p12.y)) * w12.x * w12.y;
+    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p3.x, p12.y)) * w3.x * w12.y;
+    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p0.x, p3.y)) * w0.x * w3.y;
+    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p12.x, p3.y)) * w12.x * w3.y;
+    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p3.x, p3.y)) * w3.x * w3.y;
+    const ivec2 i = ivec2(base);
+    const vec4 a = LayerTexel(i, layer_size);
+    const vec4 b = LayerTexel(i + ivec2(1, 0), layer_size);
+    const vec4 c = LayerTexel(i + ivec2(0, 1), layer_size);
+    const vec4 d = LayerTexel(i + ivec2(1, 1), layer_size);
+    return clamp(sum, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+}
+
+// How much the game changed the layer around a point: per texel, then blended as bilinear
+// sampling would, so the edge between the layer and the full size output follows the HUD's
+// shapes smoothly instead of in render-size steps.
+float Changed(vec2 uv, ivec2 layer_size) {
+    const vec2 texel = uv * vec2(layer_size) - 0.5;
+    const ivec2 i = ivec2(floor(texel));
+    const vec2 t = texel - floor(texel);
+    float m[4];
+    for (int k = 0; k < 4; ++k) {
+        const ivec2 p = clamp(i + ivec2(k & 1, k >> 1), ivec2(0), layer_size - 1);
+        const vec3 now = texelFetch(sampler2D(hud_layer, linear_sampler), p, 0).rgb;
+        const vec3 start = texelFetch(sampler2D(layer_base, linear_sampler), p, 0).rgb;
+        const vec3 delta = abs(now - start);
+        m[k] = smoothstep(1.0 / 255.0, 4.0 / 255.0, max(max(delta.r, delta.g), delta.b));
+    }
+    return mix(mix(m[0], m[1], t.x), mix(m[2], m[3], t.x), t.y);
+}
+
+void main() {
+    const ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 size = imageSize(frame_out);
+    if (pos.x >= size.x || pos.y >= size.y) {
+        return;
+    }
+    const ivec2 layer_size = textureSize(sampler2D(hud_layer, linear_sampler), 0);
+    const bool scaled = layer_size != size;
+    const vec2 uv = (vec2(pos) + 0.5) / vec2(size);
+    const vec4 hud = SampleLayer(uv, layer_size, scaled);
+    const vec3 base = SharpenedScene(pos, size);
+    vec3 encoded;
+    if (with_base != 0u) {
+        encoded = clamp(mix(base, hud.rgb, Changed(uv, layer_size)), 0.0, 1.0);
+    } else {
+        encoded = clamp(hud.rgb + (1.0 - hud.a) * base, 0.0, 1.0);
+    }
+    // The game keeps its frame red / blue swapped; its final copy to the display buffer, which
+    // this pass stands in for, swaps them back.
+    imageStore(frame_out, pos, vec4(SrgbToLinear(encoded.bgr), 1.0));
+}

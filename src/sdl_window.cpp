@@ -29,16 +29,16 @@
 #include "imgui/game_menu_mouse.h"
 #include "imgui/kbm_help_layer.h"
 #include "imgui/pc_settings_layer.h"
-#include "video_core/game_menu.h"
+#include "render/game_menu.h"
 #include "imgui/renderer/imgui_core.h"
 #include "input/controller.h"
 #include "input/input_handler.h"
 #include "input/input_mouse.h"
 #include "input/test_script.h"
 #include "sdl_window.h"
-#include "video_core/frame_trace.h"
-#include "video_core/renderdoc.h"
-#include "video_core/texture_cache/tex_replace.h"
+#include "render/frame_trace.h"
+#include "render/renderdoc.h"
+#include "render/texture_cache/tex_replace.h"
 
 #ifdef __APPLE__
 #include <SDL3/SDL_metal.h>

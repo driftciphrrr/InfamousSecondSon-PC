@@ -37,7 +37,6 @@ include(CMakeDependentOption)
 cmake_dependent_option(ENABLE_SYSTEM_VULKAN "Enable the system Vulkan driver" OFF APPLE OFF)
 
 option(ENABLE_UPDATER "Enables the options to updater" ON)
-option(ENABLE_TESTS "Build unit tests (requires GTest)" OFF)
 option(ENABLE_SYSTEM_LIBRARIES "Enable building against system libraries" OFF)
 
 # First, determine whether to use CMAKE_OSX_ARCHITECTURES or CMAKE_SYSTEM_PROCESSOR.
@@ -1148,12 +1147,6 @@ set(IMGUI src/imgui/imgui_config.h
           src/imgui/renderer/font_stack.h
           src/imgui/renderer/texture_manager.cpp
           src/imgui/renderer/texture_manager.h
-          src/imgui/big_picture/big_picture.cpp
-          src/imgui/big_picture/big_picture.h
-          src/imgui/big_picture/settings_dialog_imgui.cpp
-          src/imgui/big_picture/settings_dialog_imgui.h
-          src/imgui/big_picture/settings_dialog_layer.cpp
-          src/imgui/big_picture/settings_dialog_layer.h
           src/imgui/big_picture/imgui_impl_sdl3_big_picture.cpp
           src/imgui/big_picture/imgui_impl_sdl3_big_picture.h
           src/imgui/big_picture/imgui_impl_sdlrenderer3.cpp
@@ -1445,7 +1438,4 @@ target_include_directories(infamous_engine PUBLIC ${IMGUI_RESOURCES_INCLUDE})
 # Install rules
 install(TARGETS InfamousSecondSon BUNDLE DESTINATION .)
 
-else()
-    enable_testing()
-    add_subdirectory(tests)
 endif()

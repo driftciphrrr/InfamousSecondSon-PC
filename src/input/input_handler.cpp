@@ -29,7 +29,6 @@
 #include "core/emulator_settings.h"
 #include "core/emulator_state.h"
 #include "core/cutscene_skip.h"
-#include "imgui/big_picture/settings_dialog_layer.h"
 #include "input/controller.h"
 #include "input/input_mouse.h"
 #include "imgui/kbm_help_layer.h"
@@ -1119,11 +1118,6 @@ void ControllerOutput::FinalizeUpdate(u8 gamepad_index) {
             break;
         case HOTKEY_QUIT:
             PushSDLEvent(SDL_EVENT_QUIT_DIALOG);
-            break;
-        case HOTKEY_OPEN_EMULATOR_SETTINGS:
-            if (new_button_state) {
-                ImGuiEmuSettings::OpenInGameSettingsDialog();
-            }
             break;
         case HOTKEY_TOGGLE_FRIENDS:
             PushSDLEvent(SDL_EVENT_TOGGLE_FRIENDS);

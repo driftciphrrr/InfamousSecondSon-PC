@@ -200,8 +200,8 @@ struct GeneralSettings {
     Setting<int> console_language{1};
     Setting<int> big_picture_scale{1000};
     Setting<int> big_picture_folder_depth{2};
-    Setting<std::string> shadnet_server{"srv.shadps4.net:31313"};
-    Setting<std::string> shadnet_webapi_server{"http://srv.shadps4.net:31315"};
+    Setting<std::string> shadnet_server{""};
+    Setting<std::string> shadnet_webapi_server{""};
     Setting<std::string> signaling_info{};
     Setting<bool> enable_upnp{true};
     Setting<bool> redzone_patches{false};

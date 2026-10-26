@@ -960,7 +960,7 @@ void Scheduler::RecordCheckpoint(u8 kind, u64 detail) {
 }
 
 void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
-    Common::SetCurrentThreadName("shadPS4:GpuSchedPriorityPendingOpsRunner");
+    Common::SetCurrentThreadName("InfamousSecondSon:GpuSchedPriorityPendingOpsRunner");
 
     while (!stoken.stop_requested()) {
         PendingOp op;

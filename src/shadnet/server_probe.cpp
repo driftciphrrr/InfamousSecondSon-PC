@@ -45,7 +45,7 @@ ProbeInfo ProbeServer(const std::string& host, u16 port, u32 timeout_ms) {
     ProbeInfo info{};
 
     if (host.empty()) {
-        LOG_WARNING(ShadNet, "probe skipped: empty shadNet host");
+        LOG_WARNING(ShadNet, "probe skipped: empty online service host");
         return info; // Unreachable
     }
 

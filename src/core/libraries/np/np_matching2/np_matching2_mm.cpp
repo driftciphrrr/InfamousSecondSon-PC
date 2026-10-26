@@ -672,7 +672,7 @@ void SetMmShadNetClient(std::shared_ptr<ShadNet::ShadNetClient> client,
         server_addr = g_mm.server_addr;
         server_udp_port = g_mm.server_udp_port;
     }
-    LOG_INFO(Lib_NpMatching2, "ShadNet features: matching2_enabled={}", matching2_enabled);
+    LOG_INFO(Lib_NpMatching2, "online service features: matching2_enabled={}", matching2_enabled);
     Net::UPnPClient::Instance().SetP2PFeaturesEnabled(matching2_enabled);
 
     if (!client) {

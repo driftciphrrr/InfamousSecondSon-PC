@@ -728,7 +728,7 @@ void BufferCache::ApplyFinishedReadbacks() {
 }
 
 void BufferCache::ReadbackThread(std::stop_token token) {
-    Common::SetCurrentThreadName("shadPS4:ReadbackWriter");
+    Common::SetCurrentThreadName("InfamousSecondSon:ReadbackWriter");
     const vk::Device device = instance.GetDevice();
     const vk::Semaphore semaphore = scheduler.GetWorkSemaphore()->Handle();
     while (!token.stop_requested()) {

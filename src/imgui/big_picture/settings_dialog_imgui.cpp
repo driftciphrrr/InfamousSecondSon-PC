@@ -388,7 +388,7 @@ void SettingsWindow::DrawMainContent(bool* open, const std::function<void()>& ap
 
     std::string centeredText;
     currentCategory == SettingsCategory::Folders
-        ? centeredText = "Manage shadPS4 Game Folders"
+        ? centeredText = "Manage Game Folders"
         : centeredText = "Selected Profile: " + currentProfile;
 
     ImGui::Separator();
@@ -594,7 +594,7 @@ void SettingsWindow::DrawGameFolderManager() {
                       window_flags);
 
     if (ImGui::Button("Add Folder", ImVec2(400.f * uiScale, 0))) {
-        ImGuiFileDialog::Instance()->OpenDialog("OpenFolder", "Add shadPS4 game folder", nullptr,
+        ImGuiFileDialog::Instance()->OpenDialog("OpenFolder", "Add game folder", nullptr,
                                                 ".", 1, nullptr,
                                                 ImGuiFileDialogFlags_DisableCreateDirectoryButton |
                                                     ImGuiFileDialogFlags_DontShowHiddenFiles);
@@ -795,7 +795,7 @@ void SettingsWindow::DrawSettingsTable(SettingsCategory category) {
 #endif
             AddSettingCheckbox("Enable Devkit Console Mode", devkitConsoleSetting);
             AddSettingCheckbox("Enable PS4 Neo Mode", neoModeSetting);
-            AddSettingCheckbox("Enable ShadNet", shadnetEnabledSetting);
+            AddSettingCheckbox("Enable online service", shadnetEnabledSetting);
             AddSettingCheckbox("Set Network Connected to True", connectedNetworkSetting);
             AddSettingCheckbox("Asynchronous Shader Compilation", asyncShaderCompileSetting);
             AddSettingCheckbox("Precompile Cached Pipelines Before Gameplay",

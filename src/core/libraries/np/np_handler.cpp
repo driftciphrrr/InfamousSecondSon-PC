@@ -38,7 +38,7 @@ std::pair<std::string, u16> NpHandler::ParseServerAddress() const {
     u16 port = 31313; // default port
     if (server_str.empty()) {
         LOG_ERROR(NpHandler,
-                  "shadNet server address is empty,set the shadNet server field in settings. "
+                  "online service server address is empty,set the online service server field in settings. "
                   "Connection will fail.");
         return {std::string{}, port};
     }
@@ -51,7 +51,7 @@ std::pair<std::string, u16> NpHandler::ParseServerAddress() const {
             port = static_cast<u16>(std::stoi(port_str));
         } catch (const std::exception&) {
             LOG_WARNING(NpHandler,
-                        "shadNet server port '{}' is not a valid number; using default {}",
+                        "online service server port '{}' is not a valid number; using default {}",
                         port_str, port);
         }
     }
@@ -72,12 +72,12 @@ bool NpHandler::ConnectUserById(s32 user_id) {
     if (!u)
         return false;
     if (!u->shadnet_enabled) {
-        LOG_DEBUG(NpHandler, "user_id={} ('{}') shadNet disabled,skipping", u->user_id,
+        LOG_DEBUG(NpHandler, "user_id={} ('{}') online service disabled,skipping", u->user_id,
                   u->user_name);
         return false;
     }
     if (u->shadnet_npid.empty() || u->shadnet_password.empty()) {
-        LOG_WARNING(NpHandler, "user_id={} ('{}') shadNet enabled but credentials missing,skipping",
+        LOG_WARNING(NpHandler, "user_id={} ('{}') online service enabled but credentials missing,skipping",
                     u->user_id, u->user_name);
         return false;
     }
@@ -101,7 +101,7 @@ void NpHandler::Initialize() {
     }
 
     if (!EmulatorSettings.IsShadNetEnabled()) {
-        LOG_INFO(NpHandler, "shadNet disabled globally we are in offline mode");
+        LOG_INFO(NpHandler, "online service disabled globally we are in offline mode");
         return;
     }
 
@@ -113,35 +113,35 @@ void NpHandler::Initialize() {
             switch (probe.result) {
             case ShadNet::ProbeResult::VersionMismatch:
                 LOG_WARNING(NpHandler,
-                            "shadNet server {}:{} protocol version mismatch (server v{}, emulator "
-                            "v{}); disabling shadNet for this run (saved setting unchanged)",
+                            "online service server {}:{} protocol version mismatch (server v{}, emulator "
+                            "v{}); disabling online service for this run (saved setting unchanged)",
                             host, port, probe.server_version, ShadNet::SHAD_PROTOCOL_VERSION);
                 ImGui::ShadNetNotify::Push(
                     ImGui::ShadNetNotify::Kind::Info,
-                    fmt::format("shadNet protocol version mismatch (server v{}, emulator v{}). "
-                                "Please update shadPS4. Online features are disabled for this "
+                    fmt::format("online service protocol version mismatch (server v{}, emulator v{}). "
+                                "Please update the game. Online features are disabled for this "
                                 "session.",
                                 probe.server_version, ShadNet::SHAD_PROTOCOL_VERSION));
                 break;
             case ShadNet::ProbeResult::ProtocolError:
                 LOG_WARNING(NpHandler,
-                            "shadNet server {}:{} sent an invalid ServerInfo handshake; disabling "
-                            "shadNet for this run (saved setting unchanged)",
+                            "online service server {}:{} sent an invalid ServerInfo handshake; disabling "
+                            "online service for this run (saved setting unchanged)",
                             host, port);
                 ImGui::ShadNetNotify::Push(
                     ImGui::ShadNetNotify::Kind::Info,
-                    fmt::format("shadNet server ({}:{}) uses an incompatible protocol. Online "
+                    fmt::format("online service server ({}:{}) uses an incompatible protocol. Online "
                                 "features are disabled for this session.",
                                 host, port));
                 break;
             default: // Unreachable
                 LOG_WARNING(NpHandler,
-                            "shadNet server {}:{} is offline/unreachable; disabling shadNet for "
+                            "online service server {}:{} is offline/unreachable; disabling online service for "
                             "this run (saved setting unchanged)",
                             host, port);
                 ImGui::ShadNetNotify::Push(
                     ImGui::ShadNetNotify::Kind::Info,
-                    fmt::format("shadNet server ({}:{}) is offline. Online features are disabled "
+                    fmt::format("online service server ({}:{}) is offline. Online features are disabled "
                                 "for this session.",
                                 host, port));
                 break;
@@ -161,7 +161,7 @@ void NpHandler::Initialize() {
     }
 
     if (connected_count == 0) {
-        LOG_WARNING(NpHandler, "no users connected to shadNet");
+        LOG_WARNING(NpHandler, "no users connected to online service");
         return;
     }
 
@@ -242,21 +242,21 @@ bool NpHandler::ConnectUser(s32 user_id, const std::string& host, u16 port, cons
         EmulatorSettings.SetShadNetSessionDisabled(true);
         if (server_ver != 0) {
             LOG_ERROR(NpHandler,
-                      "shadNet protocol version mismatch (server v{}, emulator v{}); disabling "
-                      "shadNet for this run (saved setting unchanged)",
+                      "online service protocol version mismatch (server v{}, emulator v{}); disabling "
+                      "online service for this run (saved setting unchanged)",
                       server_ver, ShadNet::SHAD_PROTOCOL_VERSION);
             ImGui::ShadNetNotify::Push(
                 ImGui::ShadNetNotify::Kind::Info,
-                fmt::format("shadNet protocol version mismatch (server v{}, emulator v{}). "
-                            "Please update shadPS4. Online features are disabled for this "
+                fmt::format("online service protocol version mismatch (server v{}, emulator v{}). "
+                            "Please update the game. Online features are disabled for this "
                             "session.",
                             server_ver, ShadNet::SHAD_PROTOCOL_VERSION));
         } else {
-            LOG_ERROR(NpHandler, "shadNet protocol error during handshake; disabling shadNet for "
+            LOG_ERROR(NpHandler, "online service protocol error during handshake; disabling online service for "
                                  "this run (saved setting unchanged)");
             ImGui::ShadNetNotify::Push(
                 ImGui::ShadNetNotify::Kind::Info,
-                "shadNet server uses an incompatible protocol. Online features are disabled "
+                "online service server uses an incompatible protocol. Online features are disabled "
                 "for this session.");
         }
     };
@@ -458,7 +458,7 @@ void NpHandler::TryReconnect() {
         std::lock_guard lock(m_mutex_clients);
         if (ok || m_clients.count(uid)) {
             m_reconnect.erase(uid);
-            LOG_INFO(NpHandler, "user_id={} reconnected to shadNet", uid);
+            LOG_INFO(NpHandler, "user_id={} reconnected to online service", uid);
         } else if (auto it = m_reconnect.find(uid); it != m_reconnect.end()) {
             it->second.backoff = std::min(it->second.backoff * 2, kMaxBackoff);
             it->second.next_attempt = std::chrono::steady_clock::now() + it->second.backoff;
@@ -582,7 +582,7 @@ bool NpHandler::SendSessionInvitation(s32 user_id, const std::string& session_id
     json += '}';
 
     // multipart/mixed with a single JSON part; shadNet keys on the Content-Description.
-    const std::string boundary = "shadps4invite" + std::to_string(user_id);
+    const std::string boundary = "infamousinvite" + std::to_string(user_id);
     std::string body;
     body += "--" + boundary + "\r\n";
     body += "Content-Type: application/json; charset=utf-8\r\n";
@@ -2782,7 +2782,7 @@ void NpHandler::ReportTrophyUnlock(s32 user_id, s32 service_label, s32 trophy_id
         std::lock_guard lock(m_mutex_clients);
         auto it = m_clients.find(user_id);
         if (it == m_clients.end()) {
-            LOG_DEBUG(NpHandler, "ReportTrophyUnlock: no shadNet session for user_id={}; skipping",
+            LOG_DEBUG(NpHandler, "ReportTrophyUnlock: no online service session for user_id={}; skipping",
                       user_id);
             return;
         }
@@ -2827,7 +2827,7 @@ void NpHandler::SyncTrophies(
         std::lock_guard lock(m_mutex_clients);
         auto it = m_clients.find(user_id);
         if (it == m_clients.end()) {
-            LOG_DEBUG(NpHandler, "SyncTrophies: no shadNet session for user_id={}; skipping",
+            LOG_DEBUG(NpHandler, "SyncTrophies: no online service session for user_id={}; skipping",
                       user_id);
             return;
         }
@@ -2927,7 +2927,7 @@ void NpHandler::ResolveOnlineId(
         std::lock_guard lock(m_mutex_clients);
         auto it = m_clients.find(user_id);
         if (it == m_clients.end()) {
-            LOG_WARNING(NpHandler, "No shadNet session for user_id={}", user_id);
+            LOG_WARNING(NpHandler, "No online service session for user_id={}", user_id);
             if (on_result) {
                 on_result(ORBIS_NP_ERROR_SIGNED_OUT, 0, {});
             }

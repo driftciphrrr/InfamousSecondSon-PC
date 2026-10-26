@@ -34,7 +34,7 @@ void DrawFriendsTab() {
     const std::vector<s32> users = np.GetConnectedUsers();
 
     if (users.empty()) {
-        ImGui::TextUnformatted("No user is signed in to shadNet.");
+        ImGui::TextUnformatted("No user is signed in to online service.");
         return;
     }
 
@@ -150,7 +150,7 @@ void DrawNotificationsTab() {
 
     ImGui::BeginChild("##notif_history", ImVec2(0.0f, 0.0f));
     if (history.empty()) {
-        ImGui::TextDisabled("No shadNet notifications yet.");
+        ImGui::TextDisabled("No online service notifications yet.");
     }
     // Newest first.
     for (auto it = history.rbegin(); it != history.rend(); ++it) {
@@ -187,8 +187,8 @@ void FriendsLayer::Draw() {
 
     const std::size_t unread = ImGui::ShadNetNotify::UnreadCount();
     const std::string title =
-        unread > 0 ? "shadNet Friends (" + std::to_string(unread) + ")###shadnet_friends"
-                   : "shadNet Friends###shadnet_friends";
+        unread > 0 ? "online service Friends (" + std::to_string(unread) + ")###online_friends"
+                   : "online service Friends###online_friends";
 
     ImGui::SetNextWindowSize(ImVec2(440.0f, 560.0f), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin(title.c_str(), &g_open)) {
@@ -196,7 +196,7 @@ void FriendsLayer::Draw() {
         return;
     }
 
-    if (ImGui::BeginTabBar("##shadnet_tabs")) {
+    if (ImGui::BeginTabBar("##online_tabs")) {
         if (ImGui::BeginTabItem("Friends")) {
             DrawFriendsTab();
             ImGui::EndTabItem();

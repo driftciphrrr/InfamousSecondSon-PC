@@ -227,7 +227,7 @@ private:
     }
 
     void Run(std::stop_token token) {
-        Common::SetCurrentThreadName("shadPS4:Sampler");
+        Common::SetCurrentThreadName("InfamousSecondSon:Sampler");
         Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
         HANDLE timer = CreateWaitableTimerExW(
             nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -511,7 +511,7 @@ private:
         thread.inclusive.clear();
     }
 
-    /// Names an address as module+offset, e.g. "shadPS4.exe+0x1a2b30".
+    /// Names an address as module+offset, e.g. "InfamousSecondSon.exe+0x1a2b30".
     std::string Describe(u64 address) {
         HMODULE module{};
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |

@@ -30,7 +30,7 @@ BEGIN
             VALUE "FileDescription", "inFAMOUS Second Son (PC)\0"
             VALUE "FileVersion", xstr(APP_VERSION_MAJOR) "." xstr(APP_VERSION_MINOR) "." xstr(APP_VERSION_PATCH) ".0\0"
             VALUE "InternalName", "InfamousSecondSon\0"
-            VALUE "LegalCopyright", "GPL-2.0-or-later. Runs on the shadPS4 core, Copyright 2024-2026 shadPS4 Team\0"
+            VALUE "LegalCopyright", "Licensed under GPL-2.0-or-later, see LICENSE\0"
             VALUE "OriginalFilename", "InfamousSecondSon.exe\0"
             VALUE "ProductName", "inFAMOUS Second Son (PC)\0"
             VALUE "ProductVersion", xstr(APP_VERSION_MAJOR) "." xstr(APP_VERSION_MINOR) "." xstr(APP_VERSION_PATCH) ".0\0"

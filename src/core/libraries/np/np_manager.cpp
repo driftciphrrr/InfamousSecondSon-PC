@@ -604,7 +604,7 @@ s32 PS4_SYSV_ABI sceNpGetNpId(Libraries::UserService::OrbisUserServiceUserId use
     }
     if (!g_shadnet_enabled || !Libraries::Np::NpHandler::GetInstance().IsPsnSignedIn(user_id)) {
         LOG_WARNING(Lib_NpManager,
-                    "sceNpGetNpId: SIGNED_OUT (user_id={} shadnet_enabled={} signed_in={})",
+                    "sceNpGetNpId: SIGNED_OUT (user_id={} online_enabled={} signed_in={})",
                     user_id, g_shadnet_enabled,
                     Libraries::Np::NpHandler::GetInstance().IsPsnSignedIn(user_id));
         return ORBIS_NP_ERROR_SIGNED_OUT;
@@ -629,7 +629,7 @@ s32 PS4_SYSV_ABI sceNpGetOnlineId(Libraries::UserService::OrbisUserServiceUserId
     }
     if (!g_shadnet_enabled || !Libraries::Np::NpHandler::GetInstance().IsPsnSignedIn(user_id)) {
         LOG_INFO(Lib_NpManager,
-                 "sceNpGetOnlineId: SIGNED_OUT (user_id={} shadnet_enabled={} signed_in={})",
+                 "sceNpGetOnlineId: SIGNED_OUT (user_id={} online_enabled={} signed_in={})",
                  user_id, g_shadnet_enabled,
                  Libraries::Np::NpHandler::GetInstance().IsPsnSignedIn(user_id));
         return ORBIS_NP_ERROR_SIGNED_OUT;
@@ -666,7 +666,7 @@ s32 PS4_SYSV_ABI sceNpGetState(Libraries::UserService::OrbisUserServiceUserId us
     }
     if (!g_shadnet_enabled) {
         *state = OrbisNpState::SignedOut;
-        LOG_DEBUG(Lib_NpManager, "shadNet disabled,SignedOut");
+        LOG_DEBUG(Lib_NpManager, "online service disabled,SignedOut");
         return ORBIS_OK;
     }
     *state = Libraries::Np::NpHandler::GetInstance().IsPsnSignedIn(user_id)

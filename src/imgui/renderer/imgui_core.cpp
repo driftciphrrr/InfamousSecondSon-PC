@@ -262,7 +262,7 @@ ImGuiID NewFrame(bool is_reusing_frame) {
 
     Sdl::NewFrame(is_reusing_frame);
     ImGui::NewFrame();
-    SetKeyOwner(ImGuiKey_GamepadFaceUp, ImHashStr("shadps4/pad"));
+    SetKeyOwner(ImGuiKey_GamepadFaceUp, ImHashStr("infamous/pad"));
 
     // A minimized or not yet sized window: the overlays scale their text by its height, and a
     // font size of 0 failed an ImGui assertion (crash on Alt+Tab out of fullscreen).

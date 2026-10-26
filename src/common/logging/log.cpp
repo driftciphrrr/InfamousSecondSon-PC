@@ -191,7 +191,7 @@ void UpdateSinks() {
     g_async_sink = std::make_shared<spdlog::sinks::async_sink>(spdlog::sinks::async_sink::config{
         .queue_size = 32768,
         .sinks = {g_console_sink, g_shad_file_sink},
-        .on_thread_start = [] { Common::SetCurrentThreadName("shadPS4:Logger"); },
+        .on_thread_start = [] { Common::SetCurrentThreadName("InfamousSecondSon:Logger"); },
     });
 
     std::initializer_list<spdlog::sink_ptr> async_sink{g_async_sink};

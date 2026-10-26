@@ -61,7 +61,7 @@ void KernelSignalRequest() {
 }
 
 static void KernelServiceThread(std::stop_token stoken) {
-    Common::SetCurrentThreadName("shadPS4:KernelServiceThread");
+    Common::SetCurrentThreadName("InfamousSecondSon:KernelServiceThread");
 
     while (!stoken.stop_requested()) {
         HLE_TRACE;

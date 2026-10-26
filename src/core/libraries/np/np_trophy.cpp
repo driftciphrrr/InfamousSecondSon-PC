@@ -935,7 +935,7 @@ int PS4_SYSV_ABI sceNpTrophyRegisterContext(OrbisNpTrophyContext context,
             [save_file](const std::vector<std::pair<s32, u64>>& merged) {
                 const u32 applied = ApplyServerTrophies(save_file, merged);
                 if (applied > 0) {
-                    LOG_INFO(Lib_NpTrophy, "Applied {} trophies from shadNet", applied);
+                    LOG_INFO(Lib_NpTrophy, "Applied {} trophies from online service", applied);
                 }
             });
     }

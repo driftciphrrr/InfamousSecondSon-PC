@@ -36,7 +36,6 @@ endif()
 include(CMakeDependentOption)
 cmake_dependent_option(ENABLE_SYSTEM_VULKAN "Enable the system Vulkan driver" OFF APPLE OFF)
 
-option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
 option(ENABLE_UPDATER "Enables the options to updater" ON)
 option(ENABLE_TESTS "Build unit tests (requires GTest)" OFF)
 option(ENABLE_SYSTEM_LIBRARIES "Enable building against system libraries" OFF)
@@ -63,6 +62,19 @@ if (ARCHITECTURE STREQUAL "x86_64")
     # Target x86-64-v3 CPU architecture as this is a good balance between supporting performance critical
     # instructions like AVX2 and maintaining support for older CPUs.
     add_compile_options(-march=x86-64-v3)
+endif()
+
+# File paths written into the exe (asserts, log locations) start at the source folder, and the
+# exe names its debug file without the folder it was built in.
+if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    if (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/clang:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>")
+    else()
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>")
+    endif()
+endif()
+if (WIN32)
+    add_link_options("/PDBALTPATH:%_PDB%")
 endif()
 
 cmake_host_system_information(RESULT PROC_INFO QUERY PROCESSOR_DESCRIPTION)
@@ -863,10 +875,6 @@ set(COMMON src/common/logging/classes.cpp
            src/common/key_manager.h
 )
 
-if (ENABLE_DISCORD_RPC)
-    list(APPEND COMMON src/common/discord_rpc_handler.cpp src/common/discord_rpc_handler.h)
-endif()
-
 set(CORE src/core/aerolib/stubs.cpp
          src/core/aerolib/stubs.h
          src/core/aerolib/aerolib.cpp
@@ -1346,10 +1354,6 @@ endif()
 target_compile_definitions(infamous_engine PUBLIC IMGUI_USER_CONFIG="imgui/imgui_config.h")
 target_compile_definitions(Dear_ImGui PRIVATE IMGUI_USER_CONFIG="${PROJECT_SOURCE_DIR}/src/imgui/imgui_config.h")
 
-if (ENABLE_DISCORD_RPC)
-    target_compile_definitions(infamous_engine PUBLIC ENABLE_DISCORD_RPC)
-endif()
-
 if (${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
     target_link_libraries(infamous_engine PUBLIC uuid)
 endif()
@@ -1542,7 +1546,7 @@ cmrc_add_resource_library(embedded-resources
         src/resources/bronze.png
         src/resources/gold.png
         src/resources/platinum.png
-        src/resources/shadps4.png
+        src/resources/infamous.png
         src/resources/silver.png
         src/resources/trophy.wav)
 target_link_libraries(infamous_engine PUBLIC res::embedded)
@@ -1552,11 +1556,6 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/src/imgui/renderer)
 add_dependencies(infamous_engine ImGui_Resources)
 target_include_directories(infamous_engine PUBLIC ${IMGUI_RESOURCES_INCLUDE})
 
-
-# Discord RPC
-if (ENABLE_DISCORD_RPC)
-    target_link_libraries(infamous_engine PUBLIC discord-rpc)
-endif()
 
 # Install rules
 install(TARGETS InfamousSecondSon BUNDLE DESTINATION .)

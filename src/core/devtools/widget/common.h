@@ -140,7 +140,7 @@ inline std::string RunDisassembler(const std::string& disassembler_cli, const T&
             *success = false;
         }
     } else {
-        auto bin_path = std::filesystem::temp_directory_path() / "shadps4_tmp_shader.bin";
+        auto bin_path = std::filesystem::temp_directory_path() / "infamous_tmp_shader.bin";
 
         constexpr std::string_view src_arg = "{src}";
         std::string cli = disassembler_cli + " 2>&1";

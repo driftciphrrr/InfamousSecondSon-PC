@@ -664,7 +664,7 @@ s32 sendRequest(s64 request_id, s32 part_index, void* data, u64 data_size,
     }
 
     if (!EmulatorSettings.IsShadNetEnabled()) {
-        LOG_INFO(Lib_NpWebApi2, "Cannot send request, you are not signed in to shadNet");
+        LOG_INFO(Lib_NpWebApi2, "Cannot send request, you are not signed in to online service");
         request->RemoveUser();
         user_ctx->RemoveUser();
         lib_ctx->RemoveUser();

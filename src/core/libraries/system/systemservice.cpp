@@ -1988,7 +1988,7 @@ s32 PS4_SYSV_ABI sceSystemServiceParamGetString(OrbisSystemServiceParamId param_
     switch (param_id) {
     case OrbisSystemServiceParamId::SystemName: {
         const auto user = UserManagement.GetDefaultUser();
-        const std::string name = user.user_name.empty() ? "shadPS4" : user.user_name;
+        const std::string name = user.user_name.empty() ? "Player" : user.user_name;
         if (buf_size < name.length() + 1) {
             LOG_ERROR(Lib_SystemService, "output buffer is too short");
             buf[0] = '\0';

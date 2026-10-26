@@ -726,7 +726,7 @@ s32 sendRequest(s64 requestId, s32 partIndex, const void* pData, u64 dataSize, s
         if (boundary.empty()) {
             // Fallback boundary derived from the unique request id.
             static const char kHex[] = "0123456789abcdef";
-            boundary = "----shadPS4Boundary";
+            boundary = "----InfamousBoundary";
             const u64 v = static_cast<u64>(requestId);
             for (int shift = 60; shift >= 0; shift -= 4) {
                 boundary += kHex[(v >> shift) & 0xf];
@@ -1380,7 +1380,7 @@ s32 createServicePushEventFilterInternal(
 
     if (pNpServiceName != nullptr && !EmulatorSettings.IsShadNetEnabled()) {
         // Seems sceNpManagerIntGetUserList fails?
-        LOG_DEBUG(Lib_NpWebApi, "Cannot create service push event while shadNet is disabled");
+        LOG_DEBUG(Lib_NpWebApi, "Cannot create service push event while online service is disabled");
         handle->userCount--;
         return ORBIS_NP_WEBAPI_ERROR_SIGNED_IN_USER_NOT_FOUND;
     }
@@ -1557,7 +1557,7 @@ s32 createExtendedPushEventFilterInternal(
 
     if (pNpServiceName != nullptr && !EmulatorSettings.IsShadNetEnabled()) {
         // Seems sceNpManagerIntGetUserList fails?
-        LOG_DEBUG(Lib_NpWebApi, "Cannot create extended push event while shadNet is disabled");
+        LOG_DEBUG(Lib_NpWebApi, "Cannot create extended push event while online service is disabled");
         handle->userCount--;
         return ORBIS_NP_WEBAPI_ERROR_SIGNED_IN_USER_NOT_FOUND;
     }

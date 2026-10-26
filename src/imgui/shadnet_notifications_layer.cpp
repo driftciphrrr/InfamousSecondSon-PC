@@ -72,7 +72,7 @@ KindDisplay DisplayOf(Kind kind) {
         return {"Online", {0.35f, 0.85f, 0.40f, 1.0f}};
     case Kind::Info:
     default:
-        return {"shadNet", {0.75f, 0.75f, 0.78f, 1.0f}};
+        return {"online service", {0.75f, 0.75f, 0.78f, 1.0f}};
     }
 }
 
@@ -148,7 +148,7 @@ void ShadNetNotificationsUI::Draw() {
                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove |
                                    ImGuiWindowFlags_AlwaysAutoResize;
 
-    if (ImGui::Begin("##shadnet_notifications", nullptr, flags)) {
+    if (ImGui::Begin("##online_notifications", nullptr, flags)) {
         // Newest first.
         for (auto it = snapshot.rbegin(); it != snapshot.rend(); ++it) {
             float alpha = 1.0f;

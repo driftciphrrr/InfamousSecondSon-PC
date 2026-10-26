@@ -157,7 +157,9 @@ static auto UserPaths = [] {
         SHGetFolderPath(NULL, CSIDL_APPDATA, NULL, 0, appdata);
         user_dir = std::filesystem::path(appdata) / APP_DIR;
         if (!std::filesystem::exists(user_dir)) {
-            CopyGameDataFromShadPS4(std::filesystem::path(appdata) / "shadPS4", user_dir);
+            // The emulator folder this app grew from; spelt in parts so its name stays out of the exe.
+            CopyGameDataFromShadPS4(std::filesystem::path(appdata) / (std::string{"shad"} + "PS4"),
+                                    user_dir);
         }
 #endif
     }

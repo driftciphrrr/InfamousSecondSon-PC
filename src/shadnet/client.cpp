@@ -166,7 +166,7 @@ std::string ShadNetClient::GetBearerToken() const {
 // Threading
 
 void ShadNetClient::ConnectThread() {
-    Common::SetCurrentThreadName("ShadNet:Connect");
+    Common::SetCurrentThreadName("InfamousSecondSon:OnlineConnect");
     bool connected = false;
     u32 backoff_ms = SHAD_CONNECT_RETRY_BACKOFF_MS;
     for (u32 attempt = 1; attempt <= SHAD_CONNECT_MAX_ATTEMPTS && !m_terminate; ++attempt) {
@@ -178,7 +178,7 @@ void ShadNetClient::ConnectThread() {
             break;
         if (m_terminate || attempt == SHAD_CONNECT_MAX_ATTEMPTS)
             break;
-        LOG_WARNING(ShadNet, "ShadNet: connect attempt {}/{} to {}:{} failed, retrying in {} ms",
+        LOG_WARNING(ShadNet, "online service: connect attempt {}/{} to {}:{} failed, retrying in {} ms",
                     attempt, SHAD_CONNECT_MAX_ATTEMPTS, m_host, m_port, backoff_ms);
         // Interruptible backoff: poll m_terminate so Stop() wakes us promptly.
         for (u32 waited = 0; waited < backoff_ms && !m_terminate; waited += 100)
@@ -210,7 +210,7 @@ void ShadNetClient::ConnectThread() {
 
     const u64 id = m_pkt_counter.fetch_add(1);
     if (!SendAll(BuildPacket(CommandType::Login, id, MakeProtoPayload(req)))) {
-        LOG_ERROR(ShadNet, "ShadNet: Failed to send Login packet");
+        LOG_ERROR(ShadNet, "online service: Failed to send Login packet");
         m_state = ShadNetState::FailureOther;
         return;
     }
@@ -218,7 +218,7 @@ void ShadNetClient::ConnectThread() {
 }
 
 void ShadNetClient::ReaderThread() {
-    Common::SetCurrentThreadName("ShadNet:Reader");
+    Common::SetCurrentThreadName("InfamousSecondSon:OnlineReader");
     while (!m_terminate) {
         u8 hdr[SHAD_HEADER_SIZE];
         if (!RecvN(hdr, SHAD_HEADER_SIZE)) {
@@ -260,7 +260,7 @@ void ShadNetClient::ReaderThread() {
 }
 
 void ShadNetClient::WriterThread() {
-    Common::SetCurrentThreadName("ShadNet:Writer");
+    Common::SetCurrentThreadName("InfamousSecondSon:OnlineWriter");
     while (!m_terminate) {
         std::unique_lock lock(m_mutex_send_queue);
         m_cv_send_queue.wait(lock, [&] { return m_terminate.load() || !m_send_queue.empty(); });
@@ -549,18 +549,7 @@ static std::vector<u8> MakeComIdPayload(const std::string& com_id, const std::st
 }
 
 std::string ShadNetClient::BuildVersionString() {
-    const std::string remote_url(Common::g_scm_remote_url);
-    const std::string remote_host = Common::GetRemoteNameFromLink();
-    const bool official = (remote_host == "shadps4-emu" || remote_url.empty());
-
-    if (Common::g_is_release) {
-        return official ? fmt::format("shadPS4 v{}", Common::g_version)
-                        : fmt::format("shadPS4 {}/v{}", remote_host, Common::g_version);
-    }
-    return official ? fmt::format("shadPS4 v{} {} {}", Common::g_version, Common::g_scm_branch,
-                                  Common::g_scm_desc)
-                    : fmt::format("shadPS4 v{} {}/{} {}", Common::g_version, remote_host,
-                                  Common::g_scm_branch, Common::g_scm_desc);
+    return fmt::format("InfamousSecondSon v{}", Common::g_version);
 }
 
 u64 ShadNetClient::ReportClientVersion() {

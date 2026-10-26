@@ -74,7 +74,7 @@ u64 DirectorySize(const std::filesystem::path& path) {
 } // namespace
 
 void ProcessIO(const std::stop_token& stoken) {
-    Common::SetCurrentThreadName("shadPS4:PipelineCacheIO");
+    Common::SetCurrentThreadName("InfamousSecondSon:PipelineCacheIO");
 
     while (!stoken.stop_requested()) {
         {

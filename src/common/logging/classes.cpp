@@ -214,7 +214,7 @@ std::string_view NameOf(Class log_class) {
     case Class::Render_Recompiler:
         return "Render.Recompiler";
     case Class::ShadNet:
-        return "ShadNet";
+        return "online service";
     case Class::ImGui:
         return "ImGui";
     case Class::Loader:

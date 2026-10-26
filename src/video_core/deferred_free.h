@@ -69,7 +69,7 @@ private:
     }
 
     void Run(std::stop_token token) {
-        Common::SetCurrentThreadName("shadPS4:DeferredFree");
+        Common::SetCurrentThreadName("InfamousSecondSon:DeferredFree");
         std::unique_lock lock{mutex};
         while (!token.stop_requested()) {
             work_cv.wait(lock, token, [this] { return !queue.empty(); });

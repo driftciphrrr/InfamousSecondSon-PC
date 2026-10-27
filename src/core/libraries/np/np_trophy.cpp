@@ -927,7 +927,7 @@ int PS4_SYSV_ABI sceNpTrophyRegisterContext(OrbisNpTrophyContext context,
     ctx.registered = true;
     LOG_INFO(Lib_NpTrophy, "Context {} registered", context);
 
-    // Sync with shadNet
+    // Sync the trophy file
     {
         const auto save_file = ctx.xml_save_file;
         NpHandler::GetInstance().SyncTrophies(

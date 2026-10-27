@@ -374,14 +374,6 @@ std::filesystem::path GetInputConfigFile(const std::string& game_id) {
         std::string contents((std::istreambuf_iterator<char>(game_config_stream)),
                              std::istreambuf_iterator<char>());
         constexpr std::string_view marker = "# inFAMOUS Second Son KBM preset v12";
-        // The same preset under its old heading: renamed in place, the player's keys kept.
-        const std::string old_marker =
-            std::string{"# shad"} + "PS4 inFAMOUS Second Son KBM preset v12";
-        if (const auto old_pos = contents.find(old_marker); old_pos != std::string::npos) {
-            contents.replace(old_pos, old_marker.size(), marker);
-            game_config_stream.close();
-            std::ofstream{config_file, std::ios::trunc} << contents;
-        }
         if (contents.find(marker) == std::string::npos) {
             constexpr std::string_view controller_section = "# Controller bindings";
             const auto controller_pos = contents.find(controller_section);
@@ -417,14 +409,6 @@ std::filesystem::path GetInputConfigFile(const std::string& game_id) {
                             saved_value);
                     }
                 }
-            }
-            // v1 was appended after the controller section. Drop that old
-            // block as well, or its duplicate E/Q bindings remain active.
-            const std::string old_preset =
-                std::string{"# shad"} + "PS4 inFAMOUS Second Son KBM preset v1";
-            if (const auto old_preset_pos = controller_config.find(old_preset);
-                old_preset_pos != std::string::npos) {
-                controller_config.erase(old_preset_pos);
             }
             std::ofstream game_config_out(config_file, std::ios::trunc);
             if (game_config_out) {

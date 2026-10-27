@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Adapted from axylpup's shadPS4 fork (src/render/vulkan/vk_dlss_upscale.cpp,
-// GPL-2.0-or-later).
+// Adapted from axylpup's inFAMOUS Second Son build (GPL-2.0-or-later).
 
 #include <algorithm>
 #include <array>

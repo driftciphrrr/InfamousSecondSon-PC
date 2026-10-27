@@ -165,7 +165,7 @@ separate project.
 ### 2. Native graphics spike
 
 - Visually verify the existing standalone Windows Direct3D diagnostic scene.
-- Add camera/input and asset streaming independently of shadPS4.
+- Add camera/input and asset streaming independently of the PS4 engine.
 - Load one documented local resource type before attempting a full world.
 
 ### 3. Game systems
@@ -202,4 +202,4 @@ The renderer bootstrap is generic scaffolding, not evidence of a port. Do not
 represent it as game rendering until we can parse a real world resource and
 identify the engine-facing data it contains. The next useful deliverable is a
 local-only format map, followed by a native asset viewer—not a launcher that
-still invokes shadPS4.
+still invokes the PS4 engine.

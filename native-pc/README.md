@@ -1,7 +1,7 @@
 # inFAMOUS Second Son: reverse-engineering research
 
 This directory is a separate reverse-engineering research effort. It does not
-change or depend on the shadPS4 emulator, and it does not use code from the
+change or depend on the PS4 emulator, and it does not use code from the
 unreleased video project.
 
 ## First milestone
@@ -168,7 +168,7 @@ choose; do not commit exported geometry), `tools/survey_xpps_meshes.py`
 `runtime` is a separate Win32/Direct3D 11 program with an original rotating
 colored-cube scene. It establishes device, swap-chain, render-target, depth,
 shader, and frame-loop code for future work. It loads no game content and does
-not invoke shadPS4, so it is strictly a renderer bootstrap, not a playable
+not invoke the PS4 engine, so it is strictly a renderer bootstrap, not a playable
 representation of the game.
 
 Build `runtime\infamous_native_runtime.vcxproj` in Visual Studio with the

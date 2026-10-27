@@ -54,10 +54,6 @@
 	path = externals/ext-boost
 	url = https://github.com/shadps4-emu/ext-boost.git
 	shallow = true
-[submodule "externals/date"]
-	path = externals/date
-	url = https://github.com/HowardHinnant/date.git
-	shallow = true
 [submodule "externals/ffmpeg-core"]
 	path = externals/ffmpeg-core
 	url = https://github.com/shadps4-emu/ext-ffmpeg-core.git
@@ -70,10 +66,6 @@
 	path = externals/pugixml
 	url = https://github.com/zeux/pugixml.git
 	shallow = true
-[submodule "externals/discord-rpc"]
-	path = externals/discord-rpc
-	url = https://github.com/shadps4-emu/ext-discord-rpc.git
-	shallow = true
 [submodule "externals/LibAtrac9"]
 	path = externals/LibAtrac9
 	url = https://github.com/shadps4-emu/ext-LibAtrac9.git
@@ -82,9 +74,6 @@
 	path = externals/libpng
 	url = https://github.com/pnggroup/libpng
 	shallow = true
-[submodule "externals/epoll-shim"]
-	path = externals/epoll-shim
-	url = https://github.com/jiixyj/epoll-shim.git
 [submodule "externals/hwinfo"]
 	path = externals/hwinfo
 	url = https://github.com/shadps4-emu/ext-hwinfo
@@ -128,9 +117,6 @@
 	path = externals/minimp3
 	url = https://github.com/lieff/minimp3
 	shallow = true
-[submodule "externals/ImGuiFileDialog"]
-	path = externals/ImGuiFileDialog
-	url = https://github.com/shadexternals/ImGuiFileDialog.git
 [submodule "externals/spdlog"]
 	path = externals/spdlog
 	url = https://github.com/gabime/spdlog.git
@@ -142,17 +128,10 @@
 [submodule "externals/miniupnp"]
 	path = externals/miniupnp
 	url = https://github.com/miniupnp/miniupnp.git
-[submodule "externals/mesa-kosmickrisp"]
-	path = externals/mesa-kosmickrisp
-	url = https://github.com/shadexternals/mesa-kosmickrisp
-	shallow = true
 [submodule "externals/vulkan-loader"]
 	path = externals/vulkan-loader
 	url = https://github.com/KhronosGroup/Vulkan-Loader
 	shallow = true
-[submodule "externals/protobuf"]
-	path = externals/protobuf
-	url = https://github.com/shadexternals/protobuf.git
 [submodule "externals/zstd"]
 	path = externals/zstd
 	url = https://github.com/shadexternals/zstd.git

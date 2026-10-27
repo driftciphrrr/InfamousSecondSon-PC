@@ -87,88 +87,24 @@ static std::optional<std::filesystem::path> GetBundleParentDirectory() {
 }
 #endif
 
-#ifdef _WIN32
-/// The app keeps its data apart from a shadPS4 install. On its first start it copies over what
-/// the game had there, its saves, settings, controls and shader cache, so play carries on where
-/// it was. Copied, not moved, so shadPS4 keeps working as before. Runs before logging is set up,
-/// so failures are only skipped.
-static void CopyGameDataFromShadPS4(const fs::path& from, const fs::path& to) {
-    constexpr auto GameId = "CUSA00004";
-    std::error_code ec;
-    if (!fs::is_directory(from, ec)) {
-        return;
-    }
-    const auto copy = [&](const fs::path& relative) {
-        const auto source = from / relative;
-        if (!fs::exists(source, ec)) {
-            return;
-        }
-        fs::create_directories((to / relative).parent_path(), ec);
-        fs::copy(source, to / relative,
-                 fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
-    };
-    for (const char* file : {"config.json", "users.json", "keys.json", "play_time.txt"}) {
-        copy(file);
-    }
-    // shadPS4's settings may name its own home folder for the saves. Left empty, the app keeps
-    // them in its own home folder, where they are copied below.
-    if (std::ifstream config_in{to / "config.json"}) {
-        std::stringstream contents;
-        contents << config_in.rdbuf();
-        config_in.close();
-        static const std::regex home_dir{R"("home_dir"\s*:\s*"[^"]*")"};
-        std::ofstream{to / "config.json", std::ios::trunc}
-            << std::regex_replace(contents.str(), home_dir, R"("home_dir": "")");
-    }
-    copy(fs::path{CUSTOM_CONFIGS} / (std::string{GameId} + ".json"));
-    copy("input_config");
-    copy(fs::path{CACHE_DIR} / GameId);
-    copy(PATCHES_DIR);
-    copy(CHEATS_DIR);
-    // Per user: controls and trophies, and the game's saves but not other games'.
-    for (const auto& user : fs::directory_iterator(from / HOME_DIR, ec)) {
-        const auto user_dir = fs::path{HOME_DIR} / user.path().filename();
-        copy(user_dir / "inputs");
-        copy(user_dir / "trophy");
-        copy(user_dir / "savedata" / GameId);
-        copy(user_dir / "savedata" / ".data_transfer.complete");
-    }
-}
-#endif
-
 static auto UserPaths = [] {
     // Try the portable user directory first.
     auto user_dir = std::filesystem::current_path() / PORTABLE_DIR;
     if (!std::filesystem::exists(user_dir)) {
         // If it doesn't exist, use the standard path for the platform instead.
         // NOTE: On Windows we currently just create the portable directory instead.
-#ifdef __APPLE__
-        user_dir =
-            std::filesystem::path(getenv("HOME")) / "Library" / "Application Support" / "shadPS4";
-#elif defined(__linux__)
-        const char* xdg_data_home = getenv("XDG_DATA_HOME");
-        if (xdg_data_home != nullptr && strlen(xdg_data_home) > 0) {
-            user_dir = std::filesystem::path(xdg_data_home) / "shadPS4";
-        } else {
-            user_dir = std::filesystem::path(getenv("HOME")) / ".local" / "share" / "shadPS4";
-        }
-#elif _WIN32
+#ifdef _WIN32
         TCHAR appdata[MAX_PATH] = {0};
         SHGetFolderPath(NULL, CSIDL_APPDATA, NULL, 0, appdata);
         user_dir = std::filesystem::path(appdata) / APP_DIR;
-        if (!std::filesystem::exists(user_dir)) {
-            // The emulator folder this app grew from; spelt in parts so its name stays out of the exe.
-            CopyGameDataFromShadPS4(std::filesystem::path(appdata) / (std::string{"shad"} + "PS4"),
-                                    user_dir);
-        }
 #endif
     }
 
     std::unordered_map<PathType, fs::path> paths;
 
-    const auto create_path = [&](PathType shad_path, const fs::path& new_path) {
+    const auto create_path = [&](PathType path_type, const fs::path& new_path) {
         std::filesystem::create_directory(new_path);
-        paths.insert_or_assign(shad_path, new_path);
+        paths.insert_or_assign(path_type, new_path);
     };
 
     create_path(PathType::UserDir, user_dir);
@@ -236,22 +172,22 @@ std::string PathToUTF8String(const std::filesystem::path& path) {
     return std::string{u8_string.begin(), u8_string.end()};
 }
 
-const fs::path& GetUserPath(PathType shad_path) {
-    return UserPaths.at(shad_path);
+const fs::path& GetUserPath(PathType path_type) {
+    return UserPaths.at(path_type);
 }
 
-std::string GetUserPathString(PathType shad_path) {
-    return PathToUTF8String(GetUserPath(shad_path));
+std::string GetUserPathString(PathType path_type) {
+    return PathToUTF8String(GetUserPath(path_type));
 }
 
-void SetUserPath(PathType shad_path, const fs::path& new_path) {
+void SetUserPath(PathType path_type, const fs::path& new_path) {
     if (!std::filesystem::is_directory(new_path)) {
         LOG_ERROR(Common_Filesystem, "Filesystem object at new_path={} is not a directory",
                   PathToUTF8String(new_path));
         return;
     }
 
-    UserPaths.insert_or_assign(shad_path, new_path);
+    UserPaths.insert_or_assign(path_type, new_path);
 }
 
 std::optional<fs::path> FindGameByID(const fs::path& dir, const std::string& game_id,

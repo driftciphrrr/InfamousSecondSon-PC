@@ -873,7 +873,7 @@ bool PipelineCache::FinishGraphicsKey(bool db_enabled, bool skip_cb_binding) {
         // their alpha blend is whatever the game set for a channel it never wrote. The layer's
         // alpha must be coverage, consistent with the colour equation: ONE_MINUS_SRC_ALPHA ->
         // A = As + Ad (1 - As); ONE (additive) -> A unchanged; ZERO -> A = As. Draws that read the
-        // destination colour stay as they were. From axylpup's shadPS4 fork.
+        // destination colour stay as they were. From axylpup's inFAMOUS Second Son build.
         if (cb == 0 && key.blend_controls[0].enable && Dlss::UpscaleWanted() &&
             col_buf.Address() == Dlss::g_hud_layer_addr.load(std::memory_order_relaxed) &&
             !(key.write_masks[0] & vk::ColorComponentFlagBits::eA)) {

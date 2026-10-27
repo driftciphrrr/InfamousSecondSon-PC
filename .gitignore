@@ -402,11 +402,8 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
-/shadPS4/game/*
-/shadPS4/psf.txt
 /tools/pkg extractor/game/*
 /tools/pkg extractor/*.pkg
-/shadPS4/shadps4.ini
 /emulator/eboot.bin
 /out/*
 /third-party/out/*
@@ -429,3 +426,4 @@ result
 /Build/
 /*.zip
 /ss/
+/native-pc/tools/obj-*/

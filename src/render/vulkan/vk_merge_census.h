@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // Which draws could be merged with the draw before into one GPU command, and what it would take.
-// Draw merging is how axylpup's inFAMOUS Second Son build (github.com/axylpup/shadPS4, "native
+// Draw merging is how axylpup's inFAMOUS Second Son build ("native
 // passes") draws most of a frame with a few multi-draws; before building it here, this tells
 // whether this game's runs of draws differ only in buffer offsets (which an indirect multi-draw or
 // device generated commands can carry per draw) or in buffers and textures themselves (which

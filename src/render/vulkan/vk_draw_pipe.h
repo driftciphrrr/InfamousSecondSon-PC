@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // Two-stage draw pipeline, adapted from bbport's (github.com/Mrsuss60/bloodborne_pc_windows_port,
-// gpu/shadps4/render/vulkan/vk_draw_pipe.h, GPL-2.0-or-later).
+// GPL-2.0-or-later).
 //
 // The GPU command thread (stage A) decodes the guest's command buffers and keeps the register
 // file. A direct draw or dispatch becomes a packet in this ring: the register blocks written

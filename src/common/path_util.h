@@ -10,7 +10,7 @@
 namespace Common::FS {
 
 enum class PathType {
-    UserDir,          // Where shadPS4 stores its data.
+    UserDir,          // Where the app stores its data.
     LogDir,           // Where log files are stored.
     ScreenshotsDir,   // Where screenshots are stored.
     ShaderDir,        // Where shaders are stored.
@@ -58,7 +58,7 @@ constexpr auto CUSTOM_MODULES_DIR = "custom_modules";
 constexpr auto LICENSES_DIR = "licenses";
 
 // Filenames
-constexpr auto LOG_FILE = "shad_log.txt";
+constexpr auto LOG_FILE = "infamous_log.txt";
 
 /**
  * Validates a given path.

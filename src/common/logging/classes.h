@@ -111,11 +111,11 @@ enum class Class {
     Lib_Font,                ///< The libSceFont implementation.
     Lib_FontFt,              ///< The libSceFontFt implementation.
     Frontend,                ///< Emulator UI
-    NpHandler,               ///< NpHandler shadNet manager
+    NpHandler,               ///< NpHandler the online service manager
     Render,                  ///< Video Core
     Render_Vulkan,           ///< Vulkan backend
     Render_Recompiler,       ///< Shader recompiler
-    ShadNet,                 ///< shadNet binary protocol client
+    Online,                  ///< Online services (offline stubs)
     ImGui,                   ///< ImGui
     Loader,                  ///< ROM loader
     Input,                   ///< Input emulation

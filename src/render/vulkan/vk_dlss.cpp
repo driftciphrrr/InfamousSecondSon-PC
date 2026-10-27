@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // DLAA through NVIDIA Streamline with DLLs loaded at run time (vk_dlss.h). Adapted from axylpup's
-// shadPS4 fork (src/render/vulkan/vk_dlss.cpp, GPL-2.0-or-later). Only the
+// inFAMOUS Second Son build (GPL-2.0-or-later). Only the
 // MIT-licensed Streamline headers are compiled in; the interposer is loaded after its NVIDIA
 // signature is checked, and everything else goes through it.
 

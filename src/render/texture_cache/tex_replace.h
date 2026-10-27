@@ -10,7 +10,7 @@ namespace Render {
 
 struct ImageInfo;
 
-/// Ported from axylpup's inFAMOUS Second Son build (github.com/axylpup/shadPS4, tex_replace).
+/// Ported from axylpup's inFAMOUS Second Son build (tex_replace).
 /// INFAMOUS_TEX_REPLACE=0 turns it off (settings.ini key_icons = false): pictures copied over parts of a game
 /// texture right after the emulator uploads it - e.g. keyboard / mouse icons over the PS4 button glyphs.
 /// Only the listed rectangles are replaced; the rest of the texture stays the game's own data.

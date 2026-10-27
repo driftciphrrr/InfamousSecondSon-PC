@@ -9,17 +9,17 @@
 #include "notifications_layer.h"
 
 CMRC_DECLARE(res);
-namespace shadNotifications {
+namespace Notifications {
 
 std::optional<NotificationsUI> current_notif;
 std::queue<NotificationInfo> notif_queue;
 std::mutex queueMtx;
 
-const std::map<shadNotifications::stockIcons, std::string> iconMap = {
-    {shadNotifications::stockIcons::shadPS4, "src/resources/infamous.png"},
-    {shadNotifications::stockIcons::Settings, "src/resources/big_picture/settings.png"},
-    {shadNotifications::stockIcons::Profiles, "src/resources/big_picture/profiles.png"},
-    {shadNotifications::stockIcons::Input, "src/resources/big_picture/controller.png"},
+const std::map<Notifications::stockIcons, std::string> iconMap = {
+    {Notifications::stockIcons::App, "src/resources/infamous.png"},
+    {Notifications::stockIcons::Settings, "src/resources/big_picture/settings.png"},
+    {Notifications::stockIcons::Profiles, "src/resources/big_picture/profiles.png"},
+    {Notifications::stockIcons::Input, "src/resources/big_picture/controller.png"},
 };
 
 NotificationsUI::NotificationsUI(NotificationInfo info) {
@@ -132,9 +132,9 @@ void QueueNotification(std::string message, float timer, position pos, stockIcon
     std::vector<u8> imgdata = std::vector<u8>(file.begin(), file.end());
 
     bool addBackground = false;
-    if (icon == shadNotifications::stockIcons::Input ||
-        icon == shadNotifications::stockIcons::Settings ||
-        icon == shadNotifications::stockIcons::Profiles) {
+    if (icon == Notifications::stockIcons::Input ||
+        icon == Notifications::stockIcons::Settings ||
+        icon == Notifications::stockIcons::Profiles) {
         addBackground = true;
     }
 
@@ -159,4 +159,4 @@ void QueueNotification(std::string message, float timer, position pos, std::vect
     }
 }
 
-} // namespace shadNotifications
+} // namespace Notifications

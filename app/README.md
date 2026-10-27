@@ -2,7 +2,7 @@
 
 A Windows build of *inFAMOUS Second Son* (CUSA00004 and CUSA00223). The game's own x86-64 code runs
 natively on the CPU; there is no CPU emulation. The PS4 system libraries the game calls are
-provided by the shadPS4 core, and the GPU command stream is turned into Vulkan.
+provided by the engine in `src/`, and the GPU command stream is turned into Vulkan.
 
 No game files are included. You need your own decrypted dump of either supported serial.
 
@@ -11,7 +11,7 @@ No game files are included. You need your own decrypted dump of either supported
 | Path | What it is |
 |---|---|
 | `app/` | The game app: entry point, settings, game folder lookup, Windows process setup, icon and version resource. |
-| `src/` | The engine: the shadPS4 core (loader, HLE system libraries, shader recompiler, Vulkan video core), built as the `infamous_engine` object library. |
+| `src/` | The engine (loader, HLE system libraries, shader recompiler, Vulkan video core), built as the `infamous_engine` object library. |
 | `build.bat` | Builds `InfamousSecondSon.exe`. |
 
 The app links the engine in; there is no separate emulator executable.
@@ -62,7 +62,7 @@ Under `[Advanced]`, these can be added:
 | `controller_speaker_volume` | Percent (default `25`) for sounds a PS4 plays on the controller's own speaker (ringtone, spray-can rattle) |
 
 The 1:1 mouse aim, the button icon texture and the save dialog and controller fixes come from
-axylpup's inFAMOUS Second Son build (github.com/axylpup/shadPS4, GPL-2.0-or-later).
+axylpup's inFAMOUS Second Son build (GPL-2.0-or-later).
 
 ## Smoothness
 
@@ -92,4 +92,5 @@ Each of these can be turned off for testing with an environment variable set to 
 
 ## License
 
-GPL-2.0-or-later, as the shadPS4 core it is built on.
+GPL-2.0-or-later (see LICENSE). The copyright lines at the top of each source file name its
+authors.

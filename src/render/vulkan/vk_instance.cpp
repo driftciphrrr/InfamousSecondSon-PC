@@ -922,7 +922,6 @@ bool Instance::CreateDevice() {
                           vk::TimeDomainEXT::eClockMonotonicRaw) != time_domains.cend();
 #else
             // Tracy limitation means only Windows and Linux can use host time domain.
-            // https://github.com/shadps4-emu/tracy/blob/c6d779d78508514102fbe1b8eb28bda10d95bb2a/public/tracy/TracyVulkan.hpp#L384-L389
             const bool has_host_time_domain = false;
 #endif
             if (has_host_time_domain) {

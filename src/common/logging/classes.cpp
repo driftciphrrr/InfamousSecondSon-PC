@@ -213,7 +213,7 @@ std::string_view NameOf(Class log_class) {
         return "Render.Vulkan";
     case Class::Render_Recompiler:
         return "Render.Recompiler";
-    case Class::ShadNet:
+    case Class::Online:
         return "online service";
     case Class::ImGui:
         return "ImGui";

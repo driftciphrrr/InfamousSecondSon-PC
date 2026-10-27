@@ -5,7 +5,7 @@
 
 #include "common/types.h"
 
-// Ported from axylpup's inFAMOUS Second Son build (github.com/axylpup/shadPS4, core/mouse_aim).
+// Ported from axylpup's inFAMOUS Second Son build (core/mouse_aim).
 // INFAMOUS_MOUSE_AIM=0 turns it off (settings.ini mouse_aim = false; default on): true 1:1 mouse aim.
 // The gameplay camera update (eboot 0x14ddd0) turns the right stick into pan / tilt speeds and
 // stores the integrated angles at camera+0x330 (one store, eboot 0x14ebce; the next frame starts

@@ -244,18 +244,6 @@ endif()
 set(HWINFO_STATIC ON)
 add_subdirectory(hwinfo)
 
-if (APPLE OR ${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD")
-    # date
-    if (NOT TARGET date::date-tz)
-        option(BUILD_TZ_LIB "" ON)
-        option(USE_SYSTEM_TZ_DB "" ON)
-        add_subdirectory(date)
-    endif()
-    if (NOT TARGET epoll-shim)
-        add_subdirectory(epoll-shim)
-    endif()
-endif()
-
 #windows only
 if (WIN32)
 add_subdirectory(ext-wepoll)
@@ -295,12 +283,6 @@ endif()
 # minimp3
 add_library(minimp3 INTERFACE)
 target_include_directories(minimp3 INTERFACE minimp3)
-
-# ImGuiFileDialog
-add_library(ImGuiFileDialog ImGuiFileDialog/ImGuiFileDialog.cpp)
-target_compile_definitions(ImGuiFileDialog PRIVATE USE_STD_FILESYSTEM)
-target_include_directories(ImGuiFileDialog INTERFACE ImGuiFileDialog/)
-target_link_libraries(ImGuiFileDialog PRIVATE Dear_ImGui)
 
 #openal
 if (NOT TARGET OpenAL::OpenAL)
@@ -365,16 +347,6 @@ if (DEFINED SSL_DEPENDENCIES)
     message(STATUS "cpp-httplib: SSL support enabled (TLS connections)")
 else()
     message(STATUS "cpp-httplib: OpenSSL/LibreSSL not available — libSceHttp HTTPS will fall back to mock at runtime.")
-endif()
-
-# macOS Vulkan driver
-if (APPLE AND NOT ENABLE_SYSTEM_VULKAN AND NOT ENABLE_TESTS)
-    add_subdirectory(vulkan-loader)
-    set(VULKAN_LOADER_PATH "${CMAKE_CURRENT_BINARY_DIR}/vulkan-loader/loader/libvulkan.dylib" PARENT_SCOPE)
-
-    add_subdirectory(mesa-kosmickrisp)
-    set(VULKAN_DRIVER_PATH "${CMAKE_CURRENT_BINARY_DIR}/mesa-kosmickrisp/outputs/libvulkan_kosmickrisp.dylib" PARENT_SCOPE)
-    set(VULKAN_ICD_PATH "${CMAKE_CURRENT_BINARY_DIR}/mesa-kosmickrisp/outputs/kosmickrisp_mesa_icd.json" PARENT_SCOPE)
 endif()
 
 # abseil (texture cache hash maps)

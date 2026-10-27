@@ -503,7 +503,6 @@ bool EmulatorSettingsImpl::TransferSettings() {
         setFromToml(s.dev_kit_mode, general, "isDevKit");
         setFromToml(s.trophy_popup_disabled, general, "isTrophyPopupDisabled");
         setFromToml(s.trophy_notification_duration, general, "trophyNotificationDuration");
-        setFromToml(s.discord_rpc_enabled, general, "enableDiscordRPC");
         setFromToml(s.show_splash, general, "showSplash");
         setFromToml(s.trophy_notification_side, general, "sideTrophy");
         setFromToml(s.connected_to_network, general, "isConnectedToNetwork");

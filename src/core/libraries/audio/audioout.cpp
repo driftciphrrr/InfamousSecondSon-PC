@@ -149,7 +149,7 @@ static int AllocatePort(OrbisAudioOutPort type) {
 /// Sounds the game sends to the controller's own speaker (the phone ringtone, the spray-can rattle,
 /// draining a power source) are made for that tiny speaker and play far too loud through the PC's.
 /// INFAMOUS_PADSPK_VOLUME (settings.ini controller_speaker_volume, percent, default 25) scales that
-/// port's volume (found by axylpup, github.com/axylpup/shadPS4).
+/// port's volume (found by axylpup).
 static std::array<int, 8> PortVolumes(const PortOut& port) {
     static const int percent = [] {
         const char* v = std::getenv("INFAMOUS_PADSPK_VOLUME");

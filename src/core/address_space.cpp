@@ -48,7 +48,7 @@ constexpr VAddr SYSTEM_RESERVED_MAX = 0xFFFFFFFFFULL;
 constexpr VAddr USER_MIN = 0x1000000000ULL;
 #endif
 #if defined(__linux__)
-// Linux maps the shadPS4 executable around here, so limit the user maximum
+// Linux maps the executable around here, so limit the user maximum
 constexpr VAddr USER_MAX = 0x54FFFFFFFFFFULL;
 #elif defined(__FreeBSD__)
 // FreeBSD address space is extremely volatile, keep this lower for safety.
@@ -109,7 +109,7 @@ struct MemoryRegion {
 };
 
 // DLSS: address space held for NVIDIA's driver below 1 TB (see Impl()). Adapted from axylpup's
-// shadPS4 fork (src/core/address_space.cpp). INFAMOUS_DLSS_VA_HOLE_GB sets its size (default
+// inFAMOUS Second Son build. INFAMOUS_DLSS_VA_HOLE_GB sets its size (default
 // 128, 0 = none); none when DLSS is off.
 static std::atomic<void*> g_driver_va_hole{nullptr};
 

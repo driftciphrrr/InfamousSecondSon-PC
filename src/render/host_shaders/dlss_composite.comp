@@ -7,7 +7,7 @@
 // the DLSS output. The HUD draws blend premultiplied (ONE / ONE_MINUS_SRC_ALPHA) onto a target
 // cleared to zero, so rgb = HUD colour and a = coverage, in the sRGB-encoded space the game
 // blends in; decoded at the end, as the post pass expects what sampling the display buffer gives.
-// Adapted from axylpup's shadPS4 fork (src/render/host_shaders/dlss_composite.comp).
+// Adapted from axylpup's inFAMOUS Second Son build.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 

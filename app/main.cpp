@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// inFAMOUS Second Son for PC. The game's own x86-64 code runs natively on the shadPS4 core
+// inFAMOUS Second Son for PC. The game's own x86-64 code runs natively on the engine
 // (src/), which provides the PS4 system libraries and turns the GPU's commands into Vulkan. This
 // app is what the player starts: it finds the game, sets the process up like a native game, and
 // puts its own settings over the core's.

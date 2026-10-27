@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // DLSS upscaling (settings.ini dlss = quality ... ultra_performance; vk_dlss.h). Adapted from
-// axylpup's shadPS4 fork (src/render/vulkan/vk_dlss_upscale.h, GPL-2.0-or-later).
+// axylpup's inFAMOUS Second Son build (GPL-2.0-or-later).
 //
 // The game renders smaller than the window (a render resolution patch made at start,
 // common/memory_patcher.cpp); DLSS writes the window size into an image of ours instead of the

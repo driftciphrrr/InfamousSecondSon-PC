@@ -473,7 +473,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     LOG_INFO(Config, "General isNeo: {}", EmulatorSettings.IsNeo());
     LOG_INFO(Config, "General isDevKit: {}", EmulatorSettings.IsDevKit());
     LOG_INFO(Config, "General isConnectedToNetwork: {}", EmulatorSettings.IsConnectedToNetwork());
-    LOG_INFO(Config, "General isonline serviceEnabled: {}", EmulatorSettings.IsShadNetEnabled());
+    LOG_INFO(Config, "General isonline serviceEnabled: {}", EmulatorSettings.IsOnlineEnabled());
 #ifdef _WIN32
     LOG_INFO(Config, "General isRedZonePatchingEnabled: {}",
              EmulatorSettings.IsRedZonePatchingEnabled());

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // DLSS (DLAA) in place of inFAMOUS Second Son's own temporal anti-aliasing, through NVIDIA
-// Streamline. Adapted from axylpup's shadPS4 fork (github.com/axylpup/shadPS4, branch
-// second-son-v1.0.2, src/render/vulkan/vk_dlss.h, GPL-2.0-or-later).
+// Streamline. Adapted from axylpup's inFAMOUS Second Son build
+// (v1.0.2, GPL-2.0-or-later).
 //
 // The game's SMAA T2x temporal resolve (pixel shader 0xa6d23116) reads what DLSS needs: the
 // tonemapped frame before anti-aliasing, motion vectors and depth, all at fixed guest addresses,

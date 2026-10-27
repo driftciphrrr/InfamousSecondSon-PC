@@ -189,13 +189,12 @@ struct GeneralSettings {
     Setting<bool> dev_kit_mode{false};
     Setting<int> extra_dmem_in_mbytes{0};
     Setting<int> extra_fmem_in_mbytes{0};
-    Setting<bool> shad_net_enabled{false};
+    Setting<bool> online_enabled{false};
     Setting<bool> trophy_popup_disabled{false};
     Setting<double> trophy_notification_duration{6.0};
     Setting<std::string> trophy_notification_side{"right"};
     Setting<bool> show_splash{false};
     Setting<bool> connected_to_network{false};
-    Setting<bool> discord_rpc_enabled{false};
     Setting<bool> show_fps_counter{false};
     Setting<int> console_language{1};
     Setting<int> big_picture_scale{1000};
@@ -214,7 +213,7 @@ struct GeneralSettings {
                                            &GeneralSettings::extra_dmem_in_mbytes),
             make_override<GeneralSettings>("extra_fmem_in_mbytes",
                                            &GeneralSettings::extra_fmem_in_mbytes),
-            make_override<GeneralSettings>("shad_net_enabled", &GeneralSettings::shad_net_enabled),
+            make_override<GeneralSettings>("online_enabled", &GeneralSettings::online_enabled),
             make_override<GeneralSettings>("trophy_popup_disabled",
                                            &GeneralSettings::trophy_popup_disabled),
             make_override<GeneralSettings>("trophy_notification_duration",
@@ -233,10 +232,10 @@ struct GeneralSettings {
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(GeneralSettings, install_dirs, addon_install_dir, home_dir,
                                    sys_modules_dir, font_dir, volume_slider, neo_mode, dev_kit_mode,
-                                   extra_dmem_in_mbytes, extra_fmem_in_mbytes, shad_net_enabled,
+                                   extra_dmem_in_mbytes, extra_fmem_in_mbytes, online_enabled,
                                    trophy_popup_disabled, trophy_notification_duration, show_splash,
                                    trophy_notification_side, connected_to_network,
-                                   discord_rpc_enabled, show_fps_counter, console_language,
+                                   show_fps_counter, console_language,
                                    big_picture_scale, big_picture_folder_depth, signaling_info,
                                    enable_upnp,
                                    redzone_patches)
@@ -560,9 +559,9 @@ private:
     VulkanSettings m_vulkan{};
     ConfigMode m_configMode{ConfigMode::Default};
 
-    // Runtime-only override: when true, IsShadNetEnabled() reports false for the
+    // Runtime-only override: when true, IsOnlineEnabled() reports false for the
     // rest of this run regardless of the persisted setting
-    std::atomic<bool> m_shadnet_session_disabled{false};
+    std::atomic<bool> m_online_session_disabled{false};
 
     static std::shared_ptr<EmulatorSettingsImpl> s_instance;
     static std::mutex s_mutex;
@@ -645,28 +644,27 @@ public:
     SETTING_FORWARD_BOOL(m_general, DevKit, dev_kit_mode)
     SETTING_FORWARD(m_general, ExtraDmemInMBytes, extra_dmem_in_mbytes)
     SETTING_FORWARD(m_general, ExtraFmemInMBytes, extra_fmem_in_mbytes)
-    bool IsShadNetEnabled() const {
-        return m_general.shad_net_enabled.get(m_configMode) &&
-               !m_shadnet_session_disabled.load(std::memory_order_relaxed);
+    bool IsOnlineEnabled() const {
+        return m_general.online_enabled.get(m_configMode) &&
+               !m_online_session_disabled.load(std::memory_order_relaxed);
     }
-    void SetShadNetEnabled(bool v, bool specific = false) {
-        m_general.shad_net_enabled.set(v, specific);
+    void SetOnlineEnabled(bool v, bool specific = false) {
+        m_general.online_enabled.set(v, specific);
     }
-    bool IsShadNetEnabledSetting() const {
-        return m_general.shad_net_enabled.get(m_configMode);
+    bool IsOnlineEnabledSetting() const {
+        return m_general.online_enabled.get(m_configMode);
     }
-    void SetShadNetSessionDisabled(bool v) {
-        m_shadnet_session_disabled.store(v, std::memory_order_relaxed);
+    void SetOnlineSessionDisabled(bool v) {
+        m_online_session_disabled.store(v, std::memory_order_relaxed);
     }
-    bool IsShadNetSessionDisabled() const {
-        return m_shadnet_session_disabled.load(std::memory_order_relaxed);
+    bool IsOnlineSessionDisabled() const {
+        return m_online_session_disabled.load(std::memory_order_relaxed);
     }
     SETTING_FORWARD_BOOL(m_general, TrophyPopupDisabled, trophy_popup_disabled)
     SETTING_FORWARD(m_general, TrophyNotificationDuration, trophy_notification_duration)
     SETTING_FORWARD(m_general, TrophyNotificationSide, trophy_notification_side)
     SETTING_FORWARD_BOOL(m_general, ShowSplash, show_splash)
     SETTING_FORWARD_BOOL(m_general, ConnectedToNetwork, connected_to_network)
-    SETTING_FORWARD_BOOL(m_general, DiscordRPCEnabled, discord_rpc_enabled)
     SETTING_FORWARD_BOOL(m_general, ShowFpsCounter, show_fps_counter)
     SETTING_FORWARD(m_general, ConsoleLanguage, console_language)
     SETTING_FORWARD(m_general, BigPictureScale, big_picture_scale)

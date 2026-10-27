@@ -15,9 +15,9 @@ void assert_fail_impl();
 [[noreturn]] void unreachable_impl();
 
 #ifdef _MSC_VER
-#define SHAD_NO_INLINE __declspec(noinline)
+#define APP_NO_INLINE __declspec(noinline)
 #else
-#define SHAD_NO_INLINE __attribute__((cold, noinline))
+#define APP_NO_INLINE __attribute__((cold, noinline))
 #endif
 
 namespace Common {
@@ -37,7 +37,7 @@ struct AssertFailure {
 namespace Common::Detail {
 
 template <typename... Args>
-SHAD_NO_INLINE void AssertFail(const char* file, int line, const char* func,
+APP_NO_INLINE void AssertFail(const char* file, int line, const char* func,
                                fmt::format_string<Args...> format, Args... args) {
     if (Common::AssertThrows()) {
         throw Common::AssertFailure{file, line};
@@ -48,7 +48,7 @@ SHAD_NO_INLINE void AssertFail(const char* file, int line, const char* func,
 }
 
 template <typename... Args>
-[[noreturn]] SHAD_NO_INLINE void UnreachableFail(const char* file, int line, const char* func,
+[[noreturn]] APP_NO_INLINE void UnreachableFail(const char* file, int line, const char* func,
                                                  fmt::format_string<Args...> format, Args... args) {
     if (Common::AssertThrows()) {
         throw Common::AssertFailure{file, line};
@@ -63,7 +63,7 @@ template <typename... Args>
 #define ASSERT(_a_)                                                                                \
     do {                                                                                           \
         if (!(_a_)) [[unlikely]] {                                                                 \
-            [&, shad_func_ = __func__]() SHAD_NO_INLINE {                                          \
+            [&, assert_func_ = __func__]() APP_NO_INLINE {                                          \
                 Common::Detail::AssertFail(__FILE__, __LINE__, __func__, "Assertion Failed!\n");   \
             }();                                                                                   \
         }                                                                                          \

@@ -7,11 +7,6 @@ cmake_minimum_required(VERSION 3.24)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 
-if(APPLE)
-    list(APPEND ADDITIONAL_LANGUAGES OBJC)
-    # Minimum OS version for KosmicKrisp
-    set(CMAKE_OSX_DEPLOYMENT_TARGET 26.0 CACHE STRING "")
-endif()
 
 if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
@@ -36,7 +31,6 @@ endif()
 include(CMakeDependentOption)
 cmake_dependent_option(ENABLE_SYSTEM_VULKAN "Enable the system Vulkan driver" OFF APPLE OFF)
 
-option(ENABLE_UPDATER "Enables the options to updater" ON)
 option(ENABLE_SYSTEM_LIBRARIES "Enable building against system libraries" OFF)
 
 # First, determine whether to use CMAKE_OSX_ARCHITECTURES or CMAKE_SYSTEM_PROCESSOR.
@@ -236,11 +230,6 @@ configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/common/scm_rev.cpp.in" "${CMAKE_
 
 message("-- end git things, remote: ${GIT_REMOTE_NAME}, branch: ${GIT_BRANCH}, link: ${GIT_REMOTE_URL}")
 
-string(TOLOWER "${GIT_REMOTE_URL}" GIT_REMOTE_URL_LOWER)
-if(NOT (GIT_REMOTE_URL_LOWER MATCHES "shadps4-emu/shadps4" AND (GIT_BRANCH STREQUAL "main" OR "$ENV{GITHUB_REF}" MATCHES "refs/tags/")))
-    message(STATUS "not main, disabling auto update")
-    set(ENABLE_UPDATER OFF)
-endif()
 
 if (ENABLE_SYSTEM_LIBRARIES)
     list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -272,10 +261,6 @@ if (ENABLE_SYSTEM_LIBRARIES)
     find_package(Zydis 5.0.0 MODULE)
     find_package(pugixml 1.14 CONFIG)
     find_package(absl 20250512.1 CONFIG)
-    if (APPLE)
-        find_package(date 3.0.1 CONFIG)
-        find_package(epoll-shim 3.14 CONFIG)
-    endif()
     list(POP_BACK CMAKE_MODULE_PATH)
 endif()
 
@@ -1107,7 +1092,7 @@ set(EMULATOR src/emulator.cpp
 
 if(NOT ENABLE_TESTS)
 
-# The engine: the shadPS4 core the game runs on (loader, PS4 system libraries, shader recompiler,
+# The engine the game runs on (loader, PS4 system libraries, shader recompiler,
 # Vulkan video core), as object files. The app in app/ is the executable the player starts.
 add_library(infamous_engine OBJECT
     ${AUDIO_CORE}
@@ -1123,7 +1108,7 @@ add_library(infamous_engine OBJECT
 create_target_directory_groups(infamous_engine)
 
 target_link_libraries(infamous_engine PUBLIC spdlog::spdlog)
-target_link_libraries(infamous_engine PUBLIC magic_enum::magic_enum fmt::fmt toml11::toml11 tsl::robin_map xbyak::xbyak Tracy::TracyClient RenderDoc::API FFmpeg::ffmpeg Dear_ImGui ImGuiFileDialog gcn half::half ZLIB::ZLIB PNG::PNG minimp3)
+target_link_libraries(infamous_engine PUBLIC magic_enum::magic_enum fmt::fmt toml11::toml11 tsl::robin_map xbyak::xbyak Tracy::TracyClient RenderDoc::API FFmpeg::ffmpeg Dear_ImGui gcn half::half ZLIB::ZLIB PNG::PNG minimp3)
 target_link_libraries(infamous_engine PUBLIC Boost::headers GPUOpen::VulkanMemoryAllocator LibAtrac9 sirit Vulkan::Headers xxHash::xxhash Zydis::Zydis SDL3::SDL3 pugixml::pugixml)
 target_link_libraries(infamous_engine PUBLIC stb::headers lfreist-hwinfo::hwinfo nlohmann_json::nlohmann_json miniz::miniz fdk-aac CLI11::CLI11 OpenAL::OpenAL Cpp_Httplib miniupnpc::miniupnpc)
 target_link_libraries(infamous_engine PUBLIC Freetype::Freetype)

@@ -6,7 +6,7 @@
 #include "imgui/imgui_layer.h"
 #include "imgui/imgui_texture.h"
 
-namespace shadNotifications {
+namespace Notifications {
 
 enum class position {
     TopLeft,
@@ -16,7 +16,7 @@ enum class position {
 };
 
 enum class stockIcons {
-    shadPS4,
+    App,
     Settings,
     Profiles,
     Input,
@@ -48,8 +48,8 @@ private:
 };
 
 void QueueNotification(std::string message, float timer, position pos,
-                       stockIcons = shadNotifications::stockIcons::shadPS4);
+                       stockIcons = Notifications::stockIcons::App);
 void QueueNotification(std::string message, float timer, position pos, std::vector<u8> pngData,
                        bool iconBackground = false);
 
-}; // namespace shadNotifications
+}; // namespace Notifications

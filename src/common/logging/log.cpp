@@ -37,7 +37,7 @@ using spdlog_stdout = spdlog::sinks::stdout_color_sink_mt;
 namespace Common::Log {
 
 static std::shared_ptr<spdlog_stdout> g_console_sink;
-static std::shared_ptr<LogFileSink> g_shad_file_sink;
+static std::shared_ptr<LogFileSink> g_file_sink;
 static std::shared_ptr<spdlog::sinks::async_sink> g_async_sink;
 static std::array<std::unique_ptr<spdlog::logger>, NUM_LOG_CLASSES> ALL_LOGGERS{};
 
@@ -108,7 +108,7 @@ static auto UpdateColorLevels(T sink) {
     return sink;
 }
 
-void Setup(std::string_view shadps4_filename) {
+void Setup(std::string_view log_filename) {
     static std::once_flag already_registered;
 
     std::call_once(already_registered, []() {
@@ -140,10 +140,10 @@ void Setup(std::string_view shadps4_filename) {
 
     // Setup file
 
-    g_shad_file_sink = std::make_shared<LogFileSink>(
-        (GetUserPath(Common::FS::PathType::LogDir) / shadps4_filename).string(), false,
+    g_file_sink = std::make_shared<LogFileSink>(
+        (GetUserPath(Common::FS::PathType::LogDir) / log_filename).string(), false,
         EmulatorSettings.GetLogSizeLimit());
-    g_shad_file_sink->set_pattern("%^%v%$");
+    g_file_sink->set_pattern("%^%v%$");
 
     UpdateSinks();
 }
@@ -153,8 +153,8 @@ void Switch(std::string_view game_filename, bool append_log) {
     UpdateLogLevels(EmulatorSettings.GetLogFilter());
     UpdateLogFlushLevel(EmulatorSettings.GetLogFlushLevel());
 
-    g_shad_file_sink->_size_limit = EmulatorSettings.GetLogSizeLimit();
-    g_shad_file_sink->OpenSession(
+    g_file_sink->_size_limit = EmulatorSettings.GetLogSizeLimit();
+    g_file_sink->OpenSession(
         (GetUserPath(Common::FS::PathType::LogDir) / game_filename).string(),
         !(append_log || EmulatorSettings.IsLogAppend()));
 }
@@ -165,7 +165,7 @@ void Shutdown() {
     }
 
     g_async_sink.reset();
-    g_shad_file_sink.reset();
+    g_file_sink.reset();
     g_console_sink.reset();
 }
 
@@ -175,8 +175,8 @@ void Flush() {
         g_async_sink->flush();
         (void)g_async_sink->wait_all(std::chrono::seconds{5});
     }
-    if (g_shad_file_sink != nullptr) {
-        g_shad_file_sink->flush();
+    if (g_file_sink != nullptr) {
+        g_file_sink->flush();
     }
 
     if (g_console_sink != nullptr) {
@@ -190,7 +190,7 @@ void UpdateSinks() {
     // fell behind, so the "sync" option no longer applies. Flush() still drains the queue.
     g_async_sink = std::make_shared<spdlog::sinks::async_sink>(spdlog::sinks::async_sink::config{
         .queue_size = 32768,
-        .sinks = {g_console_sink, g_shad_file_sink},
+        .sinks = {g_console_sink, g_file_sink},
         .on_thread_start = [] { Common::SetCurrentThreadName("InfamousSecondSon:Logger"); },
     });
 

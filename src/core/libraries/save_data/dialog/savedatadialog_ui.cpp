@@ -58,9 +58,9 @@ static std::string SpaceSizeToString(size_t size) {
 
 namespace Libraries::SaveData::Dialog {
 
-/// "No" in a Yes / No dialog answers NO. For games below firmware 4.50 shadPS4 answers USER_CANCELED,
+/// "No" in a Yes / No dialog answers NO. For games below firmware 4.50 the base code answered USER_CANCELED,
 /// and inFAMOUS Second Son then gives up its "save first?" step of Load instead of opening the load
-/// list (found by axylpup, github.com/axylpup/shadPS4).
+/// list (found by axylpup).
 static bool NoButtonAnswersNo() {
     return Common::IsInfamousSecondSonTitle(ElfInfo::Instance().GameSerial());
 }

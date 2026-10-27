@@ -730,7 +730,7 @@ void Emulator::Restart(std::filesystem::path eboot_path,
     const auto guest_args = std::find(args.begin(), args.end(), "--");
     args.insert(guest_args, {"--wait-for-pid", std::to_string(Debugger::GetCurrentPid())});
 
-    LOG_INFO(Common, "Relaunching the emulator with args: {}", fmt::join(args, " "));
+    LOG_INFO(Common, "Relaunching the game with args: {}", fmt::join(args, " "));
     Common::Log::Shutdown();
 
     auto& ipc = IPC::Instance();

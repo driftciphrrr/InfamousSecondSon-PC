@@ -381,7 +381,7 @@ void PipelineCache::WarmUp() {
     }
     if (!same_build || !has_profile || cached_profile != profile) {
         if (!profile_data.empty()) {
-            LOG_INFO(Render, "Pipeline cache was made by another emulator build or GPU, "
+            LOG_INFO(Render, "Pipeline cache was made by another build or GPU, "
                              "rebuilding it");
             Storage::DataBase::Instance().Clear();
         }

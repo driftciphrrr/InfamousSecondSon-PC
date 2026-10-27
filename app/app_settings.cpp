@@ -480,6 +480,9 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
           // static_cpu_patch = false: the AMD-only instructions too short to patch trap again
           // (slower on Intel; for telling whether a crash comes from relocating them).
           std::tuple{"static_cpu_patch", "INFAMOUS_STATIC_CPU_PATCH", true},
+          // multi_draw = false makes runs of draws that only differ in their index range one by
+          // one again (for telling whether a rendering problem comes from batching them).
+          std::tuple{"multi_draw", "INFAMOUS_MULTI_DRAW", true},
           // profiler = true samples where the busiest threads spend their time, for the log.
           std::tuple{"profiler", "INFAMOUS_SAMPLER", false}}) {
         bool enabled = default_on;

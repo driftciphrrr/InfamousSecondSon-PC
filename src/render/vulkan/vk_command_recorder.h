@@ -34,6 +34,27 @@ struct RecordContext {
     vk::CommandBuffer Upload();
 };
 
+/// An index buffer binding and an indexed draw, as named commands: the recording thread finds
+/// runs of them that only differ in their index range and makes those with one call.
+struct BindIndexCmd {
+    vk::Buffer buffer;
+    vk::DeviceSize offset;
+    vk::IndexType type;
+    void operator()(RecordContext& c) const {
+        c.cmd.bindIndexBuffer(buffer, offset, type);
+    }
+};
+struct DrawIndexedCmd {
+    u32 indices;
+    u32 instances;
+    u32 first_index;
+    s32 vertex_offset;
+    u32 first_instance;
+    void operator()(RecordContext& c) const {
+        c.cmd.drawIndexed(indices, instances, first_index, vertex_offset, first_instance);
+    }
+};
+
 /// Records the game's draws and dispatches into Vulkan command buffers on a thread of its own.
 ///
 /// The GPU command thread limited the frame rate in inFAMOUS Second Son's busy city views, with
@@ -80,6 +101,11 @@ public:
     /// be used directly, or the target changed.
     void Sync();
 
+    /// Up to how many draws one multi-draw call makes (Instance::MaxMultiDrawCount); 0 = none.
+    void SetMultiDrawMax(u32 max) {
+        multi_draw_max = max < 2 ? 0 : max;
+    }
+
     /// Sets the command buffer recorded into. Only after Sync().
     void SetTarget(vk::CommandBuffer cmd) {
         ctx.cmd = cmd;
@@ -95,6 +121,8 @@ public:
         u64 waits;
         u64 wait_ns;
         u64 busy_ns;
+        u64 multi_draws;
+        u64 multi_draw_calls;
     };
     /// Counts since the last call.
     Stats TakeStats();
@@ -127,6 +155,10 @@ private:
     void PublishNow();
     void WaitForSpace(u64 needed);
     void Run(std::stop_token token);
+    /// At an index buffer binding: makes it and the indexed draws after it that use the same
+    /// buffer and instances with one vkCmdDrawMultiIndexedEXT. Returns where it stopped, or
+    /// `pos` if there was no run of two or more.
+    u64 RecordDrawRun(u64 pos, u64 end);
 
     std::unique_ptr<u8[]> ring;
     RecordContext ctx;
@@ -146,6 +178,9 @@ private:
     /// Only written by the recording thread.
     alignas(64) std::atomic<u64> commands{0};
     std::atomic<u64> busy_ns{0};
+    std::atomic<u64> multi_draws{0};
+    std::atomic<u64> multi_draw_calls{0};
+    u32 multi_draw_max{};
     alignas(64) std::jthread thread;
 };
 
@@ -306,9 +341,7 @@ public:
 
     void drawIndexed(u32 indices, u32 instances, u32 first_index, s32 vertex_offset,
                      u32 first_instance) const {
-        Do([=](RecordContext& c) {
-            c.cmd.drawIndexed(indices, instances, first_index, vertex_offset, first_instance);
-        });
+        Do(DrawIndexedCmd{indices, instances, first_index, vertex_offset, first_instance});
     }
 
     void drawIndirect(vk::Buffer buffer, vk::DeviceSize offset, u32 count, u32 stride) const {
@@ -396,7 +429,7 @@ public:
     }
 
     void bindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) const {
-        Do([=](RecordContext& c) { c.cmd.bindIndexBuffer(buffer, offset, type); });
+        Do(BindIndexCmd{buffer, offset, type});
     }
 
     template <typename Buffers, typename Sizes>

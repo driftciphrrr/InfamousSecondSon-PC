@@ -294,6 +294,11 @@ public:
         return shader_clock && shader_clock_features.shaderSubgroupClock;
     }
 
+    /// How many draws one vkCmdDrawMultiIndexedEXT may make; 0 without VK_EXT_multi_draw.
+    u32 MaxMultiDrawCount() const {
+        return multi_draw_max;
+    }
+
     /// Returns the vendor ID of the physical device
     u32 GetVendorID() const {
         return properties.vendorID;
@@ -566,6 +571,7 @@ private:
     bool image_2d_view_of_3d{};
     bool image_view_min_lod{};
     bool shader_clock{};
+    u32 multi_draw_max{};
     bool gpu_checkpoints{};
     bool device_fault{};
     bool supports_memory_budget{};

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#include <limits>
 #include <optional>
 #include <immintrin.h>
 
@@ -124,6 +125,8 @@ CommandRecorder::Stats CommandRecorder::TakeStats() {
         .waits = waits.exchange(0, std::memory_order_relaxed),
         .wait_ns = wait_ns.exchange(0, std::memory_order_relaxed),
         .busy_ns = busy_ns.exchange(0, std::memory_order_relaxed),
+        .multi_draws = multi_draws.exchange(0, std::memory_order_relaxed),
+        .multi_draw_calls = multi_draw_calls.exchange(0, std::memory_order_relaxed),
     };
 }
 
@@ -157,6 +160,13 @@ void CommandRecorder::Run(std::stop_token token) {
         while (pos != end) {
             auto* header = reinterpret_cast<Header*>(ring.get() + pos % Capacity);
             const u32 size = header->size;
+            if (header->run == &RunCallable<BindIndexCmd> && multi_draw_max != 0) {
+                if (const u64 next = RecordDrawRun(pos, end); next != pos) {
+                    pos = next;
+                    read_pos.store(pos, std::memory_order_release);
+                    continue;
+                }
+            }
             if (header->run) {
                 header->run(ring.get() + pos % Capacity + sizeof(Header), ctx);
                 ++count;
@@ -167,6 +177,76 @@ void CommandRecorder::Run(std::stop_token token) {
         commands.fetch_add(count, std::memory_order_relaxed);
         busy_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
     }
+}
+
+u64 CommandRecorder::RecordDrawRun(u64 pos, u64 end) {
+    // The same as making the commands one by one: each draw keeps its own index range and vertex
+    // offset, the index buffer is bound where the first binding put it with the later ones'
+    // offsets added to their first index, and it is left bound where the last one put it. Draws
+    // of a run share instances and the first instance. Only commands already published are
+    // looked at, and a run doesn't go past the end of the ring.
+    const auto payload = [&](u64 at) { return ring.get() + at % Capacity + sizeof(Header); };
+    const auto& first_bind = *reinterpret_cast<const BindIndexCmd*>(payload(pos));
+    const u64 index_size = first_bind.type == vk::IndexType::eUint16 ? 2 : 4;
+    boost::container::small_vector<vk::MultiDrawIndexedInfoEXT, 64> draws;
+    const DrawIndexedCmd* first_draw = nullptr;
+    vk::DeviceSize bound = first_bind.offset;
+    vk::DeviceSize last_bound = bound;
+    u64 at = pos;
+    u64 run_end = pos;
+    u64 num_commands = 0;
+    u64 run_commands = 0;
+    while (at != end && draws.size() < multi_draw_max) {
+        const auto* header = reinterpret_cast<const Header*>(ring.get() + at % Capacity);
+        if (header->run == &RunCallable<BindIndexCmd>) {
+            const auto& bind = *reinterpret_cast<const BindIndexCmd*>(payload(at));
+            if (bind.buffer != first_bind.buffer || bind.type != first_bind.type ||
+                bind.offset < first_bind.offset ||
+                (bind.offset - first_bind.offset) % index_size != 0) {
+                break;
+            }
+            bound = bind.offset;
+        } else if (header->run == &RunCallable<DrawIndexedCmd>) {
+            const auto& draw = *reinterpret_cast<const DrawIndexedCmd*>(payload(at));
+            if (!first_draw) {
+                first_draw = &draw;
+            } else if (draw.instances != first_draw->instances ||
+                       draw.first_instance != first_draw->first_instance) {
+                break;
+            }
+            const u64 first_index =
+                u64{draw.first_index} + (bound - first_bind.offset) / index_size;
+            if (first_index > std::numeric_limits<u32>::max()) {
+                break;
+            }
+            draws.push_back({
+                .firstIndex = static_cast<u32>(first_index),
+                .indexCount = draw.indices,
+                .vertexOffset = draw.vertex_offset,
+            });
+            last_bound = bound;
+            run_end = at + header->size;
+            run_commands = num_commands + 1;
+        } else {
+            break;
+        }
+        ++num_commands;
+        at += header->size;
+    }
+    if (draws.size() < 2) {
+        return pos;
+    }
+    ctx.cmd.bindIndexBuffer(first_bind.buffer, first_bind.offset, first_bind.type);
+    ctx.cmd.drawMultiIndexedEXT(static_cast<u32>(draws.size()), draws.data(),
+                                first_draw->instances, first_draw->first_instance,
+                                sizeof(vk::MultiDrawIndexedInfoEXT), nullptr);
+    if (last_bound != first_bind.offset) {
+        ctx.cmd.bindIndexBuffer(first_bind.buffer, last_bound, first_bind.type);
+    }
+    commands.fetch_add(run_commands, std::memory_order_relaxed);
+    multi_draws.fetch_add(draws.size(), std::memory_order_relaxed);
+    multi_draw_calls.fetch_add(1, std::memory_order_relaxed);
+    return run_end;
 }
 
 void CommandRecorder::Replay(CommandSegment* segment) {

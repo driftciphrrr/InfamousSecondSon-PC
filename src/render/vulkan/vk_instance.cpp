@@ -394,7 +394,8 @@ bool Instance::CreateDevice() {
         vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
         vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
         vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
-        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR>();
+        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR,
+        vk::PhysicalDeviceMultiDrawFeaturesEXT>();
     features = feature_chain.get().features;
 
     const vk::StructureChain properties_chain = physical_device.getProperties2<
@@ -531,6 +532,22 @@ bool Instance::CreateDevice() {
     }
     image_view_min_lod = add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    // Runs of draws differing only in their index range are made with one call
+    // (CommandRecorder). INFAMOUS_MULTI_DRAW=0 (settings.ini multi_draw = false) leaves it off.
+    const char* multi_draw_env = std::getenv("INFAMOUS_MULTI_DRAW");
+    const bool multi_draw =
+        !(multi_draw_env && multi_draw_env[0] == '0') &&
+        feature_chain.get<vk::PhysicalDeviceMultiDrawFeaturesEXT>().multiDraw &&
+        add_extension(VK_EXT_MULTI_DRAW_EXTENSION_NAME);
+    if (multi_draw) {
+        const auto multi_draw_props =
+            physical_device
+                .getProperties2<vk::PhysicalDeviceProperties2,
+                                vk::PhysicalDeviceMultiDrawPropertiesEXT>()
+                .get<vk::PhysicalDeviceMultiDrawPropertiesEXT>();
+        multi_draw_max = std::min<u32>(multi_draw_props.maxMultiDrawCount, 256);
+        LOG_INFO(Render_Vulkan, "- maxMultiDrawCount: {}", multi_draw_props.maxMultiDrawCount);
+    }
     shader_clock = add_extension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
     if (shader_clock) {
         shader_clock_features = feature_chain.get<vk::PhysicalDeviceShaderClockFeaturesKHR>();
@@ -798,6 +815,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceFaultFeaturesEXT{
             .deviceFault = true,
         },
+        vk::PhysicalDeviceMultiDrawFeaturesEXT{
+            .multiDraw = true,
+        },
     };
 
     if (!custom_border_color) {
@@ -848,6 +868,9 @@ bool Instance::CreateDevice() {
     }
     if (!shader_clock) {
         device_chain.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
+    }
+    if (!multi_draw) {
+        device_chain.unlink<vk::PhysicalDeviceMultiDrawFeaturesEXT>();
     }
     if (!device_fault) {
         device_chain.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();

@@ -315,11 +315,17 @@ void Scheduler::CollectGpuTimes() {
             const auto stats = recorder->TakeStats();
             LOG_INFO(Render_Vulkan,
                      "Command recording thread: {:.0f} commands a frame, {:.0f}% busy; the GPU "
-                     "command thread waited for it {:.1f} times a frame, {:.2f} ms a frame",
+                     "command thread waited for it {:.1f} times a frame, {:.2f} ms a frame; {:.0f} "
+                     "draws a frame made {:.0f} at a time by multi-draw",
                      static_cast<double>(stats.commands) / frames,
                      static_cast<double>(stats.busy_ns) / 1e7 / seconds,
                      static_cast<double>(stats.waits) / frames,
-                     static_cast<double>(stats.wait_ns) / 1e6 / frames);
+                     static_cast<double>(stats.wait_ns) / 1e6 / frames,
+                     static_cast<double>(stats.multi_draws) / frames,
+                     stats.multi_draw_calls
+                         ? static_cast<double>(stats.multi_draws) /
+                               static_cast<double>(stats.multi_draw_calls)
+                         : 0.0);
         }
     }
     // Host GPU time per frame went from 12-17 ms to 25-125 ms in a mission with the same draws.
@@ -674,6 +680,7 @@ void Scheduler::EnableRecordingThread() {
         return;
     }
     recorder = std::make_unique<CommandRecorder>(*this);
+    recorder->SetMultiDrawMax(instance.MaxMultiDrawCount());
     recorder->SetTarget(sessions.back().primary);
 }
 

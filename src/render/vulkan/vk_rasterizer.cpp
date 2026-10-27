@@ -804,6 +804,7 @@ void Rasterizer::LogRepeatReasons() {
 
 static std::pair<u32, u32> GetDrawOffsets(const AmdGpu::Regs& regs, const Shader::Info& info,
                                           const Shader::Gcn::FetchShaderData& fetch_shader);
+static u64 DrawProfileHash(const GraphicsPipeline* pipeline);
 
 bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 index_offset,
                                std::optional<int>& early_cull,

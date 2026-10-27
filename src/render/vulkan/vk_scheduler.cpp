@@ -200,6 +200,7 @@ void Scheduler::BeginWorkTiming() {
     Cmd().writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *work_pool,
                                     session.work_chunk * WorkChunkQueries + session.work_queries++);
     session.work_open = true;
+    session.pending_gap = std::exchange(gap, {});
 }
 
 void Scheduler::EndWorkTiming(u8 kind, u64 hash) {
@@ -212,6 +213,8 @@ void Scheduler::EndWorkTiming(u8 kind, u64 hash) {
     Cmd().writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *work_pool,
                                     session.work_chunk * WorkChunkQueries + session.work_queries++);
     session.work_labels.emplace_back(kind, hash);
+    session.work_gaps.push_back(session.pending_gap);
+    gap = {};
 }
 
 void Scheduler::CollectWorkTimes() {
@@ -241,6 +244,18 @@ void Scheduler::CollectWorkTimes() {
             auto& cost = work_costs[(u64{kind} << 56) ^ hash];
             ++cost.count;
             cost.gpu_us += to_us(times[2 * i], times[2 * i + 1]);
+            if (i < work.gaps.size()) {
+                const auto& g = work.gaps[i];
+                auto& sum = cost.gaps;
+                sum.barriers += g.barriers;
+                sum.image_barriers += g.image_barriers;
+                sum.layout_changes += g.layout_changes;
+                sum.full_waits += g.full_waits;
+                sum.pass_begins += g.pass_begins;
+                sum.pass_ends += g.pass_ends;
+                sum.copies += g.copies;
+                sum.direct += g.direct;
+            }
             if (i > 0) {
                 cost.before_us += to_us(times[2 * i - 1], times[2 * i]);
             }
@@ -283,10 +298,16 @@ void Scheduler::CollectWorkTimes() {
         const auto& [key, cost] = entries[i];
         const auto count = static_cast<double>(cost.count);
         top += fmt::format("\n  {} {:#018x}: {:.2f} ms a frame, x{:.1f} a frame, {:.1f} us each, "
-                           "{:.1f} us before each",
+                           "{:.1f} us before each (with {:.1f} barriers of {:.1f} images, {:.1f} "
+                           "layout changes, {:.1f} full waits, {:.1f} pass ends, {:.1f} begins, "
+                           "{:.1f} copies, {:.1f} direct)",
                            is_dispatch(key) ? "dispatch" : "draw    ", key & ((u64{1} << 56) - 1),
                            (cost.gpu_us + cost.before_us) / 1000.0 / frames, count / frames,
-                           cost.gpu_us / count, cost.before_us / count);
+                           cost.gpu_us / count, cost.before_us / count,
+                           cost.gaps.barriers / count, cost.gaps.image_barriers / count,
+                           cost.gaps.layout_changes / count, cost.gaps.full_waits / count,
+                           cost.gaps.pass_ends / count, cost.gaps.pass_begins / count,
+                           cost.gaps.copies / count, cost.gaps.direct / count);
     }
     LOG_INFO(Render_Vulkan,
              "GPU work a frame over {:.0f} frames: draws {:.2f} ms (x{:.0f}), dispatches {:.2f} ms "
@@ -474,6 +495,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     if (is_rendering && render_state == new_state) {
         return;
     }
+    NoteGap(&GapCounts::pass_begins);
     if (is_rendering) {
         Common::Perf::Count(Common::Perf::Counter::PassEndsTargets);
     }
@@ -632,6 +654,7 @@ void Scheduler::EndRendering() {
     if (!is_rendering) {
         return;
     }
+    NoteGap(&GapCounts::pass_ends);
     is_rendering = false;
     if (occlusion_open) {
         Cmd().endQuery(occlusion_pool, occlusion_segments.back());
@@ -890,10 +913,12 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         cmd_buffers.push_back(session.primary);
         if (session.work_chunk != NoTimestamps) {
             if (session.work_labels.empty()) {
+                session.work_gaps.clear();
                 free_work_chunks.push_back(session.work_chunk);
             } else {
                 submitted_work.push_back({signal_value, session.work_chunk, session.work_queries,
-                                          std::move(session.work_labels), session.work_frame});
+                                          std::move(session.work_labels), session.work_frame,
+                                          std::move(session.work_gaps)});
             }
         }
         if (session.timestamp_pair != NoTimestamps) {

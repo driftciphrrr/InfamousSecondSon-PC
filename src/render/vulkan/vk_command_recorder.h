@@ -409,6 +409,7 @@ public:
 
     void copyBuffer(vk::Buffer src, vk::Buffer dst,
                     std::span<const vk::BufferCopy> copies) const {
+        NoteCopy();
         if (copies.size() <= 4) {
             boost::container::static_vector<vk::BufferCopy, 4> list(copies.begin(), copies.end());
             Do([=](RecordContext& c) { c.cmd.copyBuffer(src, dst, list); });
@@ -428,6 +429,7 @@ public:
     }
 
     void fillBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size, u32 value) const {
+        NoteCopy();
         Do([=](RecordContext& c) { c.cmd.fillBuffer(dst, offset, size, value); });
     }
 
@@ -534,6 +536,10 @@ public:
     void setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFlags aspects) const {
         Do([=](RecordContext& c) { c.cmd.setAttachmentFeedbackLoopEnableEXT(aspects); });
     }
+
+private:
+    /// GPU work profiling: a copy or fill between two timed commands.
+    void NoteCopy() const;
 
 private:
     /// The command buffer itself, once everything before was recorded.

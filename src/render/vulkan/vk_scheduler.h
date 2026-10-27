@@ -571,6 +571,7 @@ public:
     /// waits for it to record everything handed to it first.
     vk::CommandBuffer CommandBuffer() const {
         SyncRecorder();
+        NoteGap(&GapCounts::direct);
         // The caller may hold on to it and record more in between commands handed over through
         // Cmd(), so those are recorded right here too until the next draw or dispatch begins.
         // Two threads then recorded into the command buffer at once, and the driver crashed.
@@ -630,6 +631,27 @@ public:
             BeginWorkTiming();
         }
     }
+    /// GPU work profiling: what was recorded between two timed draws or dispatches, to tell what
+    /// the time "in between" them goes to.
+    struct GapCounts {
+        u32 barriers{};
+        u32 image_barriers{};
+        u32 layout_changes{};
+        /// Barriers waiting for all earlier commands (eAllCommands or eBottomOfPipe before).
+        u32 full_waits{};
+        u32 pass_begins{};
+        u32 pass_ends{};
+        u32 copies{};
+        /// Commands recorded straight into the command buffer (CommandBuffer()): clears, image
+        /// copies and uploads, blits, barriers made there.
+        u32 direct{};
+    };
+    void NoteGap(u32 GapCounts::*field, u32 amount = 1) const {
+        if (work_profile) [[unlikely]] {
+            gap.*field += amount;
+        }
+    }
+
     void ProfileWorkEnd(u8 kind, u64 hash) {
         if (work_profile) [[unlikely]] {
             EndWorkTiming(kind, hash);
@@ -738,6 +760,8 @@ private:
         u32 work_queries = 0;
         bool work_open = false;
         std::vector<std::pair<u8, u64>> work_labels;
+        std::vector<GapCounts> work_gaps;
+        GapCounts pending_gap{};
         /// The frame it began in (sampled work profiling).
         u64 work_frame = 0;
     };
@@ -772,6 +796,7 @@ private:
     /// Work timing: a timestamp before and after every draw and dispatch, in blocks of queries
     /// one command buffer each.
     bool work_profile{};
+    mutable GapCounts gap{};
     /// INFAMOUS_GPU_PROFILE=2: only one frame in SampleEveryFrames is timed, so it can stay on
     /// while playing; the report divides by the frames timed.
     bool work_sampled{};
@@ -788,6 +813,7 @@ private:
         u32 queries;
         std::vector<std::pair<u8, u64>> labels;
         u64 frame;
+        std::vector<GapCounts> gaps;
     };
     std::deque<SubmittedWork> submitted_work;
     struct WorkCost {
@@ -795,6 +821,7 @@ private:
         double gpu_us{};
         /// Time since the command before it ended: copies, clears and barriers in between.
         double before_us{};
+        GapCounts gaps{};
     };
     std::unordered_map<u64, WorkCost> work_costs;
     u64 unmeasured_work{};

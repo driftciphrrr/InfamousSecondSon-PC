@@ -468,7 +468,30 @@ void RecordCmd::RecordDescriptorWrites(vk::PipelineBindPoint point, vk::Pipeline
     }
 }
 
+void RecordCmd::NoteCopy() const {
+    if (scheduler) {
+        scheduler->NoteGap(&Scheduler::GapCounts::copies);
+    }
+}
+
 void RecordCmd::pipelineBarrier2(const vk::DependencyInfo& info) const {
+    if (scheduler) {
+        using G = Scheduler::GapCounts;
+        scheduler->NoteGap(&G::barriers);
+        scheduler->NoteGap(&G::image_barriers, info.imageMemoryBarrierCount);
+        bool full = false;
+        const auto all = vk::PipelineStageFlagBits2::eAllCommands |
+                         vk::PipelineStageFlagBits2::eBottomOfPipe;
+        for (u32 i = 0; i < info.imageMemoryBarrierCount; ++i) {
+            const auto& b = info.pImageMemoryBarriers[i];
+            scheduler->NoteGap(&G::layout_changes, b.oldLayout != b.newLayout ? 1 : 0);
+            full |= static_cast<bool>(b.srcStageMask & all);
+        }
+        if (info.memoryBarrierCount) {
+            full |= static_cast<bool>(info.pMemoryBarriers[0].srcStageMask & all);
+        }
+        scheduler->NoteGap(&G::full_waits, full ? 1 : 0);
+    }
     if (!recorder) {
         direct.pipelineBarrier2(info);
         return;

@@ -35,12 +35,7 @@ public:
     }
 
 private:
-#ifdef _WIN64
     void* native_handle;
-#else
-    uintptr_t native_handle;
-    void* sig_stack_ptr = nullptr;
-#endif
     u64 tid;
 };
 

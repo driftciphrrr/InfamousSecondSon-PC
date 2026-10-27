@@ -162,9 +162,6 @@ public:
     }
 
     std::thread::id GetGpuCommandProcessorThread();
-#ifdef __linux__
-    u32 GetGpuCommandProcessorThreadId();
-#endif
 
 private:
     enum class PipeKind : u32 { Draw, Dispatch, Task, DrawIndirect };

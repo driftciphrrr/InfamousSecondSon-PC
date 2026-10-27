@@ -8,9 +8,7 @@
 #include "common/string_util.h"
 #include "common/types.h"
 
-#ifdef _WIN32
 #include <windows.h>
-#endif
 
 namespace Common {
 
@@ -41,7 +39,6 @@ std::string_view U8stringToString(std::u8string_view u8str) {
     return std::string_view{reinterpret_cast<const char*>(u8str.data()), u8str.size()};
 }
 
-#ifdef _WIN32
 static std::wstring CPToUTF16(u32 code_page, std::string_view input) {
     const auto size =
         MultiByteToWideChar(code_page, 0, input.data(), static_cast<int>(input.size()), nullptr, 0);
@@ -81,6 +78,5 @@ std::string UTF16ToUTF8(std::wstring_view input) {
 std::wstring UTF8ToUTF16W(std::string_view input) {
     return CPToUTF16(CP_UTF8, input);
 }
-#endif
 
 } // namespace Common

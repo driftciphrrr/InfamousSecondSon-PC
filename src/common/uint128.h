@@ -5,18 +5,6 @@
 
 #include <utility>
 
-#ifdef _MSC_VER
-#ifndef __clang__
-#define HAS_INTRINSICS
-#include <intrin.h>
-#pragma intrinsic(__umulh)
-#pragma intrinsic(_umul128)
-#pragma intrinsic(_udiv128)
-#else
-#endif
-#else
-#include <cstring>
-#endif
 
 #include "common/types.h"
 

@@ -31,9 +31,6 @@
 #include "core/tls.h"
 #include "ipc/ipc.h"
 
-#ifndef _WIN32
-#include <signal.h>
-#endif
 
 namespace Core {
 
@@ -42,7 +39,6 @@ static PS4_SYSV_ABI void ProgramExitFunc() {
 }
 
 static PS4_SYSV_ABI void* RunMainEntry [[noreturn]] (EntryParams* params) {
-#ifdef ARCH_X86_64
     // Start shared library modules
     asm volatile("andq $-16, %%rsp\n" // Align to 16 bytes
                  "subq $8, %%rsp\n"   // videoout_basic expects the stack to be misaligned
@@ -62,9 +58,6 @@ static PS4_SYSV_ABI void* RunMainEntry [[noreturn]] (EntryParams* params) {
                  : "r"(params->entry_addr), "r"(params), "r"(ProgramExitFunc)
                  : "rax", "rsi", "rdi");
     UNREACHABLE();
-#else
-    UNREACHABLE_MSG("RunMainEntry unimplemented for current architecture.");
-#endif
 }
 
 Linker::Linker() : memory{Memory::Instance()} {}
@@ -154,11 +147,6 @@ void Linker::Execute(const std::vector<std::string>& args) {
         // With the GPU threads keeping up, the frame rate is this thread's: log where it goes.
         Common::Perf::SampleCurrentThread("game");
 
-#ifndef _WIN32 // Clear any existing signal mask for game threads.
-        sigset_t emptyset;
-        sigemptyset(&emptyset);
-        pthread_sigmask(SIG_SETMASK, &emptyset, nullptr);
-#endif
         if (auto& ipc = IPC::Instance()) {
             ipc.WaitForStart();
         }
@@ -208,12 +196,10 @@ void Linker::Execute(const std::vector<std::string>& args) {
         }
         ASSERT_MSG(result == 0, "Unable to emulate libSceGnmDriver initialization");
 
-#ifdef ARCH_X86_64
         // 1:1 mouse aim: the camera hook goes into the eboot before its entry runs.
         Core::MouseAim::InstallCameraHook(module->GetBaseAddress(), module->aligned_base_size);
         // Cutscene skip: stops the playing movie through the game's movie manager.
         Core::CutsceneSkip::InstallMovieHook(module->GetBaseAddress(), module->aligned_base_size);
-#endif
 
         // Add all guest arguments, we will always have the executable path in argv[0]
         EntryParams& params = Libraries::Kernel::entry_params;

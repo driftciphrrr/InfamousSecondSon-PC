@@ -3,7 +3,6 @@
 
 #pragma once
 
-#ifdef _WIN32
 
 #include <windows.h>
 #include "common/types.h"
@@ -306,11 +305,7 @@ typedef struct _PEB {                 /* win32/win64 */
     ULONG ImageSubSystemMajorVersion;          /* 0b8/12c */
     ULONG ImageSubSystemMinorVersion;          /* 0bc/130 */
     KAFFINITY ActiveProcessAffinityMask;       /* 0c0/138 */
-#ifdef _WIN64
     ULONG GdiHandleBuffer[60]; /*    /140 */
-#else
-    ULONG GdiHandleBuffer[34]; /* 0c4/    */
-#endif
     PVOID PostProcessInitRoutine;      /* 14c/230 */
     PRTL_BITMAP TlsExpansionBitmap;    /* 150/238 */
     ULONG TlsExpansionBitmapBits[32];  /* 154/240 */
@@ -329,9 +324,7 @@ typedef struct _PEB {                 /* win32/win64 */
     LIST_ENTRY FlsListHead;            /* 210/328 */
     union {
         PRTL_BITMAP FlsBitmap; /* 218/338 */
-#ifdef _WIN64
         CHPEV2_PROCESS_INFO* ChpeV2ProcessInfo; /*    /338 */
-#endif
     };
     ULONG FlsBitmapBits[4];       /* 21c/340 */
     ULONG FlsHighIndex;           /* 22c/350 */
@@ -405,11 +398,7 @@ typedef struct _TEB {                             /* win32/win64 */
     ULONG CurrentLocale;                          /* 0c4/0108 */
     ULONG FpSoftwareStatusRegister;               /* 0c8/010c */
     PVOID ReservedForDebuggerInstrumentation[16]; /* 0cc/0110 */
-#ifdef _WIN64
     PVOID SystemReserved1[30]; /*    /0190 */
-#else
-    PVOID SystemReserved1[26]; /* 10c/     */
-#endif
     char PlaceholderCompatibilityMode;                       /* 174/0280 */
     BOOLEAN PlaceholderHydrationAlwaysExplicit;              /* 175/0281 */
     char PlaceholderReserved[10];                            /* 176/0282 */
@@ -421,15 +410,9 @@ typedef struct _TEB {                             /* win32/win64 */
     ULONG_PTR InstrumentationCallbackSp;                     /* 1ac/02d0 */
     ULONG_PTR InstrumentationCallbackPreviousPc;             /* 1b0/02d8 */
     ULONG_PTR InstrumentationCallbackPreviousSp;             /* 1b4/02e0 */
-#ifdef _WIN64
     ULONG TxFsContext;                       /*    /02e8 */
     BOOLEAN InstrumentationCallbackDisabled; /*    /02ec */
     BOOLEAN UnalignedLoadStoreExceptions;    /*    /02ed */
-#else
-    BOOLEAN InstrumentationCallbackDisabled; /* 1b8/     */
-    BYTE SpareBytes1[23];                    /* 1b9/     */
-    ULONG TxFsContext;                       /* 1d0/     */
-#endif
     GDI_TEB_BATCH GdiTebBatch;          /* 1d4/02f0 */
     CLIENT_ID RealClientId;             /* 6b4/07d8 */
     HANDLE GdiCachedProcessHandle;      /* 6bc/07e8 */
@@ -455,11 +438,7 @@ typedef struct _TEB {                             /* win32/win64 */
     PVOID ReservedForNtRpc;             /* f1c/1698 */
     PVOID DbgSsReserved[2];             /* f20/16a0 */
     ULONG HardErrorMode;                /* f28/16b0 */
-#ifdef _WIN64
     PVOID Instrumentation[11]; /*    /16b8 */
-#else
-    PVOID Instrumentation[9]; /* f2c/ */
-#endif
     GUID ActivityId;                   /* f50/1710 */
     PVOID SubProcessTag;               /* f60/1720 */
     PVOID PerflibData;                 /* f64/1728 */
@@ -475,13 +454,11 @@ typedef struct _TEB {                             /* win32/win64 */
     ULONG_PTR ReservedForCodeCoverage; /* f8c/1770 */
     PVOID ThreadPoolData;              /* f90/1778 */
     PVOID* TlsExpansionSlots;          /* f94/1780 */
-#ifdef _WIN64
     union {
         PVOID DeallocationBStore; /*    /1788 */
         PVOID* ChpeV2CpuAreaInfo; /*    /1788 */
     } DUMMYUNIONNAME;
     PVOID BStoreLimit; /*    /1790 */
-#endif
     ULONG MuiGeneration;            /* f98/1798 */
     ULONG IsImpersonating;          /* f9c/179c */
     PVOID NlsCache;                 /* fa0/17a0 */
@@ -551,4 +528,3 @@ namespace Common::NtApi {
 void Initialize();
 }
 
-#endif

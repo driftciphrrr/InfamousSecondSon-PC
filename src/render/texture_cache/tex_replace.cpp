@@ -13,9 +13,7 @@
 #include <thread>
 #include <xxhash.h>
 
-#ifdef _WIN32
 #include <windows.h>
-#endif
 
 #include "common/logging/log.h"
 #include "common/stb.h"
@@ -47,7 +45,6 @@ std::mutex g_seen_mutex;
 std::vector<std::pair<VAddr, u32>> g_seen; ///< guest ranges of matched textures
 
 std::filesystem::path ExeDir() {
-#ifdef _WIN32
     std::wstring buf(MAX_PATH, L'\0');
     for (;;) {
         const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
@@ -61,9 +58,6 @@ std::filesystem::path ExeDir() {
         buf.resize(buf.size() * 2);
     }
     return std::filesystem::path(buf).parent_path();
-#else
-    return std::filesystem::current_path();
-#endif
 }
 
 bool LoadPng(const std::filesystem::path& path, std::vector<u8>& rgba, int& w, int& h) {

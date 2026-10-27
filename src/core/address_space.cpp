@@ -18,19 +18,8 @@
 #include "core/memory.h"
 #include "libraries/error_codes.h"
 
-#ifdef _WIN32
 #include <windows.h>
-#else
-#include <fcntl.h>
-#include <sys/mman.h>
-#endif
 
-#if defined(__APPLE__) && defined(ARCH_X86_64)
-// Reserve space for the system address space using a zerofill section.
-asm(".zerofill SYSTEM_MANAGED,SYSTEM_MANAGED,__SYSTEM_MANAGED,0x7FFBFC000");
-asm(".zerofill SYSTEM_RESERVED,SYSTEM_RESERVED,__SYSTEM_RESERVED,0x7C0004000");
-asm(".zerofill USER_AREA,USER_AREA,__USER_AREA,0x5F9000000000");
-#endif
 
 namespace Core {
 
@@ -38,24 +27,9 @@ namespace Core {
 constexpr VAddr SYSTEM_MANAGED_MIN = 0x400000ULL;
 constexpr VAddr SYSTEM_MANAGED_MAX = 0x7FFFFBFFFULL;
 constexpr VAddr SYSTEM_RESERVED_MIN = 0x7FFFFC000ULL;
-#if defined(__APPLE__) && defined(ARCH_X86_64)
-// Commpage ranges from 0xFC0000000 - 0xFFFFFFFFF, so decrease the system reserved maximum.
-constexpr VAddr SYSTEM_RESERVED_MAX = 0xFBFFFFFFFULL;
-// GPU-reserved memory ranges from 0x1000000000 - 0x6FFFFFFFFF, so increase the user minimum.
-constexpr VAddr USER_MIN = 0x7000000000ULL;
-#else
 constexpr VAddr SYSTEM_RESERVED_MAX = 0xFFFFFFFFFULL;
 constexpr VAddr USER_MIN = 0x1000000000ULL;
-#endif
-#if defined(__linux__)
-// Linux maps the executable around here, so limit the user maximum
-constexpr VAddr USER_MAX = 0x54FFFFFFFFFFULL;
-#elif defined(__FreeBSD__)
-// FreeBSD address space is extremely volatile, keep this lower for safety.
-constexpr VAddr USER_MAX = 0xFFFFFFFFFFFULL;
-#else
 constexpr VAddr USER_MAX = 0x5FFFFFFFFFFFULL;
-#endif
 
 // Constants for the sizes of the ranges in address space.
 static constexpr u64 SystemManagedSize = SYSTEM_MANAGED_MAX - SYSTEM_MANAGED_MIN + 1;
@@ -65,7 +39,6 @@ static constexpr u64 UserSize = USER_MAX - USER_MIN + 1;
 // Required backing file size for mapping physical address space.
 static u64 BackingSize = ORBIS_KERNEL_TOTAL_MEM_DEV_PRO + ORBIS_KERNEL_FLEXIBLE_MEMORY_SIZE;
 
-#ifdef _WIN32
 
 [[nodiscard]] constexpr u64 ToWindowsProt(Core::MemoryProt prot) {
     const bool read =
@@ -655,235 +628,6 @@ struct AddressSpace::Impl {
     u64 user_size{};
     std::map<VAddr, MemoryRegion> regions;
 };
-#else
-
-void ReleaseDriverVaHole() {}
-
-
-enum PosixPageProtection {
-    PAGE_NOACCESS = 0,
-    PAGE_READONLY = PROT_READ,
-    PAGE_READWRITE = PROT_READ | PROT_WRITE,
-    PAGE_EXECUTE = PROT_EXEC,
-    PAGE_EXECUTE_READ = PROT_EXEC | PROT_READ,
-    PAGE_EXECUTE_READWRITE = PROT_EXEC | PROT_READ | PROT_WRITE
-};
-
-[[nodiscard]] constexpr PosixPageProtection ToPosixProt(Core::MemoryProt prot) {
-    const bool read =
-        True(prot & Core::MemoryProt::CpuRead) || True(prot & Core::MemoryProt::GpuRead);
-    const bool write =
-        True(prot & Core::MemoryProt::CpuWrite) || True(prot & Core::MemoryProt::GpuWrite);
-    const bool execute = True(prot & Core::MemoryProt::CpuExec);
-
-    if (write && !read) {
-        // While write-only CPU mappings aren't possible, write-only GPU mappings are.
-        LOG_WARNING(Core, "Converting write-only mapping to read-write");
-    }
-
-    // All cases involving execute permissions have separate permissions.
-    if (execute) {
-        if (write) {
-            return PAGE_EXECUTE_READWRITE;
-        } else if (read && !write) {
-            return PAGE_EXECUTE_READ;
-        } else {
-            return PAGE_EXECUTE;
-        }
-    } else {
-        if (write) {
-            return PAGE_READWRITE;
-        } else if (read && !write) {
-            return PAGE_READONLY;
-        } else {
-            return PAGE_NOACCESS;
-        }
-    }
-}
-
-struct AddressSpace::Impl {
-    Impl() {
-        BackingSize += EmulatorSettings.GetExtraDmemInMBytes() * 1_MB +
-                       EmulatorSettings.GetExtraFmemInMBytes() * 1_MB;
-        // Allocate virtual address placeholder for our address space.
-        system_managed_size = SystemManagedSize;
-        system_reserved_size = SystemReservedSize;
-        user_size = UserSize;
-
-        constexpr int protection_flags = PROT_READ | PROT_WRITE;
-        int map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED; // compiler knows its constexpr
-#if !defined(__FreeBSD__)
-        map_flags |= MAP_NORESERVE;
-#endif
-
-#if defined(__APPLE__) && defined(ARCH_X86_64)
-        // On ARM64 Macs, we run into limitations due to the commpage from 0xFC0000000 - 0xFFFFFFFFF
-        // and the GPU carveout region from 0x1000000000 - 0x6FFFFFFFFF. Because this creates gaps
-        // in the available virtual memory region, we map memory space using three distinct parts.
-        system_managed_base =
-            reinterpret_cast<u8*>(mmap(reinterpret_cast<void*>(SYSTEM_MANAGED_MIN),
-                                       system_managed_size, protection_flags, map_flags, -1, 0));
-        system_reserved_base =
-            reinterpret_cast<u8*>(mmap(reinterpret_cast<void*>(SYSTEM_RESERVED_MIN),
-                                       system_reserved_size, protection_flags, map_flags, -1, 0));
-        user_base = reinterpret_cast<u8*>(
-            mmap(reinterpret_cast<void*>(USER_MIN), user_size, protection_flags, map_flags, -1, 0));
-#else
-        const auto virtual_size = system_managed_size + system_reserved_size + user_size;
-#if defined(ARCH_X86_64) && !defined(__FreeBSD__)
-        const auto virtual_base =
-            reinterpret_cast<u8*>(mmap(reinterpret_cast<void*>(SYSTEM_MANAGED_MIN), virtual_size,
-                                       protection_flags, map_flags, -1, 0));
-        system_managed_base = virtual_base;
-        system_reserved_base = reinterpret_cast<u8*>(SYSTEM_RESERVED_MIN);
-        user_base = reinterpret_cast<u8*>(USER_MIN);
-#else
-        // FreeBSD can't stand MAP_FIXED or it may overwrite mmap() itself!
-        // Map memory wherever possible and instruction translation can handle offsetting to the
-        // base.
-        map_flags &= ~MAP_FIXED;
-        const auto virtual_base =
-            reinterpret_cast<u8*>(mmap(nullptr, virtual_size, protection_flags, map_flags, -1, 0));
-        system_managed_base = virtual_base;
-        system_reserved_base = virtual_base + SYSTEM_RESERVED_MIN - SYSTEM_MANAGED_MIN;
-        user_base = virtual_base + USER_MIN - SYSTEM_MANAGED_MIN;
-#endif
-#endif
-        if (system_managed_base == MAP_FAILED || system_reserved_base == MAP_FAILED ||
-            user_base == MAP_FAILED) {
-            LOG_CRITICAL(Kernel_Vmm, "mmap failed: {}", strerror(errno));
-            throw std::bad_alloc{};
-        }
-
-        LOG_INFO(Kernel_Vmm, "System managed virtual memory region: {} - {}",
-                 fmt::ptr(system_managed_base),
-                 fmt::ptr(system_managed_base + system_managed_size - 1));
-        LOG_INFO(Kernel_Vmm, "System reserved virtual memory region: {} - {}",
-                 fmt::ptr(system_reserved_base),
-                 fmt::ptr(system_reserved_base + system_reserved_size - 1));
-        LOG_INFO(Kernel_Vmm, "User virtual memory region: {} - {}", fmt::ptr(user_base),
-                 fmt::ptr(user_base + user_size - 1));
-
-        const VAddr system_managed_addr = reinterpret_cast<VAddr>(system_managed_base);
-        const VAddr system_reserved_addr = reinterpret_cast<VAddr>(system_reserved_base);
-        const VAddr user_addr = reinterpret_cast<VAddr>(user_base);
-        m_free_regions.insert({system_managed_addr, system_managed_addr + system_managed_size});
-        m_free_regions.insert({system_reserved_addr, system_reserved_addr + system_reserved_size});
-        m_free_regions.insert({user_addr, user_addr + user_size});
-
-#ifdef __APPLE__
-        const auto shm_path = fmt::format("/BackingDmem{}", getpid());
-        backing_fd = shm_open(shm_path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
-        if (backing_fd < 0) {
-            LOG_CRITICAL(Kernel_Vmm, "shm_open failed: {}", strerror(errno));
-            throw std::bad_alloc{};
-        }
-        shm_unlink(shm_path.c_str());
-#else
-#ifndef __FreeBSD__
-        madvise(virtual_base, virtual_size, MADV_HUGEPAGE);
-#endif
-        // NOTE: If you add MFD_HUGETLB or whatever, remember that FBSD will break (libc bug)
-        // so please, do not, add MFD_* whatever unless you ifdef it away (must be 0 for FBSD)
-        // using sized pages as well causes incessant vm_reclaim calls in kernel, do not use on FBSD
-        // under any circumstances.
-        backing_fd = memfd_create("BackingDmem", 0);
-        if (backing_fd < 0) {
-            LOG_CRITICAL(Kernel_Vmm, "memfd_create failed: {}", strerror(errno));
-            throw std::bad_alloc{};
-        }
-#endif
-
-        // Defined to extend the file with zeros
-        int ret = ftruncate(backing_fd, BackingSize);
-        if (ret != 0) {
-            LOG_CRITICAL(Kernel_Vmm, "ftruncate failed with {}, are you out-of-memory?",
-                         strerror(errno));
-            throw std::bad_alloc{};
-        }
-
-        // Map backing dmem handle.
-        backing_base = static_cast<u8*>(
-            mmap(nullptr, BackingSize, PROT_READ | PROT_WRITE, MAP_SHARED, backing_fd, 0));
-        if (backing_base == MAP_FAILED) {
-            LOG_CRITICAL(Kernel_Vmm, "mmap failed: {}", strerror(errno));
-            throw std::bad_alloc{};
-        }
-    }
-
-    void* Map(VAddr virtual_addr, PAddr phys_addr, u64 size, PosixPageProtection prot,
-              int fd = -1) {
-        m_free_regions.subtract({virtual_addr, virtual_addr + size});
-#ifdef __APPLE__
-        if ((prot & PROT_EXEC) != 0) {
-            ASSERT_MSG(fd == -1, "Requested execute permissions for file mapping");
-            phys_addr = -1;
-        }
-#endif
-        const int handle = phys_addr != -1 ? (fd == -1 ? backing_fd : fd) : -1;
-        const off_t host_offset = phys_addr != -1 ? phys_addr : 0;
-        const int flag = phys_addr != -1 ? MAP_SHARED : (MAP_ANONYMOUS | MAP_PRIVATE);
-        void* ret = mmap(reinterpret_cast<void*>(virtual_addr), size, prot, MAP_FIXED | flag,
-                         handle, host_offset);
-        ASSERT_MSG(ret != MAP_FAILED, "mmap failed: {}", strerror(errno));
-        return ret;
-    }
-
-    VAddr Unmap(VAddr virtual_addr, u64* size) {
-        // Check to see if we are adjacent to any regions.
-        VAddr start_address = virtual_addr;
-        VAddr end_address = start_address + *size;
-
-        // If we are, join with them, ensuring we stay in bounds.
-        auto it = m_free_regions.find({start_address - 1, end_address});
-        if (it != m_free_regions.end()) {
-            start_address = std::min(start_address, it->lower());
-        }
-        it = m_free_regions.find({start_address, end_address + 1});
-        if (it != m_free_regions.end()) {
-            end_address = std::max(end_address, it->upper());
-        }
-
-        // Free the relevant region.
-        m_free_regions.insert({start_address, end_address});
-
-        // Return the adjusted pointers.
-        void* ret = mmap(reinterpret_cast<void*>(start_address), end_address - start_address,
-                         PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-        ASSERT_MSG(ret != MAP_FAILED, "mmap failed: {}", strerror(errno));
-
-        *size = end_address - start_address;
-        return reinterpret_cast<VAddr>(ret);
-    }
-
-    void Protect(VAddr virtual_addr, u64 size, bool read, bool write, bool execute) {
-        int flags = PROT_NONE;
-        if (read) {
-            flags |= PROT_READ;
-        }
-        if (write) {
-            flags |= PROT_WRITE;
-        }
-#ifdef ARCH_X86_64
-        if (execute) {
-            flags |= PROT_EXEC;
-        }
-#endif
-        int ret = mprotect(reinterpret_cast<void*>(virtual_addr), size, flags);
-        ASSERT_MSG(ret == 0, "mprotect failed: {}", strerror(errno));
-    }
-
-    int backing_fd;
-    u8* backing_base{};
-    u8* system_managed_base{};
-    u64 system_managed_size{};
-    u8* system_reserved_base{};
-    u64 system_reserved_size{};
-    u8* user_base{};
-    u64 user_size{};
-    boost::icl::interval_set<VAddr> m_free_regions;
-};
-#endif
 
 AddressSpace::AddressSpace() : impl{std::make_unique<Impl>()} {
     backing_base = impl->backing_base;
@@ -906,24 +650,13 @@ void* AddressSpace::Map(VAddr virtual_addr, u64 size, PAddr phys_addr, bool is_e
                 backing_base + phys_addr + offset;
         }
     }
-#if ARCH_X86_64
     const auto prot = is_exec ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
-#else
-    // On non-native architectures, we can simplify things by ignoring the execute flag for the
-    // canonical copy of the memory and rely on the JIT to map translated code as executable.
-    constexpr auto prot = PAGE_READWRITE;
-#endif
     return impl->Map(virtual_addr, phys_addr, size, prot);
 }
 
 void* AddressSpace::MapFile(VAddr virtual_addr, u64 size, u64 offset, u32 prot, uintptr_t fd) {
-#ifdef _WIN32
     return impl->Map(virtual_addr, offset, size,
                      ToWindowsProt(std::bit_cast<Core::MemoryProt>(prot)), fd);
-#else
-    return impl->Map(virtual_addr, offset, size, ToPosixProt(std::bit_cast<Core::MemoryProt>(prot)),
-                     fd);
-#endif
 }
 
 VAddr AddressSpace::Unmap(VAddr virtual_addr, u64* size) {
@@ -945,21 +678,8 @@ void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms)
 }
 
 boost::icl::interval_set<VAddr> AddressSpace::GetUsableRegions() {
-#ifdef _WIN32
     // On Windows, we need to obtain the accessible intervals from the implementation's regions.
     return impl->GetUsableRegions();
-#else
-    // On Linux and Mac, the memory space is fully represented by the three major regions
-    boost::icl::interval_set<VAddr> reserved_regions;
-    VAddr system_managed_addr = reinterpret_cast<VAddr>(system_managed_base);
-    VAddr system_reserved_addr = reinterpret_cast<VAddr>(system_reserved_base);
-    VAddr user_addr = reinterpret_cast<VAddr>(user_base);
-
-    reserved_regions.insert({system_managed_addr, system_managed_addr + system_managed_size});
-    reserved_regions.insert({system_reserved_addr, system_reserved_addr + system_reserved_size});
-    reserved_regions.insert({user_addr, user_addr + user_size});
-    return reserved_regions;
-#endif
 }
 
 } // namespace Core

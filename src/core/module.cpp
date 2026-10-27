@@ -129,7 +129,6 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
     ASSERT_MSG(result == ORBIS_OK, "Failed to reserve memory for module {}", name);
     LOG_INFO(Core_Linker, "Loading module {} to {}", name, fmt::ptr(*out_addr));
 
-#ifdef ARCH_X86_64
     // Initialize trampoline generator.
     VAddr trampoline_vaddr = base_virtual_addr + aligned_base_size;
     void* trampoline_addr = std::bit_cast<void*>(trampoline_vaddr);
@@ -138,7 +137,6 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
                                MemoryMapFlags::Fixed, VMAType::Code, name);
     ASSERT_MSG(result == ORBIS_OK, "Failed to map trampoline area for module {}", name);
     RegisterPatchModule(*out_addr, aligned_base_size, trampoline_addr, TrampolineSize);
-#endif
 
     LOG_INFO(Core_Linker, "======== Load Module to Memory ========");
     LOG_INFO(Core_Linker, "base_virtual_addr ......: {:#018x}", base_virtual_addr);
@@ -180,10 +178,8 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
         }
     };
 
-#ifdef ARCH_X86_64
     // Static patching rewrites the functions of the executable segments ahead of time. Windows
     // uses it for guest red-zone protection, macOS to apply its CPU patches.
-#if defined(_WIN32)
     // Also without red-zone protection: the SSE4a instructions too short for a jump (4-byte
     // EXTRQ/INSERTQ) are relocated with their neighbours instead of trapping every time they run.
     // The game's job workers spent ~16% of their time in those exceptions on Intel CPUs (10-26
@@ -194,14 +190,8 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
     }();
     const bool use_static_patching =
         static_cpu_patching || WindowsGuestRedZoneProtection::IsStaticPatchingEnabled();
-#elif defined(__APPLE__)
-    constexpr bool use_static_patching = true;
-#else
-    constexpr bool use_static_patching = false;
-#endif
     std::vector<std::pair<VAddr, u64>> executable_segments;
     std::vector<uintptr_t> function_starts;
-#endif
     for (u16 i = 0; i < elf_header.e_phnum; i++) {
         const auto header_type = elf.ElfPheaderTypeStr(elf_pheader[i].p_type);
         switch (elf_pheader[i].p_type) {
@@ -223,14 +213,12 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
             LOG_INFO(Core_Linker, "segment_mode ..........: {}", segment_mode);
 
             add_segment(elf_pheader[i]);
-#ifdef ARCH_X86_64
             if (elf_pheader[i].p_flags & PF_EXEC) {
                 PrePatchInstructions(segment_addr, segment_file_size);
                 if (use_static_patching) {
                     executable_segments.emplace_back(segment_addr, segment_file_size);
                 }
             }
-#endif
             break;
         }
         case PT_DYNAMIC:
@@ -271,12 +259,10 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
             const VAddr eh_hdr_end = eh_hdr_start + eh_frame_hdr_size;
             Dwarf::EHHeaderInfo hdr_info;
             if (Dwarf::DecodeEHHdr(eh_hdr_start, eh_hdr_end, hdr_info)) {
-#ifdef ARCH_X86_64
                 if (use_static_patching &&
                     !Dwarf::DecodeEHHdrTable(hdr_info, eh_hdr_end, function_starts)) {
                     LOG_ERROR(Core_Linker, "Failed to decode EH frame search table for {}", name);
                 }
-#endif
                 eh_frame_addr = hdr_info.eh_frame_ptr - base_virtual_addr;
                 if (eh_frame_hdr_addr > eh_frame_addr) {
                     eh_frame_size = (eh_frame_hdr_addr - eh_frame_addr);
@@ -307,7 +293,6 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
         }
     }
 
-#ifdef ARCH_X86_64
     // The game's memory patches are applied first, so that the code decoded here is the code
     // that executes.
     if (use_static_patching) {
@@ -369,7 +354,6 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
                      total.uncovered_unsupported_cpu_patch_instruction_count);
         }
     }
-#endif
 }
 
 void Module::LoadDynamicInfo() {

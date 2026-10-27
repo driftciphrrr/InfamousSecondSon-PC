@@ -11,11 +11,9 @@
 #include "common/game_serial.h"
 #include "common/path_util.h"
 
-#ifdef _WIN32
 #include <windows.h>
 #include <shobjidl.h>
 #pragma comment(lib, "ole32.lib")
-#endif
 
 namespace App {
 
@@ -24,7 +22,6 @@ namespace {
 /// A game_path.txt beside the exe makes a copied build choose its own game without changing the
 /// shared AppData settings used by other builds. Fall back to the regular per-user location.
 std::filesystem::path ExecutableGamePathFile() {
-#ifdef _WIN32
     std::vector<wchar_t> buffer(512);
     while (buffer.size() < 32768) {
         const DWORD length = GetModuleFileNameW(nullptr, buffer.data(),
@@ -38,7 +35,6 @@ std::filesystem::path ExecutableGamePathFile() {
         }
         buffer.resize(buffer.size() * 2);
     }
-#endif
     return {};
 }
 
@@ -73,7 +69,6 @@ void RememberGameFolder(const std::filesystem::path& folder) {
     }
 }
 
-#ifdef _WIN32
 /// Asks for the game's folder with the system folder picker. Empty if cancelled.
 std::filesystem::path PickGameFolder() {
     std::filesystem::path picked;
@@ -101,7 +96,6 @@ std::filesystem::path PickGameFolder() {
     }
     return picked;
 }
-#endif
 
 } // Anonymous namespace
 
@@ -172,7 +166,6 @@ std::optional<std::filesystem::path> FindGameFolder() {
             }
         }
     }
-#ifdef _WIN32
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, AppName,
                              "Select the folder of your inFAMOUS Second Son game dump "
                              "(CUSA00004 or CUSA00223). Select the folder containing the game, "
@@ -193,9 +186,6 @@ std::optional<std::filesystem::path> FindGameFolder() {
                                  "(CUSA00004 or CUSA00223) dump with eboot.bin and sce_sys.",
                                  nullptr);
     }
-#else
-    return std::nullopt;
-#endif
 }
 
 } // namespace App

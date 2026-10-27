@@ -35,11 +35,7 @@ namespace Core::FileSys {
 [[nodiscard]] std::optional<std::filesystem::path> ResolveGameRoot(
     const std::filesystem::path& root);
 
-#ifdef _WIN64
 inline constexpr bool NeedsCaseInsensitiveSearch = false;
-#else
-inline constexpr bool NeedsCaseInsensitiveSearch = true;
-#endif
 
 class MntPoints {
 public:

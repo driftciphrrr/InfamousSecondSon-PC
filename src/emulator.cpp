@@ -44,14 +44,8 @@
 #include "render/cache_storage.h"
 #include "render/renderdoc.h"
 
-#ifdef _WIN32
 #include <WinSock2.h>
-#endif
 
-#ifndef _WIN32
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
 #include <core/file_format/npbind.h>
 
 Frontend::WindowSDL* g_window = nullptr;
@@ -66,7 +60,6 @@ std::mutex exit_mutex{};
 
 Emulator::Emulator() {
     // Initialize NT API functions, set high priority and disable WER
-#ifdef _WIN32
     Common::NtApi::Initialize();
     SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     SetErrorMode(SetErrorMode(0) | SEM_NOGPFAULTERRORBOX);
@@ -74,7 +67,6 @@ Emulator::Emulator() {
     WORD versionWanted = MAKEWORD(2, 2);
     WSADATA wsaData;
     WSAStartup(versionWanted, &wsaData);
-#endif
     std::at_quick_exit([]() { Common::Singleton<Core::Emulator>::Instance()->Shutdown(); });
 }
 
@@ -474,14 +466,10 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     LOG_INFO(Config, "General isDevKit: {}", EmulatorSettings.IsDevKit());
     LOG_INFO(Config, "General isConnectedToNetwork: {}", EmulatorSettings.IsConnectedToNetwork());
     LOG_INFO(Config, "General isonline serviceEnabled: {}", EmulatorSettings.IsOnlineEnabled());
-#ifdef _WIN32
     LOG_INFO(Config, "General isRedZonePatchingEnabled: {}",
              EmulatorSettings.IsRedZonePatchingEnabled());
-#endif
     LOG_INFO(Config, "Log skipDuplicate: {}", EmulatorSettings.IsLogSkipDuplicate());
-#ifdef _WIN32
     LOG_INFO(Config, "Log type: {}", EmulatorSettings.GetLogType());
-#endif
     LOG_INFO(Config, "GPU isNullGpu: {}", EmulatorSettings.IsNullGPU());
     LOG_INFO(Config, "GPU readbacksMode: {}", EmulatorSettings.GetReadbacksMode());
     LOG_INFO(Config, "GPU readbackLinearImages: {}",
@@ -490,9 +478,6 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     LOG_INFO(Config, "GPU shouldDumpShaders: {}", EmulatorSettings.IsDumpShaders());
     LOG_INFO(Config, "GPU vblankFrequency: {}", EmulatorSettings.GetVblankFrequency());
     LOG_INFO(Config, "GPU shouldCopyGPUBuffers: {}", EmulatorSettings.IsCopyGpuBuffers());
-#ifdef __linux__
-    LOG_INFO(Config, "GPU userfaultfdTracking: {}", EmulatorSettings.IsUserfaultfdTracking());
-#endif
     LOG_INFO(Config, "GPU inlineFetchShader: {}", EmulatorSettings.IsInlineFetchShader());
     LOG_INFO(Config, "GPU asyncShaderCompile: {}", EmulatorSettings.IsAsyncShaderCompile());
     LOG_INFO(Config, "Vulkan gpuId: {}", EmulatorSettings.GetGpuId());
@@ -544,13 +529,11 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
         LOG_INFO(Loader, "Files found in game mods folder");
     }
 
-#ifdef _WIN32
     // Enable red-zone patching if the setting is enabled
     if (EmulatorSettings.IsRedZonePatchingEnabled()) {
         WindowsGuestRedZoneProtection::SetActiveMode(
             WindowsGuestRedZoneProtectionMode::StaticPatching);
     }
-#endif
 
     // Create stdin/stdout/stderr
     Common::Singleton<FileSys::HandleTable>::Instance()->CreateStdHandles();
@@ -758,7 +741,6 @@ void Emulator::Restart(std::filesystem::path eboot_path,
             std::this_thread::sleep_for(std::chrono::minutes(1));
         }
     }
-#if defined(_WIN32)
     std::wstring cmdline;
     // Emulator executable
     const auto executable = Common::UTF8ToUTF16W(executableName);
@@ -785,28 +767,6 @@ void Emulator::Restart(std::filesystem::path eboot_path,
 
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-#else
-    std::vector<char*> argv;
-
-    // Emulator executable
-    argv.push_back(const_cast<char*>(executableName));
-
-    for (const auto& arg : args) {
-        argv.push_back(const_cast<char*>(arg.c_str()));
-    }
-    argv.push_back(nullptr);
-
-    pid_t pid = fork();
-    if (pid == 0) {
-        // Child process - execute the new instance
-        execvp(executableName, argv.data());
-        std::cerr << "Failed to restart game: execvp failed" << std::endl;
-        std::quick_exit(1);
-    } else if (pid < 0) {
-        std::cerr << "Failed to restart game: fork failed" << std::endl;
-        std::quick_exit(1);
-    }
-#endif
 
     std::quick_exit(0);
 }

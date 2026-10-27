@@ -6,9 +6,6 @@
 #include "common/types.h"
 #include "exception_codes.h"
 
-#ifndef _WIN32
-#include <sys/signal.h>
-#endif
 
 namespace Core::Loader {
 class SymbolsResolver;
@@ -132,13 +129,8 @@ struct Ucontext {
     int __spare[4];
     int field7_0x4f4[3];
 
-#ifndef _WIN32
-    explicit Ucontext(siginfo_t const* inf, ucontext_t* raw_context);
-    ucontext_t* host_context;
-#else
     explicit Ucontext(PCONTEXT context);
     PCONTEXT host_context;
-#endif
     void SyncHostFromGuest();
 };
 

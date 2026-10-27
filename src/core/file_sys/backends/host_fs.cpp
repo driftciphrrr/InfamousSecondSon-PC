@@ -5,9 +5,6 @@
 #include <fstream>
 #include <system_error>
 
-#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
-#include <sys/stat.h>
-#endif
 
 #include "common/string_util.h"
 #include "core/file_sys/backends/host_fs.h"
@@ -70,27 +67,6 @@ bool HostFile::IsOpen() const {
 void HostFile::Stat(FileStat& out) {
     out.size = Size();
     out.is_directory = false;
-#if defined(__linux__) || defined(__FreeBSD__)
-    struct stat st = {};
-    if (::stat(m_path.string().c_str(), &st) == 0) {
-        out.mtime_sec = static_cast<s64>(st.st_mtim.tv_sec);
-        out.mtime_nsec = static_cast<s64>(st.st_mtim.tv_nsec);
-        out.atime_sec = static_cast<s64>(st.st_atim.tv_sec);
-        out.atime_nsec = static_cast<s64>(st.st_atim.tv_nsec);
-        out.ctime_sec = static_cast<s64>(st.st_ctim.tv_sec);
-        out.ctime_nsec = static_cast<s64>(st.st_ctim.tv_nsec);
-    }
-#elif defined(__APPLE__)
-    struct stat st = {};
-    if (::stat(m_path.string().c_str(), &st) == 0) {
-        out.mtime_sec = static_cast<s64>(st.st_mtimespec.tv_sec);
-        out.mtime_nsec = static_cast<s64>(st.st_mtimespec.tv_nsec);
-        out.atime_sec = static_cast<s64>(st.st_atimespec.tv_sec);
-        out.atime_nsec = static_cast<s64>(st.st_atimespec.tv_nsec);
-        out.ctime_sec = static_cast<s64>(st.st_ctimespec.tv_sec);
-        out.ctime_nsec = static_cast<s64>(st.st_ctimespec.tv_nsec);
-    }
-#else
     std::error_code ec;
     const auto ft = std::filesystem::last_write_time(m_path, ec);
     if (!ec) {
@@ -105,7 +81,6 @@ void HostFile::Stat(FileStat& out) {
         out.ctime_sec = out.mtime_sec;
         out.ctime_nsec = out.mtime_nsec;
     }
-#endif
 }
 
 HostDirectory::HostDirectory(const std::filesystem::path& root) : m_root(root) {

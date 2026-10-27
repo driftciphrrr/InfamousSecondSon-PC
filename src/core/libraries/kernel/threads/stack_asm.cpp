@@ -1,9 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#if defined(__x86_64__)
 asm(".att_syntax prefix");
-#endif
 
 #if defined(__x86_64__)
 
@@ -14,7 +12,6 @@ _runOnAnotherStack:
   pushq %r13
 )");
 
-#ifdef _WIN32
 
 asm(R"(
   pushq %r14
@@ -30,7 +27,6 @@ asm(R"(
   movq %rcx, %gs:0x10 # teb->stack_top = 0
 )");
 
-#endif
 
 asm(R"(
   movq %rsp, %r12
@@ -42,7 +38,6 @@ asm(R"(
   movq %r12, %rsp
 )");
 
-#ifdef _WIN32
 
 asm(R"(
   # restore stack check registers
@@ -52,7 +47,6 @@ asm(R"(
   popq %r14
 )");
 
-#endif
 
 asm(R"(
   popq %r13

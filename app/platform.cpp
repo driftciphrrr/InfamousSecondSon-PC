@@ -3,7 +3,6 @@
 
 #include "app/platform.h"
 
-#ifdef _WIN32
 #include <windows.h>
 #include <timeapi.h>
 #include <cstdio>
@@ -29,12 +28,10 @@ extern "C" {
 __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 }
-#endif
 
 namespace App::Platform {
 
 void ConfigureProcess() {
-#ifdef _WIN32
     // The exe is a Windows app (no console window, like any PC game). INFAMOUS_CONSOLE=1 opens
     // one for the log; started from a terminal, the log goes to that terminal.
     if (const char* console = std::getenv("INFAMOUS_CONSOLE"); console && console[0] == '1') {
@@ -85,11 +82,9 @@ void ConfigureProcess() {
         }
     }}.detach();
 #endif
-#endif
 }
 
 bool ClaimSingleInstance() {
-#ifdef _WIN32
     // Held until the process ends.
     CreateMutexW(nullptr, TRUE, L"Local\\InfamousSecondSonPC.Running");
     if (GetLastError() != ERROR_ALREADY_EXISTS) {
@@ -119,9 +114,6 @@ bool ClaimSingleInstance() {
         SetForegroundWindow(search.found);
     }
     return false;
-#else
-    return true;
-#endif
 }
 
 } // namespace App::Platform

@@ -3,9 +3,6 @@
 
 #pragma once
 
-#if __unix__
-#include <pthread.h>
-#endif
 
 namespace Common {
 

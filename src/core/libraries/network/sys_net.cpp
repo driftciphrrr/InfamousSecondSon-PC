@@ -247,7 +247,6 @@ int PS4_SYSV_ABI sys_socket(int family, int type, int protocol) {
     return sys_socketex(nullptr, family, type, protocol);
 }
 
-#ifdef _WIN32
 int socketpair(int family, int type, int protocol, net_socket fd[2]) {
     if (family != AF_UNIX && family != AF_INET) {
         *Libraries::Kernel::__Error() = ORBIS_NET_EPROTONOSUPPORT;
@@ -305,7 +304,6 @@ fail1:
     closesocket(listener);
     return -1;
 }
-#endif
 
 int PS4_SYSV_ABI sys_socketpair(int family, int type, int protocol, int sv[2]) {
     if (sv == nullptr) {

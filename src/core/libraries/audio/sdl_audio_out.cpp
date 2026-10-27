@@ -16,10 +16,8 @@
 #include "core/libraries/kernel/threads.h"
 
 // SIMD support detection
-#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #define HAS_SSE2
-#endif
 
 #define SDL_INVALID_AUDIODEVICEID 0
 
@@ -142,13 +140,7 @@ private:
         // Allocate aligned internal buffer for SIMD operations
         internal_buffer_size = buffer_frames * sizeof(float) * num_channels;
 
-#ifdef _WIN32
         internal_buffer = _aligned_malloc(internal_buffer_size, AUDIO_BUFFER_ALIGNMENT);
-#else
-        if (posix_memalign(&internal_buffer, AUDIO_BUFFER_ALIGNMENT, internal_buffer_size) != 0) {
-            internal_buffer = nullptr;
-        }
-#endif
 
         if (!internal_buffer) {
             LOG_ERROR(Lib_AudioOut, "Failed to allocate aligned audio buffer of size {}",
@@ -183,11 +175,7 @@ private:
 
     void FreeAlignedBuffer() {
         if (internal_buffer) {
-#ifdef _WIN32
             _aligned_free(internal_buffer);
-#else
-            free(internal_buffer);
-#endif
             internal_buffer = nullptr;
         }
     }

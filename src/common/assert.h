@@ -14,11 +14,7 @@
 void assert_fail_impl();
 [[noreturn]] void unreachable_impl();
 
-#ifdef _MSC_VER
 #define APP_NO_INLINE __declspec(noinline)
-#else
-#define APP_NO_INLINE __attribute__((cold, noinline))
-#endif
 
 namespace Common {
 

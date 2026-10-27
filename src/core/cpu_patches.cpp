@@ -27,15 +27,7 @@
 #include "core/tls.h"
 #include "cpu_patches.h"
 
-#ifdef _WIN32
 #include <windows.h>
-#else
-#if defined(__FreeBSD__)
-#include <machine/npx.h>
-#endif
-#include <pthread.h>
-#include <sys/ucontext.h>
-#endif
 
 using namespace Xbyak::util;
 
@@ -101,7 +93,6 @@ static bool FilterTcbAccess(const ZydisDecodedOperand* operands) {
            dst_op.reg.value <= ZYDIS_REGISTER_R15;
 }
 
-#if defined(_WIN32)
 static void RetrieveTcbPointer(Xbyak::Reg dst, Xbyak::CodeGenerator& c, ZyanI64 offset) {
     // The following logic is based on the Kernel32.dll asm of TlsGetValue
     static constexpr u32 TlsSlotsOffset = 0x1480;
@@ -128,28 +119,18 @@ static void RetrieveTcbPointer(Xbyak::Reg dst, Xbyak::CodeGenerator& c, ZyanI64 
         c.mov(dst, qword[dst + offset]);
     }
 }
-#endif
 
 static void GenerateTcbAccess(void* /* address */, const ZydisDecodedOperand* operands,
                               Xbyak::CodeGenerator& c) {
     const auto dst = ZydisToXbyakRegisterOperand(operands[0]);
 
-#if defined(_WIN32)
     RetrieveTcbPointer(dst, c, operands[1].mem.disp.value);
-#else
-    const auto src = ZydisToXbyakMemoryOperand(operands[1]);
-
-    // Replace fs read with gs read.
-    c.putSeg(gs);
-    c.mov(dst, src);
-#endif
 }
 
 static void GenerateTcbCompare(void* /* address */, const ZydisDecodedOperand* operands,
                                Xbyak::CodeGenerator& c) {
     const auto dst = ZydisToXbyakRegisterOperand(operands[0]);
 
-#if defined(_WIN32)
     // Prepare a scratch register. Use rax where possible, rbx if rax is in use.
     const Xbyak::Reg64 scratch = operands[0].reg.value == ZYDIS_REGISTER_RAX ? rbx : rax;
 
@@ -168,20 +149,12 @@ static void GenerateTcbCompare(void* /* address */, const ZydisDecodedOperand* o
     c.pop(scratch);
     c.popfq();
     c.lea(rsp, ptr[rsp + 128]);
-#else
-    const auto src = ZydisToXbyakMemoryOperand(operands[1]);
-
-    // Replace fs compare with gs compare.
-    c.putSeg(gs);
-    c.cmp(dst, src);
-#endif
 }
 
 static void GenerateTcbExclusiveOr(void* /* address */, const ZydisDecodedOperand* operands,
                                    Xbyak::CodeGenerator& c) {
     const auto dst = ZydisToXbyakRegisterOperand(operands[0]);
 
-#if defined(_WIN32)
     // Prepare a scratch register. Use rax where possible, rbx if rax is in use.
     const Xbyak::Reg64 scratch = operands[0].reg.value == ZYDIS_REGISTER_RAX ? rbx : rax;
 
@@ -200,13 +173,6 @@ static void GenerateTcbExclusiveOr(void* /* address */, const ZydisDecodedOperan
     c.pop(scratch);
     c.popfq();
     c.lea(rsp, ptr[rsp + 128]);
-#else
-    const auto src = ZydisToXbyakMemoryOperand(operands[1]);
-
-    // Replace fs xor with gs xor.
-    c.putSeg(gs);
-    c.xor_(dst, src);
-#endif
 }
 
 static bool FilterNoSSE4a(const ZydisDecodedOperand*) {
@@ -529,11 +495,7 @@ struct PatchInfo {
 
 constexpr size_t NearJumpSize = 5;
 
-#if defined(_WIN32)
 static const bool need_tcb_trampoline = true;
-#else
-static const bool need_tcb_trampoline = false;
-#endif
 
 static const std::unordered_map<ZydisMnemonic, std::vector<PatchInfo>> Patches = {
     // SSE4a
@@ -542,13 +504,11 @@ static const std::unordered_map<ZydisMnemonic, std::vector<PatchInfo>> Patches =
     {ZYDIS_MNEMONIC_MOVNTSS, {{FilterNoSSE4a, ReplaceMOVNTSS, false}}},
     {ZYDIS_MNEMONIC_MOVNTSD, {{FilterNoSSE4a, ReplaceMOVNTSD, false}}},
 
-#if !defined(__APPLE__)
     // FS segment patches
     // For most of these, Windows needs a trampoline while other platforms do not.
     {ZYDIS_MNEMONIC_XOR, {{FilterTcbAccess, GenerateTcbExclusiveOr, need_tcb_trampoline}}},
     {ZYDIS_MNEMONIC_MOV, {{FilterTcbAccess, GenerateTcbAccess, need_tcb_trampoline}}},
     {ZYDIS_MNEMONIC_CMP, {{FilterTcbAccess, GenerateTcbCompare, need_tcb_trampoline}}}
-#endif
 };
 
 static std::once_flag init_flag;
@@ -723,29 +683,9 @@ static bool Is4ByteExtrqOrInsertq(void* code_address) {
 }
 
 static void* GetXmmPointer(void* ctx, u8 index) {
-#if defined(_WIN32)
 #define CASE(index)                                                                                \
     case index:                                                                                    \
         return (void*)(&((EXCEPTION_POINTERS*)ctx)->ContextRecord->Xmm##index.Low)
-#elif defined(__APPLE__)
-#define CASE(index)                                                                                \
-    case index:                                                                                    \
-        return (void*)(&((ucontext_t*)ctx)->uc_mcontext->__fs.__fpu_xmm##index);
-#elif defined(__FreeBSD__)
-    // In mc_fpstate
-    // See <machine/npx.h> for the internals of mc_fpstate[].
-#define CASE(index)                                                                                \
-    case index: {                                                                                  \
-        auto& mctx = ((ucontext_t*)ctx)->uc_mcontext;                                              \
-        ASSERT(mctx.mc_fpformat == _MC_FPFMT_XMM);                                                 \
-        auto* s_fpu = (struct savefpu*)(&mctx.mc_fpstate[0]);                                      \
-        return (void*)(&(s_fpu->sv_xmm[0]));                                                       \
-    }
-#else
-#define CASE(index)                                                                                \
-    case index:                                                                                    \
-        return (void*)(&((ucontext_t*)ctx)->uc_mcontext.fpregs->_xmm[index].element[0])
-#endif
     switch (index) {
         CASE(0);
         CASE(1);
@@ -772,15 +712,7 @@ static void* GetXmmPointer(void* ctx, u8 index) {
 }
 
 static void IncrementRip(void* ctx, u64 length) {
-#if defined(_WIN32)
     ((EXCEPTION_POINTERS*)ctx)->ContextRecord->Rip += length;
-#elif defined(__APPLE__)
-    ((ucontext_t*)ctx)->uc_mcontext->__ss.__rip += length;
-#elif defined(__FreeBSD__)
-    ((ucontext_t*)ctx)->uc_mcontext.mc_rip += length;
-#else
-    ((ucontext_t*)ctx)->uc_mcontext.gregs[REG_RIP] += length;
-#endif
 }
 
 static bool TryExecuteIllegalInstruction(void* ctx, void* code_address) {
@@ -969,7 +901,6 @@ bool IsStaticPatchingEnabled() noexcept {
 } // namespace WindowsGuestRedZoneProtection
 
 // macOS shares the function decoder and relocator to apply its CPU patches ahead of time.
-#if defined(_WIN32) || defined(__APPLE__)
 
 namespace {
 
@@ -2235,17 +2166,6 @@ RedZonePatchResult PatchCpuInstructionsStatically(u64 segment_addr, u64 segment_
     return result;
 }
 
-#else
-
-RedZonePatchResult PatchRedZoneMemoryInstructions(u64, u64, std::span<const uintptr_t>) {
-    return {};
-}
-
-RedZonePatchResult PatchCpuInstructionsStatically(u64, u64, std::span<const uintptr_t>) {
-    return {};
-}
-
-#endif
 
 // ============================================================================
 // End Windows static guest red-zone protection
@@ -2257,14 +2177,10 @@ static bool PatchesAccessViolationHandler(void* context, void* /* fault_address 
 
 static bool PatchesIllegalInstructionHandler(void* context) {
     void* code_address = Common::GetRip(context);
-#if defined(_WIN32)
     // Windows static guest red-zone protection
     const bool inspect_short_cpu_patch =
         !WindowsGuestRedZoneProtection::IsStaticPatchingEnabled() ||
         GetContainingModule(code_address) != nullptr;
-#else
-    constexpr bool inspect_short_cpu_patch = true;
-#endif
     if (inspect_short_cpu_patch && // Windows static guest red-zone protection
         Is4ByteExtrqOrInsertq(code_address)) {
         // The instruction is not big enough for a relative jump, don't try to patch it and pass it
@@ -2333,13 +2249,6 @@ u8* AllocateTrampolineSpace(const void* module_address, u64 size) {
 }
 
 void PrePatchInstructions(u64 segment_addr, u64 segment_size) {
-#if !defined(_WIN32) && !defined(__APPLE__)
-    // Linux and others have an FS segment pointing to valid memory, so continue to do full
-    // ahead-of-time patching for now until a better solution is worked out.
-    if (!Patches.empty()) {
-        TryPatchAot(reinterpret_cast<void*>(segment_addr), segment_size);
-    }
-#endif
 }
 
 } // namespace Core

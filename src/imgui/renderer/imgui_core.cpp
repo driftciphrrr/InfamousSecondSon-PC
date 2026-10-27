@@ -8,12 +8,10 @@
 #include <filesystem>
 #include <string>
 #include <SDL3/SDL_events.h>
-#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#endif
 #include <imgui.h>
 
 #include "common/path_util.h"
@@ -118,7 +116,6 @@ void Initialize(const ::Render::Vk::Instance& instance, const Frontend::WindowSD
                                 font_cfg, true);
 
     // The PC settings overlay in the game's pause menu.
-#ifdef _WIN32
     if (char windir[MAX_PATH]{}; GetWindowsDirectoryA(windir, MAX_PATH) != 0) {
         const std::string path = std::string{windir} + "\\Fonts\\bahnschrift.ttf";
         if (std::filesystem::exists(path)) {
@@ -127,7 +124,6 @@ void Initialize(const ::Render::Vk::Instance& instance, const Frontend::WindowSD
             game_menu_font = io.Fonts->AddFontFromFileTTF(path.c_str(), 64.0f, &menu_cfg);
         }
     }
-#endif
 
     // Let the atlas size grow to the largest image the device can create,
     // floored to the power of two the packer requires.

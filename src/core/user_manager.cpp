@@ -99,17 +99,10 @@ enum class TransferOption : s32 {
 };
 TransferOption AskMigrationOption() {
     TransferOption user_choice = TransferOption::Nothing;
-#ifndef _WIN32
-    SDL_MessageBoxButtonData btns[4]
-#else
     SDL_MessageBoxButtonData btns[3]
-#endif
         {
             {0, 0, "Copy"},
             {0, 1, "Move"},
-#ifndef _WIN32
-            {0, 2, "Move and link back"},
-#endif
             {0, 3, "Do nothing"},
         };
     SDL_MessageBoxData msg_box{
@@ -119,16 +112,9 @@ TransferOption AskMigrationOption() {
         "The save and trophy locations have been updated, and save/trophy "
         "files have been detected  in the old location.\n"
         "Do you wish to copy them over, move them over, "
-#ifndef _WIN32
-        "move and link back to the original the original location, "
-#endif
         "or continue without doing anything?",
 
-#ifndef _WIN32
-        4,
-#else
         3,
-#endif
         btns,
         nullptr,
     };

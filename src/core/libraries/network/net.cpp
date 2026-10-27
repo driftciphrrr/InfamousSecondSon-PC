@@ -89,7 +89,6 @@ auto NetErrorHandler(auto f) -> decltype(f()) {
 
 // Returns the number of bytes currently sitting in the socket's send or receive queue.
 static s32 GetQueueLength(net_socket sock, bool send_queue) {
-#ifdef _WIN32
     if (!send_queue) {
         u_long available = 0;
         if (::ioctlsocket(sock, FIONREAD, &available) == 0) {
@@ -98,21 +97,6 @@ static s32 GetQueueLength(net_socket sock, bool send_queue) {
     }
     // Windows has no way to query the send queue depth.
     return 0;
-#elif defined(__APPLE__)
-    if (send_queue) {
-        int pending = 0;
-        socklen_t len = sizeof(pending);
-        if (::getsockopt(sock, SOL_SOCKET, SO_NWRITE, &pending, &len) == 0) {
-            return pending;
-        }
-        return 0;
-    }
-    int available = 0;
-    return ::ioctl(sock, FIONREAD, &available) == 0 ? available : 0;
-#else
-    int pending = 0;
-    return ::ioctl(sock, send_queue ? TIOCOUTQ : FIONREAD, &pending) == 0 ? pending : 0;
-#endif
 }
 
 // Datagram sockets have no state machine, so they are always reported as opened.
@@ -121,38 +105,6 @@ static s32 GetSocketState(net_socket sock, int socket_type) {
         return ORBIS_NET_SOCKINFO_STATE_OPENED;
     }
 
-#if defined(__linux__)
-    tcp_info tcp{};
-    socklen_t tcp_len = sizeof(tcp);
-    if (::getsockopt(sock, IPPROTO_TCP, TCP_INFO, &tcp, &tcp_len) == 0) {
-        switch (tcp.tcpi_state) {
-        case TCP_ESTABLISHED:
-            return ORBIS_NET_SOCKINFO_STATE_ESTABLISHED;
-        case TCP_SYN_SENT:
-            return ORBIS_NET_SOCKINFO_STATE_SYN_SENT;
-        case TCP_SYN_RECV:
-            return ORBIS_NET_SOCKINFO_STATE_SYN_RECEIVED;
-        case TCP_FIN_WAIT1:
-            return ORBIS_NET_SOCKINFO_STATE_FIN_WAIT_1;
-        case TCP_FIN_WAIT2:
-            return ORBIS_NET_SOCKINFO_STATE_FIN_WAIT_2;
-        case TCP_TIME_WAIT:
-            return ORBIS_NET_SOCKINFO_STATE_TIME_WAIT;
-        case TCP_CLOSE:
-            return ORBIS_NET_SOCKINFO_STATE_CLOSED;
-        case TCP_CLOSE_WAIT:
-            return ORBIS_NET_SOCKINFO_STATE_CLOSE_WAIT;
-        case TCP_LAST_ACK:
-            return ORBIS_NET_SOCKINFO_STATE_LAST_ACK;
-        case TCP_LISTEN:
-            return ORBIS_NET_SOCKINFO_STATE_LISTEN;
-        case TCP_CLOSING:
-            return ORBIS_NET_SOCKINFO_STATE_CLOSING;
-        default:
-            break;
-        }
-    }
-#elif defined(_WIN32)
     TCP_INFO_v0 tcp{};
     DWORD version = 0;
     DWORD returned = 0;
@@ -185,7 +137,6 @@ static s32 GetSocketState(net_socket sock, int socket_type) {
             break;
         }
     }
-#endif
 
     // No way to read the real state (or the query failed), so infer a plausible one.
     int accepting = 0;
@@ -222,12 +173,6 @@ static void FillSockInfo(OrbisNetId id, Core::FileSys::File* file, OrbisNetSockI
         return;
     }
     const net_socket sock = *native;
-#ifndef _WIN32
-    const int socket_flags = ::fcntl(sock, F_GETFL, 0);
-    if (socket_flags != -1 && (socket_flags & O_NONBLOCK) != 0) {
-        info->flags |= ORBIS_NET_SOCKINFO_F_NONBLOCK;
-    }
-#endif
     sockaddr_in local{};
     socklen_t local_len = sizeof(local);
     if (::getsockname(sock, reinterpret_cast<sockaddr*>(&local), &local_len) == 0 &&
@@ -841,12 +786,10 @@ int PS4_SYSV_ABI sceNetEpollControl(OrbisNetId epollid, OrbisNetEpollFlag op, Or
                 return ORBIS_NET_ERROR_EBADF;
             }
 
-#ifndef __FreeBSD__
             epoll_event native_event = {.events = ConvertEpollEventsIn(event->events),
                                         .data = {.fd = id}};
             ASSERT(epoll_ctl(epoll->epoll_fd, EPOLL_CTL_ADD, *native_handle, &native_event) == 0);
             epoll->events.emplace_back(id, *event);
-#endif
             break;
         }
         case Core::FileSys::FileType::Resolver: {
@@ -891,12 +834,10 @@ int PS4_SYSV_ABI sceNetEpollControl(OrbisNetId epollid, OrbisNetEpollFlag op, Or
                 return ORBIS_NET_ERROR_EBADF;
             }
 
-#ifndef __FreeBSD__
             epoll_event native_event = {.events = ConvertEpollEventsIn(event->events),
                                         .data = {.fd = id}};
             ASSERT(epoll_ctl(epoll->epoll_fd, EPOLL_CTL_MOD, *native_handle, &native_event) == 0);
             *it = {id, *event};
-#endif
             break;
         }
         default:
@@ -934,10 +875,8 @@ int PS4_SYSV_ABI sceNetEpollControl(OrbisNetId epollid, OrbisNetEpollFlag op, Or
                 *sceNetErrnoLoc() = ORBIS_NET_EBADF;
                 return ORBIS_NET_ERROR_EBADF;
             }
-#ifndef __FreeBSD__
             ASSERT(epoll_ctl(epoll->epoll_fd, EPOLL_CTL_DEL, *native_handle, nullptr) == 0);
             epoll->events.erase(it);
-#endif
             break;
         }
         case Core::FileSys::FileType::Resolver: {
@@ -993,9 +932,6 @@ int PS4_SYSV_ABI sceNetEpollDestroy(OrbisNetId epollid) {
 
 int PS4_SYSV_ABI sceNetEpollWait(OrbisNetId epollid, OrbisNetEpollEvent* events, int maxevents,
                                  int timeout) {
-#ifdef __FreeBSD__
-    return 0;
-#else
     auto file = FDTable::Instance()->GetEpoll(epollid);
     if (!file) {
         *sceNetErrnoLoc() = ORBIS_NET_EBADF;
@@ -1010,15 +946,8 @@ int PS4_SYSV_ABI sceNetEpollWait(OrbisNetId epollid, OrbisNetEpollEvent* events,
     std::vector<epoll_event> native_events{static_cast<size_t>(maxevents)};
     int result = ORBIS_OK;
     if (sockets_waited_on) {
-#ifdef __linux__
-        const timespec epoll_timeout{.tv_sec = timeout / 1000000,
-                                     .tv_nsec = (timeout % 1000000) * 1000};
-        result = epoll_pwait2(epoll->epoll_fd, native_events.data(), maxevents,
-                              timeout < 0 ? nullptr : &epoll_timeout, nullptr);
-#else
         result = epoll_wait(epoll->epoll_fd, native_events.data(), maxevents,
                             timeout < 0 ? timeout : timeout / 1000);
-#endif
     }
 
     int i = 0;
@@ -1091,7 +1020,6 @@ int PS4_SYSV_ABI sceNetEpollWait(OrbisNetId epollid, OrbisNetEpollEvent* events,
         }
     }
     return i;
-#endif
 }
 
 int* PS4_SYSV_ABI sceNetErrnoLoc() {

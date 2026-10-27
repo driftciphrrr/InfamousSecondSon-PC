@@ -524,9 +524,7 @@ bool EmulatorSettingsImpl::TransferSettings() {
         setFromToml(s.size_limit, log, "sizeLimit");
         setFromToml(s.skip_duplicate, log, "skipDuplicate");
         setFromToml(s.sync, log, "sync");
-#ifdef _WIN32
         setFromToml(s.type, log, "type");
-#endif
     }
 
     if (og_data.contains("General")) {

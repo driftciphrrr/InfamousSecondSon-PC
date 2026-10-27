@@ -436,9 +436,6 @@ extern thread_local Pthread* g_curthread;
 
 void PthreadTestCancel();
 void PthreadCancelInterrupt() noexcept;
-#ifndef _WIN32
-bool IsPthreadCancelSignal(int native_signal) noexcept;
-#endif
 void PS4_SYSV_ABI posix_pthread_exit(void* status);
 
 void RegisterMutex(Core::Loader::SymbolsResolver* sym);

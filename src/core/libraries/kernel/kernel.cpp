@@ -29,11 +29,7 @@
 #include "core/libraries/libs.h"
 #include "core/libraries/network/sys_net.h"
 
-#ifdef _WIN64
 #include <Rpc.h>
-#else
-#include <uuid/uuid.h>
-#endif
 #include <common/singleton.h>
 #include <core/libraries/network/net_error.h>
 #include <core/libraries/network/sockets.h>
@@ -170,15 +166,10 @@ s32 PS4_SYSV_ABI sceKernelUuidCreate(OrbisKernelUuid* orbisUuid) {
     if (!orbisUuid) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
-#ifdef _WIN64
     UUID uuid;
     if (UuidCreate(&uuid) != RPC_S_OK) {
         return ORBIS_KERNEL_ERROR_EFAULT;
     }
-#else
-    uuid_t uuid;
-    uuid_generate(uuid);
-#endif
     std::memcpy(orbisUuid, &uuid, sizeof(OrbisKernelUuid));
     return ORBIS_OK;
 }

@@ -4,12 +4,7 @@
 #include "common/assert.h"
 #include "common/sampling_profiler.h"
 #include "common/thread.h"
-#ifdef _WIN32
 #include "common/ntapi.h"
-#else
-#include <csignal>
-#include <pthread.h>
-#endif
 #include "core/debug_state.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/orbis_error.h"
@@ -243,12 +238,6 @@ int PS4_SYSV_ABI posix_pthread_detach(PthreadT pthread) {
     return 0;
 }
 
-#ifndef _WIN32
-namespace {
-int HostPthreadCancelSignal() noexcept;
-void UnblockPthreadCancelSignal();
-} // namespace
-#endif
 
 #ifdef WIN32
 static DWORD RunThread(void* arg) {
@@ -269,9 +258,6 @@ static void* RunThread(void* arg) {
 
     curthread->native_thr->Initialize();
 
-#ifndef _WIN32
-    UnblockPthreadCancelSignal();
-#endif
 
     /* Run the current thread's start routine with argument: */
     auto* const stack =
@@ -654,46 +640,11 @@ enum class PthreadCancelType : u32 {
 
 namespace {
 
-#ifdef _WIN32
 void PthreadCancelApc(void*, void*, void*, PCONTEXT) {
     PthreadCancelInterrupt();
 }
-#else
-int HostPthreadCancelSignal() noexcept {
-#if defined(__APPLE__) || defined(__FreeBSD__)
-    return SIGUSR2;
-#else
-    return SIGRTMAX;
-#endif
-}
-
-void UnblockPthreadCancelSignal() {
-    sigset_t signal_set{};
-    sigemptyset(&signal_set);
-    sigaddset(&signal_set, HostPthreadCancelSignal());
-    ASSERT_MSG(::pthread_sigmask(SIG_UNBLOCK, &signal_set, nullptr) == 0,
-               "Failed to unblock pthread cancellation signal");
-}
-
-void HostPthreadCancelSignalHandler(int, siginfo_t*, void*) {
-    PthreadCancelInterrupt();
-}
-
-void InstallPthreadCancelSignalHandler() {
-    struct sigaction action{};
-    action.sa_sigaction = HostPthreadCancelSignalHandler;
-    // Async cancellation may terminate from this handler. Keep it on the normal guest stack
-    // because NativeThread::Exit tears down the alternate fault stack.
-    action.sa_flags = SA_SIGINFO;
-    sigfillset(&action.sa_mask);
-    ASSERT_MSG(sigaction(HostPthreadCancelSignal(), &action, nullptr) == 0,
-               "Failed to register pthread cancellation signal handler");
-    UnblockPthreadCancelSignal();
-}
-#endif
 
 void InterruptPthreadForCancellation(Pthread* thread) noexcept {
-#ifdef _WIN32
     USER_APC_OPTION option{};
     option.UserApcFlags = QueueUserApcFlagsSpecialUserApc;
     const u64 result = NtQueueApcThreadEx(reinterpret_cast<HANDLE>(thread->native_thr->GetHandle()),
@@ -701,13 +652,6 @@ void InterruptPthreadForCancellation(Pthread* thread) noexcept {
     if (result != 0) {
         LOG_ERROR(Lib_Kernel, "Failed to deliver pthread cancellation APC: {:#x}", result);
     }
-#else
-    const auto native_thread = reinterpret_cast<pthread_t>(thread->native_thr->GetHandle());
-    const int result = pthread_kill(native_thread, HostPthreadCancelSignal());
-    if (result != 0) {
-        LOG_ERROR(Lib_Kernel, "Failed to deliver pthread cancellation signal: {}", result);
-    }
-#endif
 }
 
 } // namespace
@@ -730,11 +674,6 @@ void PthreadCancelInterrupt() noexcept {
     }
 }
 
-#ifndef _WIN32
-bool IsPthreadCancelSignal(int native_signal) noexcept {
-    return native_signal == HostPthreadCancelSignal();
-}
-#endif
 
 int PS4_SYSV_ABI posix_pthread_cancel(PthreadT thread) {
     auto* thread_state = ThrState::Instance();
@@ -948,7 +887,6 @@ bool Pthread::HasDeliverableSignal() const {
     return FindPendingUnblockedSignal() != 0;
 }
 
-#ifdef _WIN32
 static void ExceptionHandler(void*, void*, void*, PCONTEXT ctx) {
     Ucontext u{ctx};
     Siginfo i{
@@ -959,19 +897,14 @@ static void ExceptionHandler(void*, void*, void*, PCONTEXT ctx) {
     };
     g_curthread->DispatchPendingSignals(&i, &u);
 }
-#endif
 
 void Pthread::WakeForSignal() {
-#ifdef _WIN32
     USER_APC_OPTION option;
     option.UserApcFlags = QueueUserApcFlagsSpecialUserApc;
 
     u64 res = NtQueueApcThreadEx(reinterpret_cast<HANDLE>(native_thr->GetHandle()), option,
                                  ExceptionHandler, nullptr, nullptr, nullptr);
     ASSERT(res == 0);
-#else
-    pthread_kill(reinterpret_cast<pthread_t>(native_thr->GetHandle()), SIGUSR1);
-#endif
 }
 
 void Pthread::SetGuestSigmask(Sigset const& mask) {
@@ -1117,29 +1050,11 @@ int Pthread::SetAffinity(const Cpuset* cpuset) {
     // when applying affinity even on strong hardware
     /*
     u64 mask = cpuset->bits;
-    #ifdef _WIN64
         DWORD_PTR affinity_mask = static_cast<DWORD_PTR>(mask);
         if (!SetThreadAffinityMask(reinterpret_cast<HANDLE>(handle), affinity_mask)) {
             return POSIX_EINVAL;
         }
 
-    #elif defined(__linux__)
-        cpu_set_t cpu_set;
-        CPU_ZERO(&cpu_set);
-
-        u64 mask = cpuset->bits;
-        for (int cpu = 0; cpu < std::min(64, CPU_SETSIZE); ++cpu) {
-            if (mask & (1ULL << cpu)) {
-                CPU_SET(cpu, &cpu_set);
-            }
-        }
-
-        int result =
-            pthread_setaffinity_np(static_cast<pthread_t>(handle), sizeof(cpu_set_t), &cpu_set);
-        if (result != 0) {
-            return POSIX_EINVAL;
-        }
-    #endif
     */
     return 0;
 }
@@ -1204,9 +1119,6 @@ int PS4_SYSV_ABI scePthreadSetaffinity(PthreadT thread, const u64 mask) {
 }
 
 void RegisterThread(Core::Loader::SymbolsResolver* sym) {
-#ifndef _WIN32
-    InstallPthreadCancelSignalHandler();
-#endif
 
     // Posix
     LIB_FUNCTION("Z4QosVuAsA0", "libScePosix", 1, "libkernel", posix_pthread_once);

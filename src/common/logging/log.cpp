@@ -12,19 +12,13 @@
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 
-#ifdef _WIN32
 #include <spdlog/sinks/msvc_sink.h>
 #include <spdlog/sinks/wincolor_sink.h>
 using spdlog_stdout = spdlog::sinks::sink;
-#else
-using spdlog_stdout = spdlog::sinks::stdout_color_sink_mt;
-#endif
 
 #include <spdlog/spdlog.h>
 
-#ifdef _WIN32
 #include <Windows.h>
-#endif
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -74,7 +68,6 @@ void VLog(Class log_class, Level level, const char* file, int line, const char* 
 
 template <typename T>
 static auto UpdateColorLevels(T sink) {
-#ifdef _WIN32
     using LogColor = std::uint16_t;
 
     const auto Grey = FOREGROUND_INTENSITY;
@@ -83,18 +76,6 @@ static auto UpdateColorLevels(T sink) {
     const auto Bright_yellow = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY;
     const auto Bright_red = FOREGROUND_RED | FOREGROUND_INTENSITY;
     const auto Bright_magenta = FOREGROUND_RED | FOREGROUND_BLUE | FOREGROUND_INTENSITY;
-#else
-    using LogColor = std::string_view;
-
-#define ESC "\x1b"
-    const auto Grey = ESC "[1;30m";
-    const auto Cyan = ESC "[0;36m";
-    const auto Bright_gray = ESC "[0;37m";
-    const auto Bright_yellow = ESC "[1;33m";
-    const auto Bright_red = ESC "[1;31m";
-    const auto Bright_magenta = ESC "[1;35m";
-#undef ESC
-#endif
 
     const std::unordered_map<spdlog::level, LogColor> colors{
         {spdlog::level::trace, Grey},       {spdlog::level::debug, Cyan},
@@ -125,16 +106,12 @@ void Setup(std::string_view log_filename) {
 
     // Setup console
 
-#ifdef _WIN32
     if (EmulatorSettings.GetLogType() == "wincolor") {
         g_console_sink = std::make_shared<spdlog::sinks::wincolor_stdout_sink_mt>();
     } else {
         g_console_sink = std::make_shared<spdlog::sinks::msvc_sink_mt>();
     }
 
-#else
-    g_console_sink = UpdateColorLevels(std::make_shared<spdlog_stdout>(spdlog::color_mode::always));
-#endif
 
     g_console_sink->set_pattern("%^%v%$");
 

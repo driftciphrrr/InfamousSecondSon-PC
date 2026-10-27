@@ -9,9 +9,7 @@
 #include <map>
 #include <string>
 #include <vector>
-#ifdef _WIN32
 #include <windows.h>
-#endif
 
 #include <fmt/format.h>
 
@@ -33,7 +31,6 @@ namespace {
 /// time per frame went from ~15 ms to 83-109 ms minutes into play with the same draws, which
 /// throttling (heat, power) would explain.
 std::string NvidiaGpuState() {
-#ifdef _WIN32
     struct Nvml {
         using Device = void*;
         int (*init)();
@@ -96,9 +93,6 @@ std::string NvidiaGpuState() {
     return fmt::format("GPU {} MHz (memory {} MHz), {} C, {:.0f} W, {}% busy; held back by: {}",
                        clock, memory_clock, temperature, milliwatts / 1000.0, utilization[0],
                        held.empty() ? "nothing" : held);
-#else
-    return {};
-#endif
 }
 
 /// Draws, dispatches, barriers, render passes, switches between draws and dispatches and barriers
@@ -640,7 +634,6 @@ void Scheduler::EndRendering() {
                              OcclusionResetChunk);
         occlusion_reset_end += OcclusionResetChunk;
     }
-#ifdef _WIN32
     // INFAMOUS_PASS_STATS=1 logs where render passes are ended from, by the three callers on the
     // stack, every 10 s: each pass begun again costs the GPU 10-17 us and the frame had ~290.
     static const bool pass_stats = [] {
@@ -674,7 +667,6 @@ void Scheduler::EndRendering() {
             ends.clear();
         }
     }
-#endif
 }
 
 void Scheduler::EnableRecordingThread() {

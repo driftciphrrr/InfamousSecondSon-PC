@@ -212,11 +212,6 @@ public:
         return curr_qid;
     }
 
-#ifdef __linux__
-    u32 GetGpuCommandProcessorThreadId() {
-        return gpu_tid;
-    }
-#endif
 
 private:
     struct Task {
@@ -343,9 +338,6 @@ private:
     std::queue<Common::UniqueFunction<void>> command_queue{};
     std::queue<Common::UniqueFunction<void>> ordered_command_queue{};
     std::thread::id gpu_id;
-#ifdef __linux__
-    u32 gpu_tid;
-#endif
     s32 curr_qid{-1};
     u64 guest_sync_epoch{};
     /// Set right before an indirect buffer's ProcessGraphics starts, which then doesn't count as

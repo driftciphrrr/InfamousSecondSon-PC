@@ -13,12 +13,10 @@
 #include "common/logging/log.h"
 #include "core/mouse_aim.h"
 
-#if defined(ARCH_X86_64) && defined(_WIN32)
 #define MOUSE_AIM_SUPPORTED 1
 #include <windows.h>
 #include <xbyak/xbyak.h>
 #include "core/cpu_patches.h"
-#endif
 
 namespace Core::MouseAim {
 

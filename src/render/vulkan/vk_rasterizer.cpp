@@ -4537,11 +4537,6 @@ std::thread::id Rasterizer::GetGpuCommandProcessorThread() {
     return liverpool->GetGpuCommandProcessorThread();
 }
 
-#ifdef __linux__
-u32 Rasterizer::GetGpuCommandProcessorThreadId() {
-    return liverpool->GetGpuCommandProcessorThreadId();
-}
-#endif
 
 // Draw workers -------------------------------------------------------------------------------
 

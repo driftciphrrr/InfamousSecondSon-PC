@@ -3,7 +3,6 @@
 
 #pragma once
 
-#ifdef _WIN32
 #define _WINSOCK_DEPRECATED_NO_WARNINGS
 #include <Ws2tcpip.h>
 #include <afunix.h>
@@ -30,17 +29,6 @@ typedef INT(PASCAL* LPFN_WSARECVMSG)(SOCKET s, LPWSAMSG lpMsg, LPDWORD lpdwNumbe
 #ifndef WSAID_WSARECVMSG
 static const GUID WSAID_WSARECVMSG = {
     0xf689d7c8, 0x6f1f, 0x436b, {0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51, 0xc3, 0x22}};
-#endif
-#else
-#include <cerrno>
-#include <arpa/inet.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-#include <unistd.h>
-typedef int net_socket;
 #endif
 #include <map>
 #include <memory>

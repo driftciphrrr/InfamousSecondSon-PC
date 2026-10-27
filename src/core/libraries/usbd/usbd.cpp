@@ -26,9 +26,7 @@ s32 libusb_to_orbis_error(int retVal) {
 
 std::shared_ptr<UsbBackend> usb_backend;
 
-#if defined(_WIN32)
 bool s_has_removed_driver = false;
-#endif
 
 s32 PS4_SYSV_ABI sceUsbdInit() {
     LOG_DEBUG(Lib_Usbd, "called");

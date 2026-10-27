@@ -18,7 +18,6 @@
 #include "core/signals.h"
 #include "emulator.h"
 
-#ifdef _WIN32
 #include <csignal>
 #include <cstdlib>
 #include <exception>
@@ -28,17 +27,9 @@
 #include "common/path_util.h"
 #include "common/string_util.h"
 static constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
-#else
-#include <csignal>
-#include <pthread.h>
-#ifdef ARCH_X86_64
-#include <Zydis/Formatter.h>
-#endif
-#endif
 
 namespace Core {
 
-#if defined(_WIN32)
 
 /// "module+offset" for a code address, or the bare address outside any module (game code).
 static std::string DescribeAddress(u64 address) {
@@ -330,177 +321,7 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-#else
 
-void NoteFrameShown() {}
-
-static std::string DisassembleInstruction(void* code_address) {
-    char buffer[256] = "<unable to decode>";
-
-#ifdef ARCH_X86_64
-    ZydisDecodedInstruction instruction;
-    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
-    const auto status =
-        Common::Decoder::Instance()->decodeInstruction(instruction, operands, code_address);
-    if (ZYAN_SUCCESS(status)) {
-        ZydisFormatter formatter;
-        ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL);
-        ZydisFormatterFormatInstruction(&formatter, &instruction, operands,
-                                        instruction.operand_count_visible, buffer, sizeof(buffer),
-                                        reinterpret_cast<u64>(code_address), ZYAN_NULL);
-    }
-#endif
-
-    return buffer;
-}
-
-static s32 NativeSiCodeToGuest(s32 sig, s32 code) {
-    using namespace Libraries::Kernel;
-    switch (sig) {
-    case SIGUSR1:
-        return POSIX_SI_LWP;
-    case SIGSEGV:
-        switch (code) {
-        case SEGV_MAPERR:
-            return POSIX_SEGV_MAPERR;
-        case SEGV_ACCERR:
-            return POSIX_SEGV_ACCERR;
-        }
-    case SIGBUS:
-        switch (code) {
-        case BUS_ADRALN:
-            return POSIX_BUS_ADRALN;
-        case BUS_ADRERR:
-            return POSIX_BUS_ADRERR;
-        case BUS_OBJERR:
-            return POSIX_BUS_OBJERR;
-        }
-    case SIGILL:
-        switch (code) {
-        case ILL_ILLOPC:
-            return POSIX_ILL_ILLOPC;
-        case ILL_ILLOPN:
-            return POSIX_ILL_ILLOPN;
-        case ILL_ILLADR:
-            return POSIX_ILL_ILLADR;
-        case ILL_ILLTRP:
-            return POSIX_ILL_ILLTRP;
-        case ILL_PRVOPC:
-            return POSIX_ILL_PRVOPC;
-        case ILL_PRVREG:
-            return POSIX_ILL_PRVREG;
-        case ILL_COPROC:
-            return POSIX_ILL_COPROC;
-        case ILL_BADSTK:
-            return POSIX_ILL_BADSTK;
-        }
-    case SIGFPE:
-        switch (code) {
-        case FPE_INTOVF:
-            return POSIX_FPE_INTOVF;
-        case FPE_INTDIV:
-            return POSIX_FPE_INTDIV;
-        case FPE_FLTDIV:
-            return POSIX_FPE_FLTDIV;
-        case FPE_FLTOVF:
-            return POSIX_FPE_FLTOVF;
-        case FPE_FLTUND:
-            return POSIX_FPE_FLTUND;
-        case FPE_FLTRES:
-            return POSIX_FPE_FLTRES;
-        case FPE_FLTINV:
-            return POSIX_FPE_FLTINV;
-        case FPE_FLTSUB:
-            return POSIX_FPE_FLTSUB;
-        }
-    case SIGTRAP:
-        switch (code) {
-        case TRAP_BRKPT:
-            return POSIX_TRAP_BRKPT;
-        case TRAP_TRACE:
-            return POSIX_TRAP_TRACE;
-#ifdef __FreeBSD__
-        case TRAP_DTRACE:
-            return POSIX_TRAP_DTRACE;
-#endif
-        }
-
-    default:
-        return POSIX_SI_NOINFO;
-    }
-}
-
-void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
-    using namespace Libraries::Kernel;
-    auto* thread = g_curthread;
-    const auto* signals = Signals::Instance();
-
-    auto* code_address = Common::GetRip(raw_context);
-
-    Ucontext context{info, reinterpret_cast<ucontext_t*>(raw_context)};
-    Siginfo guest_info{};
-    if (info) {
-        guest_info = *reinterpret_cast<Siginfo*>(info);
-        guest_info._si_signo = sig == SIGUSR1 ? 0 : NativeToOrbisSignal(info->si_signo);
-        guest_info._si_errno = NativeToPosixErrno(info->si_errno);
-        guest_info._si_code = NativeSiCodeToGuest(sig, info->si_code);
-        guest_info._si_addr = (void*)context.uc_mcontext.mc_rip;
-    }
-    Siginfo* info_p = info ? &guest_info : nullptr;
-    Ucontext* context_p = raw_context ? &context : nullptr;
-
-    switch (sig) {
-    case SIGSEGV:
-    case SIGBUS: {
-        const bool is_write = Common::IsWriteError(raw_context);
-        const bool is_exec = Common::IsExecuteError(raw_context);
-        if (!signals->DispatchAccessViolation(raw_context, info->si_addr)) {
-            if (thread && thread->DispatchSignal(NativeToOrbisSignal(sig), info_p, context_p)) {
-                return;
-            }
-            UNREACHABLE_MSG("Unhandled access violation at code address {}: {} address {}",
-                            fmt::ptr(code_address),
-                            is_write  ? "Write to"
-                            : is_exec ? "Executed from"
-                                      : "Read from",
-                            fmt::ptr(info->si_addr));
-        }
-        break;
-    }
-    case SIGILL:
-        if (signals->DispatchIllegalInstruction(raw_context)) {
-            return;
-        }
-    case SIGFPE:
-    case SIGTRAP:
-    case SIGSYS: {
-        if (thread && thread->DispatchSignal(NativeToOrbisSignal(sig), info_p, context_p)) {
-            return;
-        }
-
-        UNREACHABLE_MSG("Unhandled signal {} at code address {}", sig, fmt::ptr(code_address));
-    }
-    case SIGSLEEP: {
-        // Sleep thread until signal is received again
-        sigset_t sigset;
-        sigemptyset(&sigset);
-        sigaddset(&sigset, SIGSLEEP);
-        sigwait(&sigset, &sig);
-        break;
-    }
-    case SIGUSR1:
-        if (thread) {
-            thread->DispatchPendingSignals(info_p, context_p);
-        }
-        break;
-    default:
-        UNREACHABLE_MSG("Unhandled signal {} at code address {}", sig, fmt::ptr(code_address));
-    }
-}
-
-#endif
-
-#if defined(_WIN32)
 namespace {
 std::atomic<bool> g_exit_reported{false};
 
@@ -550,51 +371,20 @@ void InstallExitReporters() {
     std::atexit([] { ReportExit("exit() called, the process is ending", false); });
 }
 } // Anonymous namespace
-#endif
 
 SignalDispatch::SignalDispatch() {
-#if defined(_WIN32)
     ASSERT_MSG(handle = AddVectoredExceptionHandler(0, SignalHandler),
                "Failed to register exception handler.");
     InstallExitReporters();
-#else
-    struct sigaction action{};
-    action.sa_sigaction = SignalHandler;
-    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    sigemptyset(&action.sa_mask);
-
-    ASSERT_MSG(
-        sigaction(SIGSEGV, &action, nullptr) == 0 && sigaction(SIGBUS, &action, nullptr) == 0 &&
-            sigaction(SIGILL, &action, nullptr) == 0 && sigaction(SIGFPE, &action, nullptr) == 0 &&
-            sigaction(SIGTRAP, &action, nullptr) == 0 && sigaction(SIGSYS, &action, nullptr) == 0 &&
-            sigaction(SIGUSR1, &action, nullptr) == 0 && sigaction(SIGSLEEP, &action, nullptr) == 0,
-        "Failed to register signal handlers.");
-#endif
 }
 
 void SignalDispatch::RemoveHandlers() {
     // asserting here would get into an infinite loop until too
     // many nested exceptions makes the OS kill the process
-#if defined(_WIN32)
     if (!(RemoveVectoredExceptionHandler(handle))) {
         LOG_CRITICAL(Core, "Failed to remove exception handler.");
         std::quick_exit(1);
     }
-#else
-    struct sigaction action{};
-    action.sa_handler = SIG_DFL;
-    action.sa_flags = 0;
-    sigemptyset(&action.sa_mask);
-
-    if (!(sigaction(SIGSEGV, &action, nullptr) == 0 && sigaction(SIGBUS, &action, nullptr) == 0 &&
-          sigaction(SIGILL, &action, nullptr) == 0 && sigaction(SIGFPE, &action, nullptr) == 0 &&
-          sigaction(SIGTRAP, &action, nullptr) == 0 && sigaction(SIGSYS, &action, nullptr) == 0 &&
-          sigaction(SIGUSR1, &action, nullptr) == 0 &&
-          sigaction(SIGSLEEP, &action, nullptr) == 0)) {
-        LOG_CRITICAL(Core, "Failed to remove signal handlers.");
-        std::quick_exit(1);
-    }
-#endif
 }
 
 SignalDispatch::~SignalDispatch() {

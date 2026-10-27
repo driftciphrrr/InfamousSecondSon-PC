@@ -12,11 +12,7 @@
 
 namespace Libraries::Usbd {
 
-#if defined(_WIN32)
 typedef CRITICAL_SECTION usbi_mutex_t;
-#else
-typedef pthread_mutex_t usbi_mutex_t;
-#endif
 
 struct list_head {
     struct list_head *prev, *next;
@@ -189,27 +185,15 @@ public:
     }
 
     s32 KernelDriverActive(libusb_device_handle* dev_handle, s32 interface_number) override {
-#if defined(_WIN32) || defined(__APPLE__)
         return s_has_removed_driver ? 0 : 1;
-#else
-        return libusb_kernel_driver_active(dev_handle, interface_number);
-#endif
     }
     s32 DetachKernelDriver(libusb_device_handle* dev_handle, s32 interface_number) override {
-#if defined(_WIN32) || defined(__APPLE__)
         s_has_removed_driver = true;
         return LIBUSB_SUCCESS;
-#else
-        return libusb_detach_kernel_driver(dev_handle, interface_number);
-#endif
     }
     s32 AttachKernelDriver(libusb_device_handle* dev_handle, s32 interface_number) override {
-#if defined(_WIN32) || defined(__APPLE__)
         s_has_removed_driver = false;
         return LIBUSB_SUCCESS;
-#else
-        return libusb_attach_kernel_driver(dev_handle, interface_number);
-#endif
     }
 
     s32 ControlTransfer(libusb_device_handle* dev_handle, u8 bmRequestType, u8 bRequest, u16 wValue,

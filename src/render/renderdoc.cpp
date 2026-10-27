@@ -9,11 +9,7 @@
 #include <atomic>
 #include <renderdoc_app.h>
 
-#ifdef _WIN32
 #include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 #include <filesystem>
 

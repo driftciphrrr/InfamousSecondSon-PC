@@ -5,9 +5,7 @@
 #include "common/rdtsc.h"
 #include "common/uint128.h"
 
-#ifdef _WIN64
 #include <windows.h>
-#endif
 
 namespace Common {
 
@@ -20,7 +18,6 @@ static u64 RoundToNearest(u64 value) {
 }
 
 static u64 GetTimeNs() {
-#ifdef _WIN64
     // GetSystemTimePreciseAsFileTime returns the file time in 100ns units.
     static constexpr u64 Multiplier = 100;
     // Convert Windows epoch to Unix epoch.
@@ -29,13 +26,6 @@ static u64 GetTimeNs() {
     GetSystemTimePreciseAsFileTime(&filetime);
     return Multiplier * ((static_cast<u64>(filetime.dwHighDateTime) << 32) +
                          static_cast<u64>(filetime.dwLowDateTime) - WindowsEpochToUnixEpoch);
-#elif defined(__APPLE__)
-    return clock_gettime_nsec_np(CLOCK_REALTIME);
-#else
-    timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return ts.tv_sec * SecondToNanoseconds + ts.tv_nsec;
-#endif
 }
 
 u64 EstimateRDTSCFrequency() {

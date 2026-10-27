@@ -6,75 +6,19 @@
 #include "core/libraries/kernel/file_system.h"
 #include "core/libraries/kernel/kernel.h"
 #include "net.h"
-#ifndef _WIN32
-#include <sys/stat.h>
-#include <sys/un.h>
-#endif
 #include "net_error.h"
 #include "sockets.h"
 
 namespace Libraries::Net {
 
-#ifdef _WIN32
 #define ERROR_CASE(errname)                                                                        \
     case (WSA##errname):                                                                           \
         *Libraries::Kernel::__Error() = ORBIS_NET_##errname;                                       \
         return -1;
-#else
-#define ERROR_CASE(errname)                                                                        \
-    case (errname):                                                                                \
-        *Libraries::Kernel::__Error() = ORBIS_NET_##errname;                                       \
-        return -1;
-#endif
 
 static int ConvertReturnErrorCode(int retval) {
     if (retval < 0) {
-#ifdef _WIN32
         switch (WSAGetLastError()) {
-#else
-        switch (errno) {
-#endif
-#ifndef _WIN32 // These errorcodes don't exist in WinSock
-            ERROR_CASE(EPERM)
-            ERROR_CASE(ENOENT)
-            // ERROR_CASE(ESRCH)
-            // ERROR_CASE(EIO)
-            // ERROR_CASE(ENXIO)
-            // ERROR_CASE(E2BIG)
-            // ERROR_CASE(ENOEXEC)
-            // ERROR_CASE(EDEADLK)
-            ERROR_CASE(ENOMEM)
-            // ERROR_CASE(ECHILD)
-            // ERROR_CASE(EBUSY)
-            ERROR_CASE(EEXIST)
-            // ERROR_CASE(EXDEV)
-            ERROR_CASE(ENODEV)
-            // ERROR_CASE(ENOTDIR)
-            // ERROR_CASE(EISDIR)
-            ERROR_CASE(ENFILE)
-            // ERROR_CASE(ENOTTY)
-            // ERROR_CASE(ETXTBSY)
-            // ERROR_CASE(EFBIG)
-            ERROR_CASE(ENOSPC)
-            // ERROR_CASE(ESPIPE)
-            // ERROR_CASE(EROFS)
-            // ERROR_CASE(EMLINK)
-            ERROR_CASE(EPIPE)
-            // ERROR_CASE(EDOM)
-            // ERROR_CASE(ERANGE)
-            // ERROR_CASE(ENOLCK)
-            // ERROR_CASE(ENOSYS)
-            // ERROR_CASE(EIDRM)
-            // ERROR_CASE(EOVERFLOW)
-            // ERROR_CASE(EILSEQ)
-            // ERROR_CASE(ENOTSUP)
-            ERROR_CASE(ECANCELED)
-            // ERROR_CASE(EBADMSG)
-            ERROR_CASE(ENODATA)
-            // ERROR_CASE(ENOSR)
-            // ERROR_CASE(ENOSTR)
-            // ERROR_CASE(ETIME)
-#endif
             ERROR_CASE(EINTR)
             ERROR_CASE(EBADF)
             ERROR_CASE(EACCES)
@@ -90,9 +34,7 @@ static int ConvertReturnErrorCode(int retval) {
             ERROR_CASE(EPROTOTYPE)
             ERROR_CASE(ENOPROTOOPT)
             ERROR_CASE(EPROTONOSUPPORT)
-#if defined(__APPLE__) || defined(_WIN32)
             ERROR_CASE(EOPNOTSUPP)
-#endif
             ERROR_CASE(EAFNOSUPPORT)
             ERROR_CASE(EADDRINUSE)
             ERROR_CASE(EADDRNOTAVAIL)
@@ -154,20 +96,12 @@ static void convertUnixSockaddrToOrbis(sockaddr* src, OrbisNetSockaddr* dst) {
 }
 
 bool UnixSocket::IsValid() const {
-#ifdef _WIN32
     return sock != INVALID_SOCKET;
-#else
-    return sock != -1;
-#endif
 }
 
 int UnixSocket::Close() {
     std::scoped_lock lock{m_mutex};
-#ifdef _WIN32
     auto out = closesocket(sock);
-#else
-    auto out = ::close(sock);
-#endif
     return ConvertReturnErrorCode(out);
 }
 
@@ -189,7 +123,6 @@ int UnixSocket::Listen(int backlog) {
 
 int UnixSocket::SendMessage(const OrbisNetMsghdr* msg, int flags) {
     std::scoped_lock lock{m_mutex};
-#ifdef _WIN32
     DWORD bytesSent = 0;
     LPFN_WSASENDMSG wsasendmsg = nullptr;
     GUID guid = WSAID_WSASENDMSG;
@@ -207,10 +140,6 @@ int UnixSocket::SendMessage(const OrbisNetMsghdr* msg, int flags) {
         return ConvertReturnErrorCode(-1);
     }
     return static_cast<int>(bytesSent);
-#else
-    int res = sendmsg(sock, reinterpret_cast<const msghdr*>(msg), flags);
-    return ConvertReturnErrorCode(res);
-#endif
 }
 
 int UnixSocket::SendPacket(const void* msg, u32 len, int flags, const OrbisNetSockaddr* to,
@@ -229,7 +158,6 @@ int UnixSocket::SendPacket(const void* msg, u32 len, int flags, const OrbisNetSo
 
 int UnixSocket::ReceiveMessage(OrbisNetMsghdr* msg, int flags) {
     std::scoped_lock lock{receive_mutex};
-#ifdef _WIN32
     LPFN_WSARECVMSG wsarecvmsg = nullptr;
     GUID guid = WSAID_WSARECVMSG;
     DWORD bytes = 0;
@@ -246,10 +174,6 @@ int UnixSocket::ReceiveMessage(OrbisNetMsghdr* msg, int flags) {
         return ConvertReturnErrorCode(-1);
     }
     return static_cast<int>(bytesReceived);
-#else
-    int res = recvmsg(sock, reinterpret_cast<msghdr*>(msg), flags);
-    return ConvertReturnErrorCode(res);
-#endif
 }
 
 int UnixSocket::ReceivePacket(void* buf, u32 len, int flags, OrbisNetSockaddr* from, u32* fromlen) {
@@ -271,11 +195,7 @@ SocketPtr UnixSocket::Accept(OrbisNetSockaddr* addr, u32* addrlen) {
     sockaddr_un addr2;
     socklen_t len = sizeof(addr2);
     net_socket new_socket = ::accept(sock, (sockaddr*)&addr2, &len);
-#ifdef _WIN32
     if (new_socket != INVALID_SOCKET) {
-#else
-    if (new_socket >= 0) {
-#endif
         if (addr && addrlen) {
             convertUnixSockaddrToOrbis((sockaddr*)&addr2, addr);
             *addrlen = sizeof(OrbisNetSockaddrUn);
@@ -378,20 +298,9 @@ int UnixSocket::GetPeerName(OrbisNetSockaddr* name, u32* namelen) {
 }
 
 int UnixSocket::fstat(Libraries::Kernel::OrbisKernelStat* sb) {
-#ifdef _WIN32
     LOG_ERROR(Lib_Net, "(STUBBED) called");
     sb->st_mode = 0000777u | 0140000u;
     return 0;
-#else
-    struct stat st{};
-    int result = ::fstat(sock, &st);
-    sb->st_mode = 0000777u | 0140000u;
-    sb->st_size = st.st_size;
-    sb->st_blocks = st.st_blocks;
-    sb->st_blksize = st.st_blksize;
-    // sb->st_flags = st.st_flags;
-    return ConvertReturnErrorCode(result);
-#endif
 }
 
 } // namespace Libraries::Net

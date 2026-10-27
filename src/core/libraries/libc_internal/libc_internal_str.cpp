@@ -10,21 +10,11 @@
 namespace Libraries::LibcInternal {
 
 s32 PS4_SYSV_ABI internal_strcpy_s(char* dest, size_t dest_size, const char* src) {
-#ifdef _WIN64
     return strcpy_s(dest, dest_size, src);
-#else
-    std::strcpy(dest, src);
-    return 0; // ALL OK
-#endif
 }
 
 s32 PS4_SYSV_ABI internal_strcat_s(char* dest, size_t dest_size, const char* src) {
-#ifdef _WIN64
     return strcat_s(dest, dest_size, src);
-#else
-    std::strcat(dest, src);
-    return 0; // ALL OK
-#endif
 }
 
 s32 PS4_SYSV_ABI internal_strcmp(const char* str1, const char* str2) {
@@ -44,12 +34,7 @@ char* PS4_SYSV_ABI internal_strncpy(char* dest, const char* src, std::size_t cou
 }
 
 s32 PS4_SYSV_ABI internal_strncpy_s(char* dest, size_t destsz, const char* src, size_t count) {
-#ifdef _WIN64
     return strncpy_s(dest, destsz, src, count);
-#else
-    std::strcpy(dest, src);
-    return 0;
-#endif
 }
 
 char* PS4_SYSV_ABI internal_strcat(char* dest, const char* src) {

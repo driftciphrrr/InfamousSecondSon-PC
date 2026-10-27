@@ -9,9 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <utility>
-#ifdef _WIN32
 #include <windows.h>
-#endif
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -243,16 +241,12 @@ namespace {
 /// NVIDIA's DLSS files sit in dlss\ next to the exe.
 bool DlssFilesPresent() {
     static const bool present = [] {
-#ifdef _WIN32
         wchar_t exe[MAX_PATH];
         const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::error_code ec;
         return n != 0 && n < MAX_PATH &&
                std::filesystem::is_regular_file(
                    std::filesystem::path{exe}.parent_path() / "dlss" / "sl.interposer.dll", ec);
-#else
-        return false;
-#endif
     }();
     return present;
 }
@@ -277,11 +271,9 @@ std::pair<u32, u32> RenderSizeFor(float scale, bool for_dlss) {
     u32 out_width = 1920;
     if (for_dlss) {
         out_width = EmulatorSettings.GetWindowWidth();
-#ifdef _WIN32
         if (EmulatorSettings.IsFullScreen()) {
             out_width = static_cast<u32>(GetSystemMetrics(SM_CXSCREEN));
         }
-#endif
     }
     // DLSS: never under 854x480. The game keeps its quarter-size effect buffers at 480x270 or
     // more (eboot 0x1f0e39), so a smaller frame (Ultra Performance's 640x360 in a 1080p window)
@@ -348,7 +340,6 @@ void FindRenderSizeSites() {
 
 /// Writes code bytes while the game runs.
 void WriteCode(uintptr_t address, const void* bytes, size_t size) {
-#ifdef _WIN32
     DWORD old = 0;
     void* p = reinterpret_cast<void*>(address);
     if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) {
@@ -358,9 +349,6 @@ void WriteCode(uintptr_t address, const void* bytes, size_t size) {
     std::memcpy(p, bytes, size);
     VirtualProtect(p, size, old, &old);
     FlushInstructionCache(GetCurrentProcess(), p, size);
-#else
-    std::memcpy(reinterpret_cast<void*>(address), bytes, size);
-#endif
 }
 
 void WriteU32(uintptr_t address, u32 value) {

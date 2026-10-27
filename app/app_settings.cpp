@@ -21,10 +21,8 @@
 
 #include <thread>
 
-#ifdef _WIN32
 #include <windows.h>
 #include <dxgi.h>
-#endif
 
 namespace App {
 
@@ -38,7 +36,6 @@ struct GpuInfo {
 /// The graphics card with the most dedicated memory.
 GpuInfo LargestGpu() {
     GpuInfo largest;
-#ifdef _WIN32
     // dxgi.dll is loaded only for this, so the exe doesn't need it to start.
     const HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
     if (!dxgi) {
@@ -66,7 +63,6 @@ GpuInfo LargestGpu() {
         factory->Release();
     }
     FreeLibrary(dxgi);
-#endif
     return largest;
 }
 
@@ -186,14 +182,12 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 2> Fullscree
 }};
 
 u32 ActiveDisplayRefreshRate() {
-#ifdef _WIN32
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
     if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) &&
         mode.dmDisplayFrequency >= 30 && mode.dmDisplayFrequency <= 360) {
         return mode.dmDisplayFrequency;
     }
-#endif
     return 60;
 }
 
@@ -427,11 +421,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     // 2026-10-25) gave game threads wrong memory then, so it follows the setting again.
     // The renderer reads this when it starts; one set by hand for testing wins.
     if (!draw_thread && !std::getenv("INFAMOUS_DRAW_PIPE")) {
-#ifdef _WIN32
         _putenv_s("INFAMOUS_DRAW_PIPE", "0");
-#else
-        setenv("INFAMOUS_DRAW_PIPE", "0", 0);
-#endif
     }
     // gpu_diagnostics = true marks how far the GPU got in its work, logged if the device is lost.
     // Costs a little on every draw, so it isn't written to the file and stays off unless added.
@@ -439,11 +429,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     if (const auto it = values.find("gpu_diagnostics"); it != values.end() &&
                                                         ParseBool(it->second, gpu_diagnostics) &&
                                                         gpu_diagnostics) {
-#ifdef _WIN32
         _putenv_s("INFAMOUS_GPU_DIAG", "1");
-#else
-        setenv("INFAMOUS_GPU_DIAG", "1", 0);
-#endif
     }
     // gpu_profile = true times every draw and dispatch on the GPU and logs the costliest shaders
     // every 10 s. Slows the GPU while on, so like gpu_diagnostics it is only read if added.
@@ -458,11 +444,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
             value = "1";
         }
         if (value) {
-#ifdef _WIN32
             _putenv_s("INFAMOUS_GPU_PROFILE", value);
-#else
-            setenv("INFAMOUS_GPU_PROFILE", value, 0);
-#endif
         }
     }
     // generic_compute = false builds the game's compute shaders in game again,
@@ -503,11 +485,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         bool enabled = default_on;
         if (const auto it = values.find(key);
             it != values.end() && ParseBool(it->second, enabled) && enabled != default_on) {
-#ifdef _WIN32
             _putenv_s(env, enabled ? "1" : "0");
-#else
-            setenv(env, enabled ? "1" : "0", 0);
-#endif
         }
     }
     // early_idle = true written by hand overrides it (the CUSA00223 copy runs with it on; the
@@ -519,11 +497,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     if (stable_crash_profile && !early_idle_asked) {
         // The latest game-thread dump was a guest null read while early idle was enabled. Do not
         // let this title advance before the draw-recording thread has drained.
-#ifdef _WIN32
         _putenv_s("INFAMOUS_EARLY_IDLE", "0");
-#else
-        setenv("INFAMOUS_EARLY_IDLE", "0", 1);
-#endif
         LOG_WARNING(Config,
                     "Disabling early-idle overlap for this title after a guest null-pointer crash "
                     "while it was enabled");
@@ -533,11 +507,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     if (const auto it = values.find("draw_workers"); it != values.end()) {
         const std::string value = it->second;
         if (value == "1" || value == "2" || value == "3") {
-#ifdef _WIN32
             _putenv_s("INFAMOUS_DRAW_WORKERS", value.c_str());
-#else
-            setenv("INFAMOUS_DRAW_WORKERS", value.c_str(), 0);
-#endif
         } else if (value != "0") {
             LOG_WARNING(Config, "settings.ini: draw_workers = {} isn't valid (0 to 3), left 0",
                         value);
@@ -562,32 +532,19 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
                         it->second);
         }
         if (env && !std::getenv("INFAMOUS_DLSS")) {
-#ifdef _WIN32
             _putenv_s("INFAMOUS_DLSS", env);
-#else
-            setenv("INFAMOUS_DLSS", env, 0);
-#endif
         }
     } else if (!std::getenv("INFAMOUS_DLSS")) {
         // Not set yet: Quality, the most frames for nearly the same picture (the game renders
         // two thirds of the window per side). Without an RTX card it does nothing.
-#ifdef _WIN32
         _putenv_s("INFAMOUS_DLSS", "quality");
-#else
-        setenv("INFAMOUS_DLSS", "quality", 0);
-#endif
     }
     // DLSS needs an RTX card. Elsewhere (a GTX 1650, AMD, Intel) the DLSS modes' smaller render
     // size would only be stretched, the HUD with it: off, so render_resolution decides instead.
     if (const std::string gpu = MainGpu().name;
         !gpu.empty() && gpu.find("RTX") == std::string::npos) {
-#ifdef _WIN32
         _putenv_s("INFAMOUS_DLSS", "0");
         _putenv_s("INFAMOUS_DLSS_UNSUPPORTED", "1"); // PC settings says why its DLSS rows are gone.
-#else
-        setenv("INFAMOUS_DLSS", "0", 1);
-        setenv("INFAMOUS_DLSS_UNSUPPORTED", "1", 1);
-#endif
     }
     // dlss_fg = off (default), 2x, 3x or 4x: DLSS Frame Generation (RTX 40/50, needs its DLLs in
     // dlss\), loaded whenever it can run so it switches on while playing; never keeps it out.
@@ -610,11 +567,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         if (const auto it = values.find(key); it != values.end()) {
             const auto value = Lower(it->second);
             if (std::ranges::find(valid, value) != valid.end() && !std::getenv(env)) {
-#ifdef _WIN32
                 _putenv_s(env, value.c_str());
-#else
-                setenv(env, value.c_str(), 0);
-#endif
             } else if (std::ranges::find(valid, value) == valid.end()) {
                 LOG_WARNING(Config, "settings.ini: {} = {} isn't valid, left as default", key,
                             it->second);
@@ -624,22 +577,14 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     // Frame generation's plugin only on cards that have it (RTX 40 / 50): on others its device
     // extensions and queues are better not asked for at all.
     if (MainGpu().frame_gen_max == 0) {
-#ifdef _WIN32
         _putenv_s("INFAMOUS_DLSS_FG", "never");
-#else
-        setenv("INFAMOUS_DLSS_FG", "never", 1);
-#endif
     }
     // controller_speaker_volume = percent (default 25) for the sounds a PS4 plays on the
     // controller's own speaker (ringtone, spray-can rattle), which come out of the PC's speakers.
     if (const auto it = values.find("controller_speaker_volume"); it != values.end()) {
         u32 percent{};
         if (ParseU32(it->second, percent) && percent <= 200) {
-#ifdef _WIN32
             _putenv_s("INFAMOUS_PADSPK_VOLUME", it->second.c_str());
-#else
-            setenv("INFAMOUS_PADSPK_VOLUME", it->second.c_str(), 0);
-#endif
         } else {
             LOG_WARNING(Config, "settings.ini: controller_speaker_volume = {} isn't valid, left 25",
                         it->second);
@@ -651,11 +596,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         char* end = nullptr;
         const float degrees = std::strtof(it->second.c_str(), &end);
         if (end != it->second.c_str() && degrees > 0.0f) {
-#ifdef _WIN32
             _putenv_s("INFAMOUS_MOUSE_AIM_SENS", it->second.c_str());
-#else
-            setenv("INFAMOUS_MOUSE_AIM_SENS", it->second.c_str(), 0);
-#endif
         } else {
             LOG_WARNING(Config, "settings.ini: mouse_aim_sensitivity = {} isn't valid, left 5.12",
                         it->second);
@@ -676,11 +617,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
                         it->second);
         }
         if (triangles) {
-#ifdef _WIN32
             _putenv_s("INFAMOUS_SHADOW_CULL", triangles);
-#else
-            setenv("INFAMOUS_SHADOW_CULL", triangles, 0);
-#endif
         }
     }
     // texture_detail = low samples the game's large textures from their second mip level (half
@@ -688,11 +625,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     // close. full (the default) keeps them sharp.
     if (const auto it = values.find("texture_detail"); it != values.end()) {
         if (it->second == "low") {
-#ifdef _WIN32
             _putenv_s("INFAMOUS_LOW_TEXTURES", "1");
-#else
-            setenv("INFAMOUS_LOW_TEXTURES", "1", 0);
-#endif
         } else if (it->second != "full") {
             LOG_WARNING(Config, "settings.ini: texture_detail = {} isn't valid (full or low), "
                                 "left full",
@@ -703,11 +636,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     // reflection the water and glass show; full (the default) draws them all.
     if (const auto it = values.find("reflection_detail"); it != values.end()) {
         if (it->second == "reduced") {
-#ifdef _WIN32
             _putenv_s("INFAMOUS_REFLECTION_CULL", "200");
-#else
-            setenv("INFAMOUS_REFLECTION_CULL", "200", 0);
-#endif
         } else if (it->second != "full") {
             LOG_WARNING(Config,
                         "settings.ini: reflection_detail = {} isn't valid (full or reduced), "
@@ -719,11 +648,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     // (Shader::PerPixel; same picture, 5-12 ms a frame less with smoke on screen); full keeps it.
     if (const auto it = values.find("smoke_shading"); it != values.end()) {
         if (it->second == "full") {
-#ifdef _WIN32
             _putenv_s("INFAMOUS_SMOKE_PER_PIXEL", "0");
-#else
-            setenv("INFAMOUS_SMOKE_PER_PIXEL", "0", 0);
-#endif
         } else if (it->second != "fast") {
             LOG_WARNING(Config,
                         "settings.ini: smoke_shading = {} isn't valid (fast or full), left fast",
@@ -736,11 +661,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         u32 percent{};
         if (ParseU32(it->second, percent) && percent >= 50 && percent <= 100) {
             if (percent < 100) {
-#ifdef _WIN32
                 _putenv_s("INFAMOUS_RENDER_SCALE", it->second.c_str());
-#else
-                setenv("INFAMOUS_RENDER_SCALE", it->second.c_str(), 0);
-#endif
             }
         } else {
             LOG_WARNING(Config,
@@ -753,11 +674,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     bool descriptor_skip = true;
     if (const auto it = values.find("descriptor_skip");
         it != values.end() && ParseBool(it->second, descriptor_skip) && !descriptor_skip) {
-#ifdef _WIN32
         _putenv_s("INFAMOUS_DESCRIPTOR_SKIP", "0");
-#else
-        setenv("INFAMOUS_DESCRIPTOR_SKIP", "0", 0);
-#endif
     }
     // dump_textures = true writes each texture the game loads to textures\dump\, to make
     // replacements from (textures\replace\). Not written to the file either.
@@ -765,11 +682,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     if (const auto it = values.find("dump_textures"); it != values.end() &&
                                                       ParseBool(it->second, dump_textures) &&
                                                       dump_textures) {
-#ifdef _WIN32
         _putenv_s("INFAMOUS_DUMP_TEXTURES", "1");
-#else
-        setenv("INFAMOUS_DUMP_TEXTURES", "1", 0);
-#endif
     }
     // shader_fixes = all (default), none, mad or rsq picks which GCN float rules the shader
     // recompiler follows (legacy multiply-add, legacy/clamped reciprocals), for telling whether
@@ -784,11 +697,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         if (!bits) {
             LOG_WARNING(Config, "settings.ini: shader_fixes = {} isn't valid, left at all", value);
         } else {
-#ifdef _WIN32
             _putenv_s("INFAMOUS_SHADER_FIXES", bits);
-#else
-            setenv("INFAMOUS_SHADER_FIXES", bits, 0);
-#endif
         }
     }
 }

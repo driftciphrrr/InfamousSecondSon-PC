@@ -3,7 +3,6 @@
 
 #include "common/sampling_profiler.h"
 
-#ifdef _WIN32
 
 #include <algorithm>
 #include <array>
@@ -645,16 +644,3 @@ void ReportSlowFrame(std::chrono::steady_clock::time_point since) {
 
 } // namespace Common::Perf
 
-#else
-
-namespace Common::Perf {
-
-void SampleCurrentThread(std::string_view) {}
-
-void StopSamplingCurrentThread() {}
-
-void ReportSlowFrame(std::chrono::steady_clock::time_point) {}
-
-} // namespace Common::Perf
-
-#endif

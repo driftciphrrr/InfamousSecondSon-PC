@@ -413,9 +413,6 @@ private:
 
 // Workaround for clang optimization in 32-bit build via Visual Studio producing incorrect results
 // (https://github.com/kkAyataka/plusaes/issues/43)
-#if defined(__clang__) && defined(_WIN32) && !defined(_WIN64)
-#pragma optimize("", off)
-#endif
 inline Block::Block(const std::bitset<128>& bits) {
     init_v(0, 0);
     const std::bitset<128> mask(0xFF); // 1 byte mask
@@ -423,9 +420,6 @@ inline Block::Block(const std::bitset<128>& bits) {
         v_[15 - i] = static_cast<unsigned char>(((bits >> (i * 8)) & mask).to_ulong());
     }
 }
-#if defined(__clang__) && defined(_WIN32) && !defined(_WIN64)
-#pragma optimize("", on)
-#endif
 
 template <typename T>
 unsigned long ceil(const T v) {
@@ -470,10 +464,8 @@ std::bitset<N> inc32(const std::bitset<N> X) {
     return a || b;
 }
 
-#ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wself-assign"
-#endif // __clang__
 
 /** Algorithm 1 @private */
 inline Block mul_blocks(const Block X, const Block Y) {
@@ -501,9 +493,7 @@ inline Block mul_blocks(const Block X, const Block Y) {
     return Z;
 }
 
-#ifdef __clang__
 #pragma clang diagnostic pop
-#endif // __clang__
 
 /** Algorithm 2 @private */
 inline Block ghash(const Block& H, const std::vector<unsigned char>& X) {

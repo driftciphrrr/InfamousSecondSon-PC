@@ -8,11 +8,7 @@
 #include "common/singleton.h"
 #include "common/types.h"
 
-#ifdef _WIN32
 #define SIGSLEEP -1
-#else
-#define SIGSLEEP SIGVTALRM
-#endif
 namespace Core {
 
 /// The presenter, after each frame shown: feeds the hang watch (hang.dmp after 8 s without one).
@@ -21,9 +17,6 @@ void NoteFrameShown();
 using AccessViolationHandler = bool (*)(void* context, void* fault_address);
 using IllegalInstructionHandler = bool (*)(void* context);
 
-#ifndef _WIN32
-void SignalHandler(int sig, siginfo_t* info, void* raw_context);
-#endif
 
 /// Receives OS signals and dispatches to the appropriate handlers.
 class SignalDispatch {
@@ -62,9 +55,7 @@ private:
     std::set<HandlerEntry<AccessViolationHandler>> access_violation_handlers;
     std::set<HandlerEntry<IllegalInstructionHandler>> illegal_instruction_handlers;
 
-#ifdef _WIN32
     void* handle{};
-#endif
 };
 
 using Signals = Common::Singleton<SignalDispatch>;

@@ -11,81 +11,18 @@
 #include "common/types.h"
 #include "core/file_sys/ifile.h"
 
-#ifdef __APPLE__
-#include <CoreFoundation/CFBundle.h>
-#include <dlfcn.h>
-#include <sys/param.h>
-#endif
 
 #ifndef MAX_PATH
-#ifdef _WIN32
 // This is the maximum number of UTF-16 code units permissible in Windows file paths
 #define MAX_PATH 260
 #include <Shlobj.h>
 #include <windows.h>
-#else
-// This is the maximum number of UTF-8 code units permissible in all other OSes' file paths
-#define MAX_PATH 1024
-#endif
 #endif
 
 namespace Common::FS {
 
 namespace fs = std::filesystem;
 
-#ifdef __APPLE__
-using IsTranslocatedURLFunc = Boolean (*)(CFURLRef path, bool* isTranslocated,
-                                          CFErrorRef* __nullable error);
-using CreateOriginalPathForURLFunc = CFURLRef __nullable (*)(CFURLRef translocatedPath,
-                                                             CFErrorRef* __nullable error);
-
-static CFURLRef UntranslocateBundlePath(const CFURLRef bundle_path) {
-    if (void* security_handle =
-            dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY)) {
-        SCOPE_EXIT {
-            dlclose(security_handle);
-        };
-
-        const auto IsTranslocatedURL = reinterpret_cast<IsTranslocatedURLFunc>(
-            dlsym(security_handle, "SecTranslocateIsTranslocatedURL"));
-        const auto CreateOriginalPathForURL = reinterpret_cast<CreateOriginalPathForURLFunc>(
-            dlsym(security_handle, "SecTranslocateCreateOriginalPathForURL"));
-
-        bool is_translocated = false;
-        if (IsTranslocatedURL && CreateOriginalPathForURL &&
-            IsTranslocatedURL(bundle_path, &is_translocated, nullptr) && is_translocated) {
-            return CreateOriginalPathForURL(bundle_path, nullptr);
-        }
-    }
-    return nullptr;
-}
-
-static std::optional<std::filesystem::path> GetBundleParentDirectory() {
-    if (CFBundleRef bundle_ref = CFBundleGetMainBundle()) {
-        if (CFURLRef bundle_url_ref = CFBundleCopyBundleURL(bundle_ref)) {
-            SCOPE_EXIT {
-                CFRelease(bundle_url_ref);
-            };
-
-            CFURLRef untranslocated_url_ref = UntranslocateBundlePath(bundle_url_ref);
-            SCOPE_EXIT {
-                if (untranslocated_url_ref) {
-                    CFRelease(untranslocated_url_ref);
-                }
-            };
-
-            char app_bundle_path[MAXPATHLEN];
-            if (CFURLGetFileSystemRepresentation(
-                    untranslocated_url_ref ? untranslocated_url_ref : bundle_url_ref, true,
-                    reinterpret_cast<u8*>(app_bundle_path), sizeof(app_bundle_path))) {
-                std::filesystem::path bundle_path{app_bundle_path};
-                return bundle_path.parent_path();
-            }
-        }
-    }
-    return std::nullopt;
-}
-#endif
 
 static auto UserPaths = [] {
     // Try the portable user directory first.
@@ -93,11 +30,9 @@ static auto UserPaths = [] {
     if (!std::filesystem::exists(user_dir)) {
         // If it doesn't exist, use the standard path for the platform instead.
         // NOTE: On Windows we currently just create the portable directory instead.
-#ifdef _WIN32
         TCHAR appdata[MAX_PATH] = {0};
         SHGetFolderPath(NULL, CSIDL_APPDATA, NULL, 0, appdata);
         user_dir = std::filesystem::path(appdata) / APP_DIR;
-#endif
     }
 
     std::unordered_map<PathType, fs::path> paths;
@@ -152,17 +87,10 @@ bool ValidatePath(const fs::path& path) {
         return false;
     }
 
-#ifdef _WIN32
     if (path.u16string().size() >= MAX_PATH) {
         LOG_ERROR(Common_Filesystem, "Input path is too long, path={}", PathToUTF8String(path));
         return false;
     }
-#else
-    if (path.u8string().size() >= MAX_PATH) {
-        LOG_ERROR(Common_Filesystem, "Input path is too long, path={}", PathToUTF8String(path));
-        return false;
-    }
-#endif
 
     return true;
 }

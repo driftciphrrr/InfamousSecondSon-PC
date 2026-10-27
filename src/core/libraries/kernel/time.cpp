@@ -13,18 +13,8 @@
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
 
-#ifdef _WIN64
 #include <windows.h>
 #include "common/ntapi.h"
-#else
-#if defined(__APPLE__) || defined(__FreeBSD__)
-#include <date/tz.h>
-#endif
-#include <ctime>
-#include <sys/resource.h>
-#include <sys/time.h>
-#include <unistd.h>
-#endif
 
 namespace Libraries::Kernel {
 
@@ -142,7 +132,6 @@ s32 PS4_SYSV_ABI posix_clock_gettime(u32 clock_id, OrbisKernelTimespec* ts) {
         return 0;
     }
 
-#ifdef _WIN32
     static const auto FileTimeTo100Ns = [](FILETIME& ft) { return *reinterpret_cast<u64*>(&ft); };
     switch (clock_id) {
     case ORBIS_CLOCK_REALTIME:
@@ -223,75 +212,6 @@ s32 PS4_SYSV_ABI posix_clock_gettime(u32 clock_id, OrbisKernelTimespec* ts) {
         SetPosixErrno(EFAULT);
         return -1;
     }
-#else
-    clockid_t pclock_id;
-    switch (clock_id) {
-    case ORBIS_CLOCK_REALTIME:
-    case ORBIS_CLOCK_REALTIME_PRECISE:
-        pclock_id = CLOCK_REALTIME;
-        break;
-    case ORBIS_CLOCK_SECOND:
-    case ORBIS_CLOCK_REALTIME_FAST:
-#ifdef CLOCK_REALTIME_COARSE
-        pclock_id = CLOCK_REALTIME_COARSE;
-#else
-        pclock_id = CLOCK_REALTIME;
-#endif
-        break;
-    case ORBIS_CLOCK_UPTIME:
-    case ORBIS_CLOCK_UPTIME_PRECISE:
-    case ORBIS_CLOCK_MONOTONIC:
-    case ORBIS_CLOCK_MONOTONIC_PRECISE:
-        pclock_id = CLOCK_MONOTONIC;
-        break;
-    case ORBIS_CLOCK_UPTIME_FAST:
-    case ORBIS_CLOCK_MONOTONIC_FAST:
-#ifdef CLOCK_MONOTONIC_COARSE
-        pclock_id = CLOCK_MONOTONIC_COARSE;
-#else
-        pclock_id = CLOCK_MONOTONIC;
-#endif
-        break;
-    case ORBIS_CLOCK_THREAD_CPUTIME_ID:
-        pclock_id = CLOCK_THREAD_CPUTIME_ID;
-        break;
-    case ORBIS_CLOCK_VIRTUAL: {
-        rusage ru;
-        const auto res = getrusage(RUSAGE_SELF, &ru);
-        if (res < 0) {
-            SetPosixErrno(EFAULT);
-            return -1;
-        }
-        ts->tv_sec = ru.ru_utime.tv_sec;
-        ts->tv_nsec = ru.ru_utime.tv_usec * 1000;
-        return 0;
-    }
-    case ORBIS_CLOCK_PROF: {
-        rusage ru;
-        const auto res = getrusage(RUSAGE_SELF, &ru);
-        if (res < 0) {
-            SetPosixErrno(EFAULT);
-            return -1;
-        }
-        ts->tv_sec = ru.ru_stime.tv_sec;
-        ts->tv_nsec = ru.ru_stime.tv_usec * 1000;
-        return 0;
-    }
-    default:
-        SetPosixErrno(EFAULT);
-        return -1;
-    }
-
-    timespec t{};
-    const auto result = clock_gettime(pclock_id, &t);
-    ts->tv_sec = t.tv_sec;
-    ts->tv_nsec = t.tv_nsec;
-    if (result < 0) {
-        SetPosixErrno(errno);
-        return -1;
-    }
-    return 0;
-#endif
 }
 
 s32 PS4_SYSV_ABI sceKernelClockGettime(const u32 clock_id, OrbisKernelTimespec* ts) {
@@ -314,7 +234,6 @@ s32 PS4_SYSV_ABI posix_clock_getres(u32 clock_id, OrbisKernelTimespec* res) {
         return 0;
     }
 
-#ifdef _WIN32
     switch (clock_id) {
     case ORBIS_CLOCK_SECOND:
     case ORBIS_CLOCK_REALTIME_FAST: {
@@ -350,49 +269,6 @@ s32 PS4_SYSV_ABI posix_clock_getres(u32 clock_id, OrbisKernelTimespec* res) {
     default:
         UNREACHABLE();
     }
-#else
-    clockid_t pclock_id;
-    switch (clock_id) {
-    case ORBIS_CLOCK_REALTIME:
-    case ORBIS_CLOCK_REALTIME_PRECISE:
-        pclock_id = CLOCK_REALTIME;
-        break;
-    case ORBIS_CLOCK_SECOND:
-    case ORBIS_CLOCK_REALTIME_FAST:
-#ifdef CLOCK_REALTIME_COARSE
-        pclock_id = CLOCK_REALTIME_COARSE;
-#else
-        pclock_id = CLOCK_REALTIME;
-#endif
-        break;
-    case ORBIS_CLOCK_UPTIME:
-    case ORBIS_CLOCK_UPTIME_PRECISE:
-    case ORBIS_CLOCK_MONOTONIC:
-    case ORBIS_CLOCK_MONOTONIC_PRECISE:
-        pclock_id = CLOCK_MONOTONIC;
-        break;
-    case ORBIS_CLOCK_UPTIME_FAST:
-    case ORBIS_CLOCK_MONOTONIC_FAST:
-#ifdef CLOCK_MONOTONIC_COARSE
-        pclock_id = CLOCK_MONOTONIC_COARSE;
-#else
-        pclock_id = CLOCK_MONOTONIC;
-#endif
-        break;
-    default:
-        UNREACHABLE();
-    }
-
-    timespec t{};
-    const auto result = clock_getres(pclock_id, &t);
-    res->tv_sec = t.tv_sec;
-    res->tv_nsec = t.tv_nsec;
-    if (result < 0) {
-        SetPosixErrno(errno);
-        return -1;
-    }
-    return 0;
-#endif
 }
 
 s32 PS4_SYSV_ABI sceKernelClockGetres(const u32 clock_id, OrbisKernelTimespec* res) {
@@ -403,7 +279,6 @@ s32 PS4_SYSV_ABI sceKernelClockGetres(const u32 clock_id, OrbisKernelTimespec* r
 }
 
 s32 PS4_SYSV_ABI posix_gettimeofday(OrbisKernelTimeval* tp, OrbisKernelTimezone* tz) {
-#ifdef _WIN64
     if (tp) {
         FILETIME filetime;
         GetSystemTimePreciseAsFileTime(&filetime);
@@ -430,24 +305,6 @@ s32 PS4_SYSV_ABI posix_gettimeofday(OrbisKernelTimeval* tp, OrbisKernelTimezone*
         tz->tz_dsttime = _daylight;
     }
     return 0;
-#else
-    struct timezone tzz;
-    timeval tv;
-    const auto ret = gettimeofday(&tv, &tzz);
-    if (tp) {
-        tp->tv_sec = tv.tv_sec;
-        tp->tv_usec = tv.tv_usec;
-    }
-    if (tz) {
-        tz->tz_dsttime = tzz.tz_dsttime;
-        tz->tz_minuteswest = tzz.tz_minuteswest;
-    }
-    if (ret < 0) {
-        SetPosixErrno(errno);
-        return -1;
-    }
-    return 0;
-#endif
 }
 
 s32 PS4_SYSV_ABI sceKernelGettimeofday(OrbisKernelTimeval* tp) {
@@ -496,7 +353,6 @@ Common::NativeClock* GetClock() {
 s32 PS4_SYSV_ABI sceKernelConvertUtcToLocaltime(time_t time, time_t* local_time,
                                                 struct OrbisTimesec* st, u64* dst_sec) {
     LOG_TRACE(Kernel, "Called");
-#ifdef _WIN32
     TIME_ZONE_INFORMATION tz{};
     DWORD res = GetTimeZoneInformation(&tz);
     *local_time = time - tz.Bias;
@@ -510,27 +366,6 @@ s32 PS4_SYSV_ABI sceKernelConvertUtcToLocaltime(time_t time, time_t* local_time,
     if (dst_sec != nullptr) {
         *dst_sec = res == TIME_ZONE_ID_DAYLIGHT ? -_dstbias : 0;
     }
-#else
-#if defined(__APPLE__) || defined(__FreeBSD__)
-    // std::chrono::current_zone() not available yet.
-    const auto* time_zone = date::current_zone();
-#else
-    const auto* time_zone = std::chrono::current_zone();
-#endif // __APPLE__
-    auto info = time_zone->get_info(std::chrono::system_clock::now());
-
-    *local_time = info.offset.count() + info.save.count() * 60 + time;
-
-    if (st != nullptr) {
-        st->t = time;
-        st->west_sec = info.offset.count();
-        st->dst_sec = info.save.count() * 60;
-    }
-
-    if (dst_sec != nullptr) {
-        *dst_sec = info.save.count() * 60;
-    }
-#endif // _WIN32
 
     return ORBIS_OK;
 }

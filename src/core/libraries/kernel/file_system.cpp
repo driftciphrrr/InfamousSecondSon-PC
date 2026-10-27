@@ -34,13 +34,8 @@
 #include "core/memory.h"
 #include "kernel.h"
 
-#ifdef _WIN32
 #include <io.h>
 #include <winsock2.h>
-#else
-#include <sys/select.h>
-#include <sys/stat.h>
-#endif
 
 namespace D = Core::Devices;
 namespace fs = std::filesystem;
@@ -1310,7 +1305,6 @@ s32 PS4_SYSV_ABI sceKernelUnlink(const char* path) {
     return result;
 }
 
-#ifdef _WIN32
 
 typedef struct {
     u64 fds_bits[16];
@@ -1500,113 +1494,6 @@ s32 PS4_SYSV_ABI posix_select(s32 nfds, fd_set_posix* readfds, fd_set_posix* wri
 
     return result + disk_ready;
 }
-#else
-s32 PS4_SYSV_ABI posix_select(s32 nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
-                              OrbisKernelTimeval* timeout) {
-    LOG_DEBUG(Kernel_Fs, "nfds = {}, readfds = {}, writefds = {}, exceptfds = {}, timeout = {}",
-              nfds, fmt::ptr(readfds), fmt::ptr(writefds), fmt::ptr(exceptfds), fmt::ptr(timeout));
-
-    auto* h = Common::Singleton<Core::FileSys::HandleTable>::Instance();
-    fd_set read_host, write_host, except_host;
-    FD_ZERO(&read_host);
-    FD_ZERO(&write_host);
-    FD_ZERO(&except_host);
-
-    std::map<s32, s32> host_to_guest;
-    s32 max_fd = -1;
-
-    for (s32 i = 0; i < nfds; ++i) {
-        auto read = readfds && FD_ISSET(i, readfds);
-        auto write = writefds && FD_ISSET(i, writefds);
-        auto except = exceptfds && FD_ISSET(i, exceptfds);
-        if (read || write || except) {
-            auto* file = h->GetFile(i);
-            if (file == nullptr ||
-                ((file->type == Core::FileSys::FileType::Regular && !file->IsBackendOpen()) ||
-                 (file->type == Core::FileSys::FileType::Socket && !file->is_opened))) {
-                LOG_ERROR(Kernel_Fs, "fd {} is null or not opened", i);
-                *__Error() = POSIX_EBADF;
-                return -1;
-            }
-
-            s32 native_fd = [&] {
-                switch (file->type) {
-                case Core::FileSys::FileType::Regular:
-                    if (auto* host = file->GetHostFile()) {
-                        return static_cast<s32>(host->GetFileMapping());
-                    }
-                    return -1;
-                case Core::FileSys::FileType::Device:
-                    return -1;
-                case Core::FileSys::FileType::Socket: {
-                    auto sock = file->socket->Native();
-                    // until P2P sockets contain a proper socket
-                    return sock ? static_cast<s32>(*sock) : -1;
-                }
-                default:
-                    UNREACHABLE();
-                }
-            }();
-            if (native_fd == -1) {
-                LOG_WARNING(Kernel_Fs, "Unsupported fd {}", i);
-                continue;
-            }
-            host_to_guest.emplace(native_fd, i);
-
-            max_fd = std::max(max_fd, native_fd);
-
-            if (read) {
-                FD_SET(native_fd, &read_host);
-            }
-            if (write) {
-                FD_SET(native_fd, &write_host);
-            }
-            if (except) {
-                FD_SET(native_fd, &except_host);
-            }
-        }
-    }
-
-    if (max_fd == -1) {
-        LOG_WARNING(Kernel_Fs, "all requested file descriptors are unsupported");
-        return 0;
-    }
-
-    s32 ret = select(max_fd + 1, &read_host, &write_host, &except_host, (timeval*)timeout);
-
-    if (ret > 0) {
-        if (readfds) {
-            FD_ZERO(readfds);
-        }
-        if (writefds) {
-            FD_ZERO(writefds);
-        }
-        if (exceptfds) {
-            FD_ZERO(exceptfds);
-        }
-
-        for (s32 i = 0; i < max_fd + 1; ++i) {
-            if (readfds && FD_ISSET(i, &read_host)) {
-                FD_SET(host_to_guest[i], readfds);
-            }
-            if (writefds && FD_ISSET(i, &write_host)) {
-                FD_SET(host_to_guest[i], writefds);
-            }
-            if (exceptfds && FD_ISSET(i, &except_host)) {
-                FD_SET(host_to_guest[i], exceptfds);
-            }
-        }
-    }
-    if (ret < 0) {
-        s32 error = errno;
-        LOG_ERROR(Kernel_Fs, "native select call failed with {} ({})", error,
-                  Common::NativeErrorToString(error));
-        SetPosixErrno(error);
-    }
-
-    return ret;
-}
-#endif
 
 void RegisterFileSystem(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("6c3rCVE-fTU", "libkernel", 1, "libkernel", open);

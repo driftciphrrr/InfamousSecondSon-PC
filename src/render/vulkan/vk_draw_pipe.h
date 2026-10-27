@@ -21,11 +21,7 @@
 #include <memory>
 #include <thread>
 
-#ifdef _MSC_VER
 #include <intrin.h>
-#else
-#include <x86intrin.h>
-#endif
 
 #include "common/assert.h"
 #include "common/perf_profiler.h"

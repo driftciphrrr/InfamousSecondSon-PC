@@ -11,96 +11,12 @@
 #include "core/libraries/libs.h"
 #include "core/signals.h"
 
-#ifdef _WIN64
 #include "common/ntapi.h"
-#else
-#include <csignal>
-#include <sys/ucontext.h>
-#endif
 #include <unordered_set>
 #include "exception.h"
 
 namespace Libraries::Kernel {
 
-#ifndef _WIN32
-Ucontext::Ucontext(siginfo_t const* inf, ucontext_t* raw_context) {
-    if (!inf || !raw_context) {
-        return;
-    }
-    host_context = raw_context;
-#ifdef ARCH_X86_64
-#ifdef __APPLE__
-    const auto& regs = raw_context->uc_mcontext->__ss;
-    uc_mcontext.mc_r8 = regs.__r8;
-    uc_mcontext.mc_r9 = regs.__r9;
-    uc_mcontext.mc_r10 = regs.__r10;
-    uc_mcontext.mc_r11 = regs.__r11;
-    uc_mcontext.mc_r12 = regs.__r12;
-    uc_mcontext.mc_r13 = regs.__r13;
-    uc_mcontext.mc_r14 = regs.__r14;
-    uc_mcontext.mc_r15 = regs.__r15;
-    uc_mcontext.mc_rdi = regs.__rdi;
-    uc_mcontext.mc_rsi = regs.__rsi;
-    uc_mcontext.mc_rbp = regs.__rbp;
-    uc_mcontext.mc_rbx = regs.__rbx;
-    uc_mcontext.mc_rdx = regs.__rdx;
-    uc_mcontext.mc_rax = regs.__rax;
-    uc_mcontext.mc_rcx = regs.__rcx;
-    uc_mcontext.mc_rsp = regs.__rsp;
-    uc_mcontext.mc_fs = regs.__fs;
-    uc_mcontext.mc_gs = regs.__gs;
-    uc_mcontext.mc_rip = regs.__rip;
-    uc_mcontext.mc_addr = reinterpret_cast<uint64_t>(inf->si_addr);
-#elif defined(__FreeBSD__)
-    const auto& regs = raw_context->uc_mcontext;
-    uc_mcontext.mc_r8 = regs.mc_r8;
-    uc_mcontext.mc_r9 = regs.mc_r9;
-    uc_mcontext.mc_r10 = regs.mc_r10;
-    uc_mcontext.mc_r11 = regs.mc_r11;
-    uc_mcontext.mc_r12 = regs.mc_r12;
-    uc_mcontext.mc_r13 = regs.mc_r13;
-    uc_mcontext.mc_r14 = regs.mc_r14;
-    uc_mcontext.mc_r15 = regs.mc_r15;
-    uc_mcontext.mc_rdi = regs.mc_rdi;
-    uc_mcontext.mc_rsi = regs.mc_rsi;
-    uc_mcontext.mc_rbp = regs.mc_rbp;
-    uc_mcontext.mc_rbx = regs.mc_rbx;
-    uc_mcontext.mc_rdx = regs.mc_rdx;
-    uc_mcontext.mc_rax = regs.mc_rax;
-    uc_mcontext.mc_rcx = regs.mc_rcx;
-    uc_mcontext.mc_rsp = regs.mc_rsp;
-    uc_mcontext.mc_fs = regs.mc_fs;
-    uc_mcontext.mc_gs = regs.mc_gs;
-    uc_mcontext.mc_rip = regs.mc_rip;
-    uc_mcontext.mc_addr = uint64_t(regs.mc_addr);
-#else
-    const auto& regs = raw_context->uc_mcontext.gregs;
-    uc_mcontext.mc_r8 = regs[REG_R8];
-    uc_mcontext.mc_r9 = regs[REG_R9];
-    uc_mcontext.mc_r10 = regs[REG_R10];
-    uc_mcontext.mc_r11 = regs[REG_R11];
-    uc_mcontext.mc_r12 = regs[REG_R12];
-    uc_mcontext.mc_r13 = regs[REG_R13];
-    uc_mcontext.mc_r14 = regs[REG_R14];
-    uc_mcontext.mc_r15 = regs[REG_R15];
-    uc_mcontext.mc_rdi = regs[REG_RDI];
-    uc_mcontext.mc_rsi = regs[REG_RSI];
-    uc_mcontext.mc_rbp = regs[REG_RBP];
-    uc_mcontext.mc_rbx = regs[REG_RBX];
-    uc_mcontext.mc_rdx = regs[REG_RDX];
-    uc_mcontext.mc_rax = regs[REG_RAX];
-    uc_mcontext.mc_rcx = regs[REG_RCX];
-    uc_mcontext.mc_rsp = regs[REG_RSP];
-    uc_mcontext.mc_fs = (regs[REG_CSGSFS] >> 32) & 0xFFFF;
-    uc_mcontext.mc_gs = (regs[REG_CSGSFS] >> 16) & 0xFFFF;
-    uc_mcontext.mc_rip = regs[REG_RIP];
-    uc_mcontext.mc_addr = reinterpret_cast<uint64_t>(inf->si_addr);
-#endif
-#else
-#error "ucontext_t conversion not implemented for current architecture."
-#endif
-}
-#else
 Ucontext::Ucontext(PCONTEXT context) {
     if (!context) {
         return;
@@ -126,15 +42,12 @@ Ucontext::Ucontext(PCONTEXT context) {
     uc_mcontext.mc_fs = context->SegFs;
     uc_mcontext.mc_gs = context->SegGs;
 }
-#endif
 
 void Ucontext::SyncHostFromGuest() {
     if (!host_context) {
         return;
     }
 
-#ifdef ARCH_X86_64
-#ifdef _WIN32
     host_context->R8 = uc_mcontext.mc_r8;
     host_context->R9 = uc_mcontext.mc_r9;
     host_context->R10 = uc_mcontext.mc_r10;
@@ -154,148 +67,12 @@ void Ucontext::SyncHostFromGuest() {
     host_context->Rip = uc_mcontext.mc_rip;
     // host_context->SegFs = static_cast<DWORD>(uc_mcontext.mc_fs);
     // host_context->SegGs = static_cast<DWORD>(uc_mcontext.mc_gs);
-#elif __APPLE__
-    auto& regs = host_context->uc_mcontext->__ss;
-    regs.__r8 = uc_mcontext.mc_r8;
-    regs.__r9 = uc_mcontext.mc_r9;
-    regs.__r10 = uc_mcontext.mc_r10;
-    regs.__r11 = uc_mcontext.mc_r11;
-    regs.__r12 = uc_mcontext.mc_r12;
-    regs.__r13 = uc_mcontext.mc_r13;
-    regs.__r14 = uc_mcontext.mc_r14;
-    regs.__r15 = uc_mcontext.mc_r15;
-    regs.__rdi = uc_mcontext.mc_rdi;
-    regs.__rsi = uc_mcontext.mc_rsi;
-    regs.__rbp = uc_mcontext.mc_rbp;
-    regs.__rbx = uc_mcontext.mc_rbx;
-    regs.__rdx = uc_mcontext.mc_rdx;
-    regs.__rax = uc_mcontext.mc_rax;
-    regs.__rcx = uc_mcontext.mc_rcx;
-    regs.__rsp = uc_mcontext.mc_rsp;
-    regs.__fs = uc_mcontext.mc_fs;
-    regs.__gs = uc_mcontext.mc_gs;
-    regs.__rip = uc_mcontext.mc_rip;
-#elif defined(__FreeBSD__)
-    auto& regs = host_context->uc_mcontext;
-    regs.mc_r8 = uc_mcontext.mc_r8;
-    regs.mc_r9 = uc_mcontext.mc_r9;
-    regs.mc_r10 = uc_mcontext.mc_r10;
-    regs.mc_r11 = uc_mcontext.mc_r11;
-    regs.mc_r12 = uc_mcontext.mc_r12;
-    regs.mc_r13 = uc_mcontext.mc_r13;
-    regs.mc_r14 = uc_mcontext.mc_r14;
-    regs.mc_r15 = uc_mcontext.mc_r15;
-    regs.mc_rdi = uc_mcontext.mc_rdi;
-    regs.mc_rsi = uc_mcontext.mc_rsi;
-    regs.mc_rbp = uc_mcontext.mc_rbp;
-    regs.mc_rbx = uc_mcontext.mc_rbx;
-    regs.mc_rdx = uc_mcontext.mc_rdx;
-    regs.mc_rax = uc_mcontext.mc_rax;
-    regs.mc_rcx = uc_mcontext.mc_rcx;
-    regs.mc_rsp = uc_mcontext.mc_rsp;
-    regs.mc_fs = uc_mcontext.mc_fs;
-    regs.mc_gs = uc_mcontext.mc_gs;
-    regs.mc_rip = uc_mcontext.mc_rip;
-#else
-    auto& regs = host_context->uc_mcontext.gregs;
-    regs[REG_R8] = uc_mcontext.mc_r8;
-    regs[REG_R9] = uc_mcontext.mc_r9;
-    regs[REG_R10] = uc_mcontext.mc_r10;
-    regs[REG_R11] = uc_mcontext.mc_r11;
-    regs[REG_R12] = uc_mcontext.mc_r12;
-    regs[REG_R13] = uc_mcontext.mc_r13;
-    regs[REG_R14] = uc_mcontext.mc_r14;
-    regs[REG_R15] = uc_mcontext.mc_r15;
-    regs[REG_RDI] = uc_mcontext.mc_rdi;
-    regs[REG_RSI] = uc_mcontext.mc_rsi;
-    regs[REG_RBP] = uc_mcontext.mc_rbp;
-    regs[REG_RBX] = uc_mcontext.mc_rbx;
-    regs[REG_RDX] = uc_mcontext.mc_rdx;
-    regs[REG_RAX] = uc_mcontext.mc_rax;
-    regs[REG_RCX] = uc_mcontext.mc_rcx;
-    regs[REG_RSP] = uc_mcontext.mc_rsp;
-    // regs[REG_CSGSFS] &= ~((greg_t{0xFFFF} << 32) | (greg_t{0xFFFF} << 16));
-    // regs[REG_CSGSFS] |= (greg_t{uc_mcontext.mc_fs} << 32);
-    // regs[REG_CSGSFS] |= (greg_t{uc_mcontext.mc_gs} << 16);
-    regs[REG_RIP] = uc_mcontext.mc_rip;
-#endif
-#else
-#error "ucontext_t conversion not implemented for current architecture."
-#endif
 }
 
 std::array<Sigaction, 128> PosixActions{};
 std::array<OrbisKernelExceptionHandler, 128> sceSigactionCallbacks{};
 Sigset g_sigintr{};
 
-#ifndef _WIN32
-s32 NativeToOrbisSignal(s32 s) {
-    switch (s) {
-    case SIGHUP:
-        return POSIX_SIGHUP;
-    case SIGINT:
-        return POSIX_SIGINT;
-    case SIGQUIT:
-        return POSIX_SIGQUIT;
-    case SIGILL:
-        return POSIX_SIGILL;
-    case SIGTRAP:
-        return POSIX_SIGTRAP;
-    case SIGABRT:
-        return POSIX_SIGABRT;
-    case SIGFPE:
-        return POSIX_SIGFPE;
-    case SIGKILL:
-        return POSIX_SIGKILL;
-    case SIGBUS:
-        return POSIX_SIGBUS;
-    case SIGSEGV:
-        return POSIX_SIGSEGV;
-    case SIGSYS:
-        return POSIX_SIGSYS;
-    case SIGPIPE:
-        return POSIX_SIGPIPE;
-    case SIGALRM:
-        return POSIX_SIGALRM;
-    case SIGTERM:
-        return POSIX_SIGTERM;
-    case SIGURG:
-        return POSIX_SIGURG;
-    case SIGSTOP:
-        return POSIX_SIGSTOP;
-    case SIGTSTP:
-        return POSIX_SIGTSTP;
-    case SIGCONT:
-        return POSIX_SIGCONT;
-    case SIGCHLD:
-        return POSIX_SIGCHLD;
-    case SIGTTIN:
-        return POSIX_SIGTTIN;
-    case SIGTTOU:
-        return POSIX_SIGTTOU;
-    case SIGIO:
-        return POSIX_SIGIO;
-    case SIGXCPU:
-        return POSIX_SIGXCPU;
-    case SIGXFSZ:
-        return POSIX_SIGXFSZ;
-    case SIGVTALRM:
-        return POSIX_SIGVTALRM;
-    case SIGPROF:
-        return POSIX_SIGPROF;
-    case SIGWINCH:
-        return POSIX_SIGWINCH;
-    case SIGUSR1:
-        return POSIX_SIGUSR1;
-    case SIGUSR2:
-        return POSIX_SIGUSR2;
-    default:
-        // This is only needed for a few hardware signals now, so it needn't worry about about RT
-        // ones anymore.
-        UNREACHABLE_MSG("Signal {} has no job being here", s);
-    }
-}
-#endif
 
 s32 PS4_SYSV_ABI posix_sigemptyset(Sigset* s) {
     s->bits[0] = 0;

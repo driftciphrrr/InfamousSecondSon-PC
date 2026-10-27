@@ -253,9 +253,7 @@ struct LogSettings {
     Setting<unsigned long long> size_limit{100_MB};
     Setting<bool> skip_duplicate{true};
     Setting<bool> sync{true};
-#ifdef _WIN32
     Setting<std::string> type{"wincolor"};
-#endif
 
     // return a vector of override descriptors (runtime, but tiny)
     std::vector<OverrideItem> GetOverrideableFields() const {
@@ -269,20 +267,13 @@ struct LogSettings {
             make_override<LogSettings>("size_limit", &LogSettings::size_limit),
             make_override<LogSettings>("skip_duplicate", &LogSettings::skip_duplicate),
             make_override<LogSettings>("sync", &LogSettings::sync),
-#ifdef _WIN32
             make_override<LogSettings>("type", &LogSettings::type),
-#endif
         };
     }
 };
-#ifdef _WIN32
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(LogSettings, append, enable, filter, flush_level,
                                    max_skip_duration, separate, size_limit, skip_duplicate, sync,
                                    type)
-#else
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(LogSettings, append, enable, filter, flush_level,
-                                   max_skip_duration, separate, size_limit, skip_duplicate, sync)
-#endif
 
 // -------------------------------
 // Debug settings
@@ -683,9 +674,7 @@ public:
     SETTING_FORWARD(m_log, LogSizeLimit, size_limit)
     SETTING_FORWARD_BOOL(m_log, LogSkipDuplicate, skip_duplicate)
     SETTING_FORWARD_BOOL(m_log, LogSync, sync)
-#ifdef _WIN32
     SETTING_FORWARD(m_log, LogType, type)
-#endif
 
     // Audio settings
     SETTING_FORWARD(m_audio, AudioBackend, audio_backend)

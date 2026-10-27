@@ -4,16 +4,13 @@
 #include "common/assert.h"
 #include "common/error.h"
 
-#ifdef _WIN64
 #include <io.h>
 #include <share.h>
 #include <windows.h>
 #include "common/ntapi.h"
-#endif
 
 namespace Core::FileSys {
 
-#ifdef _WIN64
 
 int File::Open(const std::filesystem::path& path, Common::FS::FileAccessMode f_access) {
     DWORD access{};
@@ -106,8 +103,5 @@ void File::Unlink() {
                          FileDispositionInformation);
 }
 
-#else
-
-#endif
 
 } // namespace Core::FileSys

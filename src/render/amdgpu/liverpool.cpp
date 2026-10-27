@@ -280,9 +280,6 @@ void Liverpool::Process(std::stop_token stoken) {
     };
     gpu_id = std::this_thread::get_id();
     Render::Vk::SetCheckpointThread(Render::Vk::CheckpointThread::GpuCommand);
-#ifdef __linux__
-    gpu_tid = gettid();
-#endif
 
     while (!stoken.stop_requested()) {
         {

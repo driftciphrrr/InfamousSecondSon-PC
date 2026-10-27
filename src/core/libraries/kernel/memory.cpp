@@ -2,11 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <bit>
-#ifdef _WIN32
 #include <windows.h>
-#else
-#include <sys/mman.h>
-#endif
 #include <fmt/format.h>
 
 #include "common/alignment.h"
@@ -919,22 +915,10 @@ s32 PS4_SYSV_ABI sceKernelReleaseFlexibleMemory(void* addr, u64 len) {
 
     LOG_DEBUG(Kernel_Vmm, "addr = {}, len = {:#x}", fmt::ptr(addr), len);
 
-#if defined(_WIN32)
     if (!VirtualAlloc(addr, len, MEM_RESET, PAGE_READWRITE)) {
         LOG_ERROR(Kernel_Vmm, "VirtualAlloc failed: {}", Common::GetLastErrorMsg());
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
-#elif defined(__APPLE__)
-    if (madvise(addr, len, MADV_FREE) != 0) {
-        LOG_ERROR(Kernel_Vmm, "madvise failed: {}", Common::GetLastErrorMsg());
-        return ORBIS_KERNEL_ERROR_EINVAL;
-    }
-#else
-    if (madvise(addr, len, MADV_DONTNEED) != 0) {
-        LOG_ERROR(Kernel_Vmm, "madvise failed: {}", Common::GetLastErrorMsg());
-        return ORBIS_KERNEL_ERROR_EINVAL;
-    }
-#endif
 
     return ORBIS_OK;
 }

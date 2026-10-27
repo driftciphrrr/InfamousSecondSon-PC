@@ -5,9 +5,7 @@
 
 #include <cstring>
 #include "common/types.h"
-#ifdef _WIN32
 #include <malloc.h>
-#endif
 
 namespace Xbyak {
 class CodeGenerator;
@@ -33,10 +31,8 @@ struct Tcb {
     ::Libraries::Fiber::OrbisFiberContext* tcb_fiber;
 };
 
-#ifdef _WIN32
 /// Gets the thread local storage key for the TCB block.
 u32 GetTcbKey();
-#endif
 
 /// Sets the data pointer to the TCB block.
 void SetTcbBase(void* image_address);

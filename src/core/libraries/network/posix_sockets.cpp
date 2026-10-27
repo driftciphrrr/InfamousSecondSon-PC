@@ -7,74 +7,19 @@
 #include "core/libraries/kernel/file_system.h"
 #include "core/libraries/kernel/kernel.h"
 #include "net.h"
-#ifndef _WIN32
-#include <sys/stat.h>
-#endif
 #include "net_error.h"
 #include "sockets.h"
 
 namespace Libraries::Net {
 
-#ifdef _WIN32
 #define ERROR_CASE(errname)                                                                        \
     case (WSA##errname):                                                                           \
         *Libraries::Kernel::__Error() = ORBIS_NET_##errname;                                       \
         return -1;
-#else
-#define ERROR_CASE(errname)                                                                        \
-    case (errname):                                                                                \
-        *Libraries::Kernel::__Error() = ORBIS_NET_##errname;                                       \
-        return -1;
-#endif
 
 static int ConvertReturnErrorCode(int retval) {
     if (retval < 0) {
-#ifdef _WIN32
         switch (WSAGetLastError()) {
-#else
-        switch (errno) {
-#endif
-#ifndef _WIN32 // These errorcodes don't exist in WinSock
-            ERROR_CASE(EPERM)
-            ERROR_CASE(ENOENT)
-            // ERROR_CASE(ESRCH)
-            // ERROR_CASE(EIO)
-            // ERROR_CASE(ENXIO)
-            // ERROR_CASE(E2BIG)
-            // ERROR_CASE(ENOEXEC)
-            // ERROR_CASE(EDEADLK)
-            ERROR_CASE(ENOMEM)
-            // ERROR_CASE(ECHILD)
-            // ERROR_CASE(EBUSY)
-            ERROR_CASE(EEXIST)
-            // ERROR_CASE(EXDEV)
-            ERROR_CASE(ENODEV)
-            // ERROR_CASE(ENOTDIR)
-            // ERROR_CASE(EISDIR)
-            ERROR_CASE(ENFILE)
-            // ERROR_CASE(ENOTTY)
-            // ERROR_CASE(ETXTBSY)
-            // ERROR_CASE(EFBIG)
-            ERROR_CASE(ENOSPC)
-            // ERROR_CASE(ESPIPE)
-            // ERROR_CASE(EROFS)
-            // ERROR_CASE(EMLINK)
-            ERROR_CASE(EPIPE)
-            // ERROR_CASE(EDOM)
-            // ERROR_CASE(ERANGE)
-            // ERROR_CASE(ENOLCK)
-            // ERROR_CASE(ENOSYS)
-            // ERROR_CASE(EIDRM)
-            // ERROR_CASE(EOVERFLOW)
-            // ERROR_CASE(EILSEQ)
-            // ERROR_CASE(ENOTSUP)
-            ERROR_CASE(ECANCELED)
-            // ERROR_CASE(EBADMSG)
-            ERROR_CASE(ENODATA)
-            // ERROR_CASE(ENOSR)
-            // ERROR_CASE(ENOSTR)
-            // ERROR_CASE(ETIME)
-#endif
             ERROR_CASE(EINTR)
             ERROR_CASE(EBADF)
             ERROR_CASE(EACCES)
@@ -90,9 +35,7 @@ static int ConvertReturnErrorCode(int retval) {
             ERROR_CASE(EPROTOTYPE)
             ERROR_CASE(ENOPROTOOPT)
             ERROR_CASE(EPROTONOSUPPORT)
-#if defined(__APPLE__) || defined(_WIN32)
             ERROR_CASE(EOPNOTSUPP)
-#endif
             ERROR_CASE(EAFNOSUPPORT)
             ERROR_CASE(EADDRINUSE)
             ERROR_CASE(EADDRNOTAVAIL)
@@ -155,20 +98,12 @@ static void convertPosixSockaddrToOrbis(sockaddr* src, OrbisNetSockaddr* dst) {
 }
 
 bool PosixSocket::IsValid() const {
-#ifdef _WIN32
     return sock != INVALID_SOCKET;
-#else
-    return sock != -1;
-#endif
 }
 
 int PosixSocket::Close() {
     std::scoped_lock lock{m_mutex};
-#ifdef _WIN32
     auto out = closesocket(sock);
-#else
-    auto out = ::close(sock);
-#endif
     return ConvertReturnErrorCode(out);
 }
 
@@ -193,10 +128,6 @@ static int convertOrbisFlagsToPosix(int sock_type, int sce_flags) {
 
     if (sce_flags & ORBIS_NET_MSG_PEEK)
         posix_flags |= MSG_PEEK;
-#ifndef _WIN32
-    if (sce_flags & ORBIS_NET_MSG_DONTWAIT)
-        posix_flags |= MSG_DONTWAIT;
-#endif
     // MSG_WAITALL is only valid for stream sockets
     if ((sce_flags & ORBIS_NET_MSG_WAITALL) &&
         ((sock_type == ORBIS_NET_SOCK_STREAM) || (sock_type == ORBIS_NET_SOCK_STREAM_P2P)))
@@ -226,7 +157,6 @@ static int socket_is_ready(int sock, bool is_read = true) {
 int PosixSocket::SendMessage(const OrbisNetMsghdr* msg, int flags) {
     std::scoped_lock lock{m_mutex};
 
-#ifdef _WIN32
     int totalSent = 0;
     bool waitAll = (flags & ORBIS_NET_MSG_WAITALL) != 0;
     bool dontWait = (flags & ORBIS_NET_MSG_DONTWAIT) != 0;
@@ -283,24 +213,17 @@ int PosixSocket::SendMessage(const OrbisNetMsghdr* msg, int flags) {
 
     return totalSent;
 
-#else
-    int native_flags = convertOrbisFlagsToPosix(socket_type, flags);
-    int res = sendmsg(sock, reinterpret_cast<const msghdr*>(msg), native_flags);
-    return ConvertReturnErrorCode(res);
-#endif
 }
 
 int PosixSocket::SendPacket(const void* msg, u32 len, int flags, const OrbisNetSockaddr* to,
                             u32 tolen) {
     std::scoped_lock lock{m_mutex};
     int res = 0;
-#ifdef _WIN32
     if (flags & ORBIS_NET_MSG_DONTWAIT) {
         res = socket_is_ready(sock, false);
         if (res <= 0)
             return res;
     }
-#endif
     const auto posix_flags = convertOrbisFlagsToPosix(socket_type, flags);
     if (to == nullptr) {
         res = send(sock, (const char*)msg, len, posix_flags);
@@ -315,7 +238,6 @@ int PosixSocket::SendPacket(const void* msg, u32 len, int flags, const OrbisNetS
 int PosixSocket::ReceiveMessage(OrbisNetMsghdr* msg, int flags) {
     std::scoped_lock lock{receive_mutex};
 
-#ifdef _WIN32
     int totalReceived = 0;
     bool waitAll = (flags & ORBIS_NET_MSG_WAITALL) != 0;
     bool dontWait = (flags & ORBIS_NET_MSG_DONTWAIT) != 0;
@@ -376,24 +298,17 @@ int PosixSocket::ReceiveMessage(OrbisNetMsghdr* msg, int flags) {
 
     return totalReceived;
 
-#else
-    int native_flags = convertOrbisFlagsToPosix(socket_type, flags);
-    int res = recvmsg(sock, reinterpret_cast<msghdr*>(msg), native_flags);
-    return ConvertReturnErrorCode(res);
-#endif
 }
 
 int PosixSocket::ReceivePacket(void* buf, u32 len, int flags, OrbisNetSockaddr* from,
                                u32* fromlen) {
     std::scoped_lock lock{receive_mutex};
     int res = 0;
-#ifdef _WIN32
     if (flags & ORBIS_NET_MSG_DONTWAIT) {
         res = socket_is_ready(sock);
         if (res <= 0)
             return res;
     }
-#endif
     const auto posix_flags = convertOrbisFlagsToPosix(socket_type, flags);
     if (from == nullptr) {
         res = recv(sock, (char*)buf, len, posix_flags);
@@ -414,11 +329,7 @@ SocketPtr PosixSocket::Accept(OrbisNetSockaddr* addr, u32* addrlen) {
     sockaddr addr2;
     socklen_t len = sizeof(addr2);
     net_socket new_socket = ::accept(sock, &addr2, &len);
-#ifdef _WIN32
     if (new_socket != INVALID_SOCKET) {
-#else
-    if (new_socket >= 0) {
-#endif
         if (addr && addrlen) {
             convertPosixSockaddrToOrbis(&addr2, addr);
             *addrlen = sizeof(OrbisNetSockaddrIn);
@@ -434,7 +345,6 @@ int PosixSocket::Connect(const OrbisNetSockaddr* addr, u32 namelen) {
     sockaddr addr2;
     convertOrbisNetSockaddrToPosix(addr, &addr2);
     int result = ::connect(sock, &addr2, sizeof(sockaddr_in));
-#ifdef _WIN32
     // Winsock returns EWOULDBLOCK where real hardware returns EINPROGRESS
     // Step in here on errors to address this.
     if (result == -1) {
@@ -442,7 +352,6 @@ int PosixSocket::Connect(const OrbisNetSockaddr* addr, u32 namelen) {
             WSASetLastError(WSAEINPROGRESS);
         }
     }
-#endif
     LOG_DEBUG(Lib_Net, "raw connect result = {}, errno = {}", result,
               result == -1 ? Common::GetLastErrorMsg() : "none");
     return ConvertReturnErrorCode(result);
@@ -501,11 +410,7 @@ int PosixSocket::SetSocketOptions(int level, int optname, const void* optval, u3
             std::vector<char> val;
             const auto optname_nat = (optname == ORBIS_NET_SO_SNDTIMEO) ? SO_SNDTIMEO : SO_RCVTIMEO;
             int timeout_us = *(const int*)optval;
-#ifdef _WIN32
             DWORD timeout = timeout_us / 1000;
-#else
-            timeval timeout{.tv_sec = timeout_us / 1000000, .tv_usec = timeout_us % 1000000};
-#endif
             val.insert(val.end(), (char*)&timeout, (char*)&timeout + sizeof(timeout));
             optlen = sizeof(timeout);
             return ConvertReturnErrorCode(
@@ -556,13 +461,9 @@ int PosixSocket::SetSocketOptions(int level, int optname, const void* optval, u3
             } else {
                 memcpy(&sockopt_so_nbio, optval, sizeof(sockopt_so_nbio));
             }
-#ifdef _WIN32
             static_assert(sizeof(u_long) == sizeof(sockopt_so_nbio),
                           "type used for ioctlsocket value does not have the expected size");
             return ConvertReturnErrorCode(ioctlsocket(sock, FIONBIO, (u_long*)&sockopt_so_nbio));
-#else
-            return ConvertReturnErrorCode(ioctl(sock, FIONBIO, &sockopt_so_nbio));
-#endif
         }
         case ORBIS_NET_SO_ACCEPTTIMEO:
             LOG_ERROR(Lib_Net, "Unhandled option ORBIS_NET_SO_ACCEPTTIMEO");
@@ -697,20 +598,9 @@ int PosixSocket::GetPeerName(OrbisNetSockaddr* name, u32* namelen) {
 }
 
 int PosixSocket::fstat(Libraries::Kernel::OrbisKernelStat* sb) {
-#ifdef _WIN32
     LOG_ERROR(Lib_Net, "(STUBBED) called");
     sb->st_mode = 0000777u | 0140000u;
     return 0;
-#else
-    struct stat st{};
-    int result = ::fstat(sock, &st);
-    sb->st_mode = 0000777u | 0140000u;
-    sb->st_size = st.st_size;
-    sb->st_blocks = st.st_blocks;
-    sb->st_blksize = st.st_blksize;
-    // sb->st_flags = st.st_flags;
-    return ConvertReturnErrorCode(result);
-#endif
 }
 
 } // namespace Libraries::Net

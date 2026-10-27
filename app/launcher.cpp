@@ -36,10 +36,8 @@
 #include "imgui/big_picture/imgui_impl_sdl3_big_picture.h"
 #include "imgui/big_picture/imgui_impl_sdlrenderer3.h"
 
-#ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
-#endif
 
 namespace App {
 
@@ -252,7 +250,6 @@ struct Fonts {
 };
 
 ImFont* LoadFont(ImGuiIO& io, std::initializer_list<const char*> files, float size) {
-#ifdef _WIN32
     wchar_t windir[MAX_PATH];
     const UINT n = GetWindowsDirectoryW(windir, MAX_PATH);
     const std::filesystem::path fonts =
@@ -269,7 +266,6 @@ ImFont* LoadFont(ImGuiIO& io, std::initializer_list<const char*> files, float si
             }
         }
     }
-#endif
     return nullptr;
 }
 
@@ -760,13 +756,11 @@ std::string LastSaved(std::string_view game_id) {
 }
 
 std::filesystem::path DlssDir() {
-#ifdef _WIN32
     wchar_t exe[MAX_PATH];
     const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
     if (n != 0 && n < MAX_PATH) {
         return std::filesystem::path{exe}.parent_path() / "dlss";
     }
-#endif
     return {};
 }
 
@@ -785,7 +779,6 @@ std::string ShortGpuName(std::string name) {
     return name.empty() ? std::string{"Unknown GPU"} : name;
 }
 
-#ifdef _WIN32
 /// Windows 11 rounds the borderless window's corners like its own.
 void RoundCorners(SDL_Window* window) {
     const HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(
@@ -801,7 +794,6 @@ void RoundCorners(SDL_Window* window) {
         set(hwnd, 33, &round, sizeof(round)); // DWMWA_WINDOW_CORNER_PREFERENCE
     }
 }
-#endif
 
 /// The top strip drags the borderless window, except the buttons at its right.
 float g_drag_height = 40.0f;
@@ -861,9 +853,7 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
     g_drag_height = 40.0f * s;
     g_buttons_width = 110.0f * s;
     SDL_SetWindowHitTest(window, HitTest, nullptr);
-#ifdef _WIN32
     RoundCorners(window);
-#endif
     SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) {
         SDL_DestroyWindow(window);
@@ -1567,11 +1557,9 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(TextDim));
             ImGui::PushStyleColor(ImGuiCol_Button, Vec(255, 255, 255, 0));
             if (ImGui::SmallButton("Game data folder")) {
-#ifdef _WIN32
                 ShellExecuteW(nullptr, L"open",
                               Common::FS::GetUserPath(Common::FS::PathType::UserDir).c_str(),
                               nullptr, nullptr, SW_SHOWNORMAL);
-#endif
             }
             ImGui::SameLine(0.0f, 10.0f * s);
             if (ImGui::SmallButton("Quit")) {

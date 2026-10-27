@@ -9,11 +9,9 @@
 #include "imgui_impl_sdlrenderer3.h"
 
 // Clang warnings with -Weverything
-#if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored                                                                   \
     "-Wsign-conversion" // warning: implicit conversion changes signedness
-#endif
 
 // SDL
 #include <SDL3/SDL.h>
@@ -287,8 +285,6 @@ void ImGui_ImplSDLRenderer3_DestroyDeviceObjects() {
 
 //-----------------------------------------------------------------------------
 
-#if defined(__clang__)
 #pragma clang diagnostic pop
-#endif
 
 #endif // #ifndef IMGUI_DISABLE

@@ -6,10 +6,8 @@
 // MIT-licensed Streamline headers are compiled in; the interposer is loaded after its NVIDIA
 // signature is checked, and everything else goes through it.
 
-#ifdef _WIN32
 // sl_security.h includes windows.h and defines non-inline functions: first, and in this file only.
 #include <sl_security.h>
-#endif
 
 #include <algorithm>
 #include <array>
@@ -25,14 +23,12 @@
 #include "render/game_menu.h"
 #include "render/vulkan/vk_dlss.h"
 
-#ifdef _WIN32
 #include <sl.h>
 #include <sl_dlss.h>
 #include <sl_dlss_g.h>
 #include <sl_helpers_vk.h>
 #include <sl_pcl.h>
 #include <sl_reflex.h>
-#endif
 
 namespace Render::Vk::Dlss {
 
@@ -46,7 +42,6 @@ void ToggleByUser() {
     LOG_INFO(Render_Vulkan, "DLSS: {}", on ? "on" : "off (the game's own anti-aliasing)");
 }
 
-#ifdef _WIN32
 
 namespace {
 
@@ -922,52 +917,5 @@ bool Evaluate(vk::CommandBuffer cmdbuf, const EvalImage& color, const EvalImage&
     return true;
 }
 
-#else // !_WIN32
-
-void AddInstanceExtensions(std::vector<const char*>&) {}
-bool DeviceSupported(vk::PhysicalDevice) {
-    return false;
-}
-const std::vector<const char*>& DeviceExtensions() {
-    static const std::vector<const char*> none;
-    return none;
-}
-ExtraQueues RequiredQueues() {
-    return {};
-}
-void DeviceCreated(vk::Instance, vk::PhysicalDevice, vk::Device, const QueuePlacement&) {}
-PFN_vkQueuePresentKHR PresentFunction() {
-    return nullptr;
-}
-void Shutdown() {}
-bool Evaluate(vk::CommandBuffer, const EvalImage&, const EvalImage&, const EvalImage&,
-              const EvalImage&, float, float, bool) {
-    return false;
-}
-bool FrameGenAvailable() {
-    return false;
-}
-u32 FrameGenMaxFrames() {
-    return 0;
-}
-bool ReflexAvailable() {
-    return false;
-}
-const SwapchainFunctions& Swapchain() {
-    static const SwapchainFunctions none{};
-    return none;
-}
-void FrameGenFailed(const std::string&) {}
-u64 CurrentFrame() {
-    return 0;
-}
-u64 FrameFlipped() {
-    return 0;
-}
-void GameFrameSubmitted() {}
-void PresentMarker(u64, bool) {}
-void TagFrameGenInputs(vk::CommandBuffer, const EvalImage&, const EvalImage&, const EvalImage*) {}
-
-#endif
 
 } // namespace Render::Vk::Dlss

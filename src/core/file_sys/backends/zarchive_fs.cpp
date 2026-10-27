@@ -7,9 +7,6 @@
 #include <filesystem>
 #include <string>
 
-#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
-#include <sys/stat.h>
-#endif
 
 #include <zarchive/zarchivereader.h>
 
@@ -175,27 +172,6 @@ void ZArchiveFile::Stat(FileStat& out) {
     out.size = m_size;
     out.is_directory = false;
     // Every entry inside a .zar shares the archive's mtime
-#if defined(__linux__) || defined(__FreeBSD__)
-    struct stat st = {};
-    if (::stat(m_archive_path.string().c_str(), &st) == 0) {
-        out.mtime_sec = static_cast<s64>(st.st_mtim.tv_sec);
-        out.mtime_nsec = static_cast<s64>(st.st_mtim.tv_nsec);
-        out.atime_sec = static_cast<s64>(st.st_atim.tv_sec);
-        out.atime_nsec = static_cast<s64>(st.st_atim.tv_nsec);
-        out.ctime_sec = static_cast<s64>(st.st_ctim.tv_sec);
-        out.ctime_nsec = static_cast<s64>(st.st_ctim.tv_nsec);
-    }
-#elif defined(__APPLE__)
-    struct stat st = {};
-    if (::stat(m_archive_path.string().c_str(), &st) == 0) {
-        out.mtime_sec = static_cast<s64>(st.st_mtimespec.tv_sec);
-        out.mtime_nsec = static_cast<s64>(st.st_mtimespec.tv_nsec);
-        out.atime_sec = static_cast<s64>(st.st_atimespec.tv_sec);
-        out.atime_nsec = static_cast<s64>(st.st_atimespec.tv_nsec);
-        out.ctime_sec = static_cast<s64>(st.st_ctimespec.tv_sec);
-        out.ctime_nsec = static_cast<s64>(st.st_ctimespec.tv_nsec);
-    }
-#else
     std::error_code ec;
     const auto ft = std::filesystem::last_write_time(m_archive_path, ec);
     if (!ec) {
@@ -210,7 +186,6 @@ void ZArchiveFile::Stat(FileStat& out) {
         out.ctime_sec = out.mtime_sec;
         out.ctime_nsec = out.mtime_nsec;
     }
-#endif
 }
 
 bool ZArchiveFile::Map(u8* addr, u64 size, u64 offset, u32 raw_prot, const FileMapContext& ctx) {

@@ -7,11 +7,7 @@
 
 #include "common/types.h"
 
-#ifdef _WIN64
 #include <windows.h>
-#else
-#include <mutex>
-#endif
 
 namespace Libraries::Kernel {
 
@@ -27,7 +23,6 @@ public:
 
     template <class Rep, class Period>
     bool try_lock_for(const std::chrono::duration<Rep, Period>& rel_time) {
-#ifdef _WIN64
         constexpr auto zero = std::chrono::duration<Rep, Period>::zero();
         const auto now = std::chrono::steady_clock::now();
 
@@ -42,14 +37,10 @@ public:
         }
 
         return try_lock_until(abs_time);
-#else
-        return mtx.try_lock_for(rel_time);
-#endif
     }
 
     template <class Clock, class Duration>
     bool try_lock_until(const std::chrono::time_point<Clock, Duration>& abs_time) {
-#ifdef _WIN64
         for (;;) {
             const auto now = Clock::now();
             if (abs_time <= now) {
@@ -64,17 +55,10 @@ public:
                 return false;
             }
         }
-#else
-        return mtx.try_lock_until(abs_time);
-#endif
     }
 
 private:
-#ifdef _WIN64
     HANDLE mtx;
-#else
-    std::timed_mutex mtx;
-#endif
 };
 
 } // namespace Libraries::Kernel

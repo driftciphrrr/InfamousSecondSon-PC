@@ -15,10 +15,8 @@
 #include "imgui_internal.h"
 #include "reg_view.h"
 
-#if defined(_WIN32)
 #define popen _popen
 #define pclose _pclose
-#endif
 
 using namespace ImGui;
 using magic_enum::enum_name;

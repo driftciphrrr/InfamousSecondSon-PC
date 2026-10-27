@@ -20,7 +20,6 @@
 #include "common/sampling_profiler.h"
 #include "common/thread.h"
 
-#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -28,13 +27,11 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <intrin.h>
-#endif
 
 namespace Common::Perf {
 
 namespace {
 
-#ifdef _WIN32
 /// CPU time of every thread of the process since the last call, by thread name, as a share of
 /// one core: on a 4-core laptop CPU at ~90% the game's job workers, its main thread and ours
 /// compete, and this tells which take it (10-26 GTX 1650 PC). Cycle counts, not
@@ -121,7 +118,6 @@ std::string ThreadCpuReport(double seconds) {
     }
     return out;
 }
-#endif
 
 using Clock = std::chrono::steady_clock;
 using Milliseconds = std::chrono::duration<double, std::milli>;
@@ -607,7 +603,6 @@ void OnFlip() {
         LOG_INFO(Render, "Perf: host GPU the limit in {:.0f}% of frames (busy {:.0f}% of the time)",
                  static_cast<double>(gpu_bound_frames) * 100.0 / frames, gpu_load_ema * 100.0);
         gpu_bound_frames = 0;
-#ifdef _WIN32
         {
             static Clock::time_point last_threads{};
             const auto now_threads = Clock::now();
@@ -620,7 +615,6 @@ void OnFlip() {
             }
             last_threads = now_threads;
         }
-#endif
         if (const char* ab = std::getenv("INFAMOUS_AB")) {
             // The window just summed ran in this phase; the next runs in the other.
             const bool was_b = AbTest::phase_b.load(std::memory_order_relaxed);

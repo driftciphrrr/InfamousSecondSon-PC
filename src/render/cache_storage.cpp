@@ -14,9 +14,7 @@
 
 #include <miniz.h>
 #include <SDL3/SDL_events.h>
-#ifdef _WIN32
 #include <windows.h>
-#endif
 
 #include <array>
 #include <chrono>
@@ -140,7 +138,6 @@ void DataBase::SeedPack(std::string_view serial) {
         !std::filesystem::is_empty(cache_path, ec)) {
         return;
     }
-#ifdef _WIN32
     wchar_t exe[MAX_PATH];
     const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) {
@@ -218,7 +215,6 @@ void DataBase::SeedPack(std::string_view serial) {
     std::ofstream{pack_path, std::ios::binary}.write(reinterpret_cast<const char*>(data.data()),
                                                       static_cast<std::streamsize>(data.size()));
     LOG_INFO(Render, "Pipeline cache: first start, {} files from {}", written, bundled.string());
-#endif
 }
 
 void DataBase::Open() {

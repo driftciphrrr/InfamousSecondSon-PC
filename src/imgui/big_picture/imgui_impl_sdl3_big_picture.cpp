@@ -8,24 +8,17 @@
 #include "imgui_impl_sdl3_big_picture.h"
 
 // Clang warnings with -Weverything
-#if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored                                                                   \
     "-Wimplicit-int-float-conversion" // warning: implicit conversion from 'xxx' to 'float' may lose
                                       // precision
-#endif
 
 // SDL
 #include <SDL3/SDL.h>
-#if defined(__APPLE__)
-#include <TargetConditionals.h>
-#endif
-#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#endif
 
 #if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IOS) && \
     !defined(__amigaos4__)
@@ -600,11 +593,7 @@ static bool ImGui_ImplSDL3_Init(SDL_Window* window, SDL_Renderer* renderer, void
     // SDL on Linux/OSX doesn't report events for unfocused windows (see
     // https://github.com/ocornut/imgui/issues/4960) We will use 'MouseCanReportHoveredViewport' to
     // set 'ImGuiBackendFlags_HasMouseHoveredViewport' dynamically each frame.
-#ifndef __APPLE__
     bd->MouseCanReportHoveredViewport = bd->MouseCanUseGlobalState;
-#else
-    bd->MouseCanReportHoveredViewport = false;
-#endif
 
     // Check and store if we are on a SDL backend that supports SDL_GetGlobalMouseState() and
     // SDL_CaptureMouse()
@@ -702,9 +691,6 @@ bool ImGui_ImplSDL3_InitForVulkan(SDL_Window* window) {
 }
 
 bool ImGui_ImplSDL3_InitForD3D(SDL_Window* window) {
-#if !defined(_WIN32)
-    IM_ASSERT(0 && "Unsupported");
-#endif
     return ImGui_ImplSDL3_Init(window, nullptr, nullptr);
 }
 
@@ -1306,8 +1292,6 @@ static void ImGui_ImplSDL3_ShutdownMultiViewportSupport() {
 
 //-----------------------------------------------------------------------------
 
-#if defined(__clang__)
 #pragma clang diagnostic pop
-#endif
 
 #endif // #ifndef IMGUI_DISABLE

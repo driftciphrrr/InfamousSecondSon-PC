@@ -21,12 +21,10 @@
 #include "imgui/renderer/imgui_core.h"
 #include "render/game_menu.h"
 
-#if defined(ARCH_X86_64) && defined(_WIN32)
 #define MOVIE_HOOK_SUPPORTED 1
 #include <windows.h>
 #include <xbyak/xbyak.h>
 #include "core/cpu_patches.h"
-#endif
 
 namespace Core::CutsceneSkip {
 

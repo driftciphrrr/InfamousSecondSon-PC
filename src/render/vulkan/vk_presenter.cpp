@@ -1218,7 +1218,7 @@ void Presenter::PresentNow(Frame* frame, bool is_reusing_frame, bool is_game_fra
         }
         ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent());
 
-        if (capture_with_overlays_count > 0) {
+        if (capture_with_overlays_count > 0 && extent.width != 0 && extent.height != 0) {
             auto& readback = pending_screenshot.emplace(
                 instance, ScreenshotKind::WithOverlays,
                 BuildScreenshotPaths(ScreenshotKind::WithOverlays, capture_with_overlays_count),

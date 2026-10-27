@@ -20,6 +20,8 @@
 
 #include <fmt/format.h>
 #include <windows.h>
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
 
 #include "common/logging/log.h"
 #include "common/polyfill_thread.h"
@@ -32,6 +34,24 @@ namespace {
 
 constexpr auto SampleInterval = std::chrono::milliseconds{4};
 constexpr auto ReportInterval = std::chrono::seconds{30};
+/// Light mode, on unless INFAMOUS_SAMPLER=0 (=1 for the full one): only the draw, recording and
+/// GPU command threads, the ones that set the frame rate, every 20 ms (~150 samples a second in
+/// all), reported each minute with function names from the PDB next to the exe. Every play
+/// session then tells where these threads spend their time.
+constexpr auto LightSampleInterval = std::chrono::milliseconds{20};
+constexpr auto LightReportInterval = std::chrono::seconds{60};
+
+enum class Mode { Off, Light, Full };
+Mode SamplerMode() {
+    static const Mode mode = [] {
+        const char* env = std::getenv("INFAMOUS_SAMPLER");
+        if (!env) {
+            return Mode::Light;
+        }
+        return env[0] == '1' ? Mode::Full : env[0] == '0' ? Mode::Off : Mode::Light;
+    }();
+    return mode;
+}
 /// The half-minute reports stop after this long: by then they have seen the game in play.
 /// Sampling goes on for the slow frame reports.
 constexpr auto SamplingTime = std::chrono::minutes{8};
@@ -233,12 +253,14 @@ private:
             nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         const auto start = std::chrono::steady_clock::now();
         auto last_report = start;
+        const bool light = SamplerMode() == Mode::Light;
+        const auto interval = light ? LightSampleInterval : SampleInterval;
+        const auto report_interval = light ? LightReportInterval : ReportInterval;
         while (!token.stop_requested()) {
             if (timer) {
                 LARGE_INTEGER due{};
                 due.QuadPart = -static_cast<LONGLONG>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(SampleInterval).count() /
-                    100);
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count() / 100);
                 SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
                 WaitForSingleObject(timer, INFINITE);
             } else {
@@ -254,7 +276,7 @@ private:
             for (auto& thread : threads) {
                 SampleThread(*thread, now);
             }
-            if (aggregate && now - last_report >= ReportInterval) {
+            if (aggregate && now - last_report >= report_interval) {
                 const double seconds = std::chrono::duration<double>(now - last_report).count();
                 for (auto& thread : threads) {
                     Report(*thread, seconds);
@@ -456,10 +478,11 @@ private:
                          Describe(address));
             }
         };
+        const bool light = SamplerMode() == Mode::Light;
         log_top("self", thread.self, NumTopSelf);
         log_top("own", thread.own, NumTopOwn);
-        log_top("total", thread.inclusive, NumTopInclusive);
-        log_top("at", thread.own_at, NumTopAt);
+        log_top("total", thread.inclusive, light ? 30 : NumTopInclusive);
+        log_top("at", thread.own_at, light ? 0 : NumTopAt);
 
         struct Call {
             u64 caller;
@@ -519,7 +542,49 @@ private:
                                 reinterpret_cast<LPCWSTR>(address), &module)) {
             return fmt::format("{:#x}", address);
         }
-        return fmt::format("{}+{:#x}", ModuleName(module), address - reinterpret_cast<u64>(module));
+        const u64 offset = address - reinterpret_cast<u64>(module);
+        if (address >= exe_begin && address < exe_end) {
+            if (const auto name = SymbolName(address); !name.empty()) {
+                return fmt::format("{} (+{:#x})", name, offset);
+            }
+        }
+        return fmt::format("{}+{:#x}", ModuleName(module), offset);
+    }
+
+    /// The function at an address of the exe, from InfamousSecondSon.pdb beside it; empty
+    /// without the PDB. Only the sampler thread uses DbgHelp.
+    std::string SymbolName(u64 address) {
+        if (!symbols_tried) {
+            symbols_tried = true;
+            SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS |
+                          SYMOPT_NO_PROMPTS);
+            std::array<char, MAX_PATH> path{};
+            const DWORD length = GetModuleFileNameA(nullptr, path.data(), MAX_PATH);
+            std::string dir{path.data(), length};
+            dir = dir.substr(0, dir.find_last_of("\\/"));
+            symbols_ready = SymInitialize(GetCurrentProcess(), dir.c_str(), FALSE) &&
+                            SymLoadModuleEx(GetCurrentProcess(), nullptr, path.data(), nullptr,
+                                            exe_begin, static_cast<DWORD>(exe_end - exe_begin),
+                                            nullptr, 0) != 0;
+        }
+        if (!symbols_ready) {
+            return {};
+        }
+        if (const auto it = symbol_names.find(address); it != symbol_names.end()) {
+            return it->second;
+        }
+        alignas(SYMBOL_INFO) std::array<u8, sizeof(SYMBOL_INFO) + 256> buffer{};
+        auto* symbol = reinterpret_cast<SYMBOL_INFO*>(buffer.data());
+        symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+        symbol->MaxNameLen = 255;
+        DWORD64 displacement{};
+        std::string name;
+        if (SymFromAddr(GetCurrentProcess(), address, &displacement, symbol)) {
+            name = displacement ? fmt::format("{}+{:#x}", symbol->Name, displacement)
+                                : std::string{symbol->Name};
+        }
+        symbol_names.emplace(address, name);
+        return name;
     }
 
     std::string ModuleName(HMODULE module) {
@@ -540,6 +605,9 @@ private:
     std::mutex mutex;
     std::vector<std::unique_ptr<SampledThread>> threads;
     std::unordered_map<HMODULE, std::string> module_names;
+    std::unordered_map<u64, std::string> symbol_names;
+    bool symbols_tried{};
+    bool symbols_ready{};
     u64 exe_begin{};
     u64 exe_end{};
     u8* stack_buffer{};
@@ -552,14 +620,13 @@ private:
 } // Anonymous namespace
 
 void SampleCurrentThread(std::string_view name) {
-    // Off unless INFAMOUS_SAMPLER=1 (settings.ini profiler = true): every 4 ms it suspends each
+    // Full with INFAMOUS_SAMPLER=1 (settings.ini profiler = true): every 4 ms it suspends each
     // sampled thread (the GPU command, draw and game threads, the ones that set the frame rate)
-    // and copies up to 4 MB of its stack, at high priority. A 4-core laptop CPU ran at 90-98%.
-    static const bool enabled = [] {
-        const char* env = std::getenv("INFAMOUS_SAMPLER");
-        return env && env[0] == '1';
-    }();
-    if (!enabled) {
+    // and copies its stack, at high priority; a 4-core laptop CPU ran at 90-98%. Otherwise the
+    // light mode (SamplerMode).
+    const Mode mode = SamplerMode();
+    if (mode == Mode::Off ||
+        (mode == Mode::Light && name != "draw" && name != "recorder" && name != "gpu")) {
         return;
     }
     Sampler::Instance().Add(name);
@@ -570,6 +637,9 @@ void StopSamplingCurrentThread() {
 }
 
 void ReportSlowFrame(std::chrono::steady_clock::time_point since) {
+    if (SamplerMode() != Mode::Full) {
+        return;
+    }
     Sampler::Instance().ReportSlowFrame(since);
 }
 

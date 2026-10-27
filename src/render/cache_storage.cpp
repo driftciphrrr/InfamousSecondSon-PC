@@ -13,6 +13,7 @@
 #include "render/vulkan/vk_pipeline_cache.h"
 
 #include <miniz.h>
+#include <SDL3/SDL_events.h>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -177,8 +178,16 @@ void DataBase::SeedPack(std::string_view serial) {
         LOG_WARNING(Render, "Pipeline cache: {} isn't a pack of this build", bundled.string());
         return;
     }
+    // Runs on the window's thread before WarmUp (thousands of files on a first start), so the
+    // window keeps answering as WarmUp does.
+    auto last_pump = std::chrono::steady_clock::now();
     u32 written{};
     for (u32 i = 0; i < count; ++i) {
+        if (const auto now = std::chrono::steady_clock::now();
+            now - last_pump >= std::chrono::milliseconds{50}) {
+            last_pump = now;
+            SDL_PumpEvents();
+        }
         u32 name_size{};
         u64 size{};
         s64 write_time{};

@@ -316,7 +316,9 @@ void Scheduler::CollectGpuTimes() {
             LOG_INFO(Render_Vulkan,
                      "Command recording thread: {:.0f} commands a frame, {:.0f}% busy; the GPU "
                      "command thread waited for it {:.1f} times a frame, {:.2f} ms a frame; {:.0f} "
-                     "draws a frame made {:.0f} at a time by multi-draw",
+                     "draws a frame made {:.0f} at a time by multi-draw (runs ended in 10 s by another "
+                     "command {}, index buffer {}, instances {}, end of published {}, most per "
+                     "call {})",
                      static_cast<double>(stats.commands) / frames,
                      static_cast<double>(stats.busy_ns) / 1e7 / seconds,
                      static_cast<double>(stats.waits) / frames,
@@ -325,7 +327,9 @@ void Scheduler::CollectGpuTimes() {
                      stats.multi_draw_calls
                          ? static_cast<double>(stats.multi_draws) /
                                static_cast<double>(stats.multi_draw_calls)
-                         : 0.0);
+                         : 0.0,
+                     stats.run_stops[0], stats.run_stops[1], stats.run_stops[2],
+                     stats.run_stops[3], stats.run_stops[4]);
         }
     }
     // Host GPU time per frame went from 12-17 ms to 25-125 ms in a mission with the same draws.
@@ -680,7 +684,13 @@ void Scheduler::EnableRecordingThread() {
         return;
     }
     recorder = std::make_unique<CommandRecorder>(*this);
-    recorder->SetMultiDrawMax(instance.MaxMultiDrawCount());
+    // Only with the function loaded (the DLSS interposer sits in the device's call chain).
+    if (instance.MaxMultiDrawCount() != 0 &&
+        !VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdDrawMultiIndexedEXT) {
+        LOG_WARNING(Render_Vulkan, "vkCmdDrawMultiIndexedEXT not loaded, multi-draw off");
+    } else {
+        recorder->SetMultiDrawMax(instance.MaxMultiDrawCount());
+    }
     recorder->SetTarget(sessions.back().primary);
 }
 

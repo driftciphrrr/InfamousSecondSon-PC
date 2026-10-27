@@ -127,6 +127,11 @@ CommandRecorder::Stats CommandRecorder::TakeStats() {
         .busy_ns = busy_ns.exchange(0, std::memory_order_relaxed),
         .multi_draws = multi_draws.exchange(0, std::memory_order_relaxed),
         .multi_draw_calls = multi_draw_calls.exchange(0, std::memory_order_relaxed),
+        .run_stops = {run_stops[0].exchange(0, std::memory_order_relaxed),
+                      run_stops[1].exchange(0, std::memory_order_relaxed),
+                      run_stops[2].exchange(0, std::memory_order_relaxed),
+                      run_stops[3].exchange(0, std::memory_order_relaxed),
+                      run_stops[4].exchange(0, std::memory_order_relaxed)},
     };
 }
 
@@ -196,13 +201,19 @@ u64 CommandRecorder::RecordDrawRun(u64 pos, u64 end) {
     u64 run_end = pos;
     u64 num_commands = 0;
     u64 run_commands = 0;
-    while (at != end && draws.size() < multi_draw_max) {
+    RunStop stop = RunStop::Published;
+    while (at != end) {
+        if (draws.size() == multi_draw_max) {
+            stop = RunStop::MaxCount;
+            break;
+        }
         const auto* header = reinterpret_cast<const Header*>(ring.get() + at % Capacity);
         if (header->run == &RunCallable<BindIndexCmd>) {
             const auto& bind = *reinterpret_cast<const BindIndexCmd*>(payload(at));
             if (bind.buffer != first_bind.buffer || bind.type != first_bind.type ||
                 bind.offset < first_bind.offset ||
                 (bind.offset - first_bind.offset) % index_size != 0) {
+                stop = RunStop::OtherBuffer;
                 break;
             }
             bound = bind.offset;
@@ -212,11 +223,13 @@ u64 CommandRecorder::RecordDrawRun(u64 pos, u64 end) {
                 first_draw = &draw;
             } else if (draw.instances != first_draw->instances ||
                        draw.first_instance != first_draw->first_instance) {
+                stop = RunStop::OtherInstances;
                 break;
             }
             const u64 first_index =
                 u64{draw.first_index} + (bound - first_bind.offset) / index_size;
             if (first_index > std::numeric_limits<u32>::max()) {
+                stop = RunStop::OtherBuffer;
                 break;
             }
             draws.push_back({
@@ -228,11 +241,14 @@ u64 CommandRecorder::RecordDrawRun(u64 pos, u64 end) {
             run_end = at + header->size;
             run_commands = num_commands + 1;
         } else {
+            stop = RunStop::OtherCommand;
             break;
         }
         ++num_commands;
         at += header->size;
     }
+    // Counted for every try, runs of one draw too.
+    run_stops[static_cast<u32>(stop)].fetch_add(1, std::memory_order_relaxed);
     if (draws.size() < 2) {
         return pos;
     }

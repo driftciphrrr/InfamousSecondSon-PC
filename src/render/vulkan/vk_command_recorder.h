@@ -36,6 +36,10 @@ struct RecordContext {
 
 /// An index buffer binding and an indexed draw, as named commands: the recording thread finds
 /// runs of them that only differ in their index range and makes those with one call.
+/// Why a multi-draw run ended: another command, another index buffer (or an offset before the
+/// first), other instances, the end of the commands published so far, or the most per call.
+enum class RunStop : u32 { OtherCommand, OtherBuffer, OtherInstances, Published, MaxCount };
+
 struct BindIndexCmd {
     vk::Buffer buffer;
     vk::DeviceSize offset;
@@ -123,6 +127,8 @@ public:
         u64 busy_ns;
         u64 multi_draws;
         u64 multi_draw_calls;
+        /// Why runs ended, by RunStop.
+        std::array<u64, 5> run_stops;
     };
     /// Counts since the last call.
     Stats TakeStats();
@@ -180,6 +186,7 @@ private:
     std::atomic<u64> busy_ns{0};
     std::atomic<u64> multi_draws{0};
     std::atomic<u64> multi_draw_calls{0};
+    std::array<std::atomic<u64>, 5> run_stops{};
     u32 multi_draw_max{};
     alignas(64) std::jthread thread;
 };

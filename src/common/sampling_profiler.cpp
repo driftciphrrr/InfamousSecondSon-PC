@@ -277,9 +277,13 @@ private:
             }
             if (aggregate && now - last_report >= report_interval) {
                 const double seconds = std::chrono::duration<double>(now - last_report).count();
+                // The first report loads the PDB (~160 MB): below the game's threads, so on a
+                // 4-core PC it doesn't take a core from them.
+                Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
                 for (auto& thread : threads) {
                     Report(*thread, seconds);
                 }
+                Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
                 last_report = now;
             }
         }

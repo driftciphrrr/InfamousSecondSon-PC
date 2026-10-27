@@ -819,6 +819,8 @@ void Scheduler::BeginSession() {
         session.thread = std::this_thread::get_id();
     }
     session.work_frame = Common::Perf::FrameNumber();
+    // What was recorded before the first timed command counts from here.
+    gap = {};
     if (work_profile && !free_work_chunks.empty() &&
         (!work_sampled || session.work_frame % SampleEveryFrames == 0)) {
         session.work_chunk = free_work_chunks.back();

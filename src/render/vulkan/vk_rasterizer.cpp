@@ -1055,12 +1055,14 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
         last.sharps_valid = false;
     }
     CensusDraw(pipeline, is_indexed);
+    scheduler.ProfileWorkBegin();
     if (is_indexed) {
         cmdbuf.drawIndexed(regs.num_indices, instances, 0, s32(last.vertex_offset),
                            last.instance_offset);
     } else {
         cmdbuf.draw(regs.num_indices, instances, last.vertex_offset, last.instance_offset);
     }
+    scheduler.ProfileWorkEnd(static_cast<u8>(CheckpointKind::Draw), DrawProfileHash(pipeline));
     scheduler.Checkpoint(static_cast<u8>(CheckpointKind::Draw),
                          pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);
     Render::GameMenu::OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);

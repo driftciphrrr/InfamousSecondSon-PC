@@ -17,7 +17,6 @@ struct QualityPreset {
     const char* render_resolution;
     const char* shadow_detail;
     const char* reflection_detail;
-    const char* shadow_far_update;
     /// Turns FSR upscaling and its sharpening on (presets below native resolution); never off.
     bool fsr;
     /// full or low (large textures from their second mip level).

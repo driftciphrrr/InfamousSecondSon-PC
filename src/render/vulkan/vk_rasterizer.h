@@ -466,13 +466,6 @@ private:
         const char* env = std::getenv("INFAMOUS_SHADOW_CULL_CASCADE");
         return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 2u;
     }();
-    /// settings.ini shadow_far_update = half (INFAMOUS_SHADOW_FAR_HALF=1): the same far cascades
-    /// are drawn every other shadow pass only, keeping the last pass's tile in between (their
-    /// shadows trail the camera by one frame). The far cascade is ~70% of shadow draws.
-    const bool shadow_far_half = [] {
-        const char* env = std::getenv("INFAMOUS_SHADOW_FAR_HALF");
-        return env && env[0] == '1';
-    }();
     /// Repeat draws: the distant city is ~2800 impostor draws a frame from up high, each the
     /// same shaders, buffers, textures and state as the draw before but for its index range.
     /// While nothing but the per-draw fields was written since the last draw (Liverpool's state
@@ -641,9 +634,6 @@ private:
     VAddr shadow_atlas{};
     u32 shadow_cascade{};
     u64 shadow_frame{~0ULL};
-    /// Shadow passes seen, and whether the cascade being drawn is left out this pass.
-    u64 shadow_passes{};
-    bool shadow_skip_cascade{};
     enum class ShadowCull { Draw, SkipIfOpaque, SkipIfOpaqueInMap, Skip };
     /// Draw: not thinned out. SkipIfOpaque: a far caster small enough to leave out if its pixel
     /// shader samples nothing; SkipIfOpaqueInMap the same in the rain occlusion map. Skip: part

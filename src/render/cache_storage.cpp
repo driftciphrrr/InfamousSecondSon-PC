@@ -13,6 +13,9 @@
 #include "render/vulkan/vk_pipeline_cache.h"
 
 #include <miniz.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <array>
 #include <chrono>
@@ -126,6 +129,89 @@ constexpr std::string GetBlobFileExtension(BlobType type) {
     }
 }
 
+void DataBase::SeedPack(std::string_view serial) {
+    // A first start (no pack of its own yet) begins from shader_cache\<serial>.pack next to the
+    // exe, translated shaders that came with the game, instead of translating them all while
+    // playing. WarmUp drops it when it was made by another build or for a GPU with other
+    // features, so a mismatched one only costs the copy.
+    std::error_code ec;
+    if (Shader::Fixes::Enabled() != Shader::Fixes::All || std::filesystem::exists(pack_path, ec) ||
+        !std::filesystem::is_empty(cache_path, ec)) {
+        return;
+    }
+#ifdef _WIN32
+    wchar_t exe[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        return;
+    }
+    const auto bundled = std::filesystem::path{exe}.parent_path() / "shader_cache" /
+                         (std::string{serial} + ".pack");
+    std::vector<u8> data;
+    {
+        const Common::FS::IOFile file{bundled, Common::FS::FileAccessMode::Read};
+        if (!file.IsOpen()) {
+            return;
+        }
+        data.resize(file.GetSize());
+        if (file.ReadSpan(std::span{data}) != data.size()) {
+            return;
+        }
+    }
+    // The files are what the cache holds (ReadPack), so each is written out with the time the
+    // pack has for it; the pack itself then matches them and is read in one go.
+    size_t pos = 0;
+    const auto take = [&](void* dst, size_t size) {
+        if (pos + size > data.size()) {
+            return false;
+        }
+        std::memcpy(dst, data.data() + pos, size);
+        pos += size;
+        return true;
+    };
+    std::array<char, 4> magic{};
+    u32 version{};
+    u32 count{};
+    if (!take(magic.data(), magic.size()) || magic != PackMagic || !take(&version, sizeof(version)) ||
+        version != PackVersion || !take(&count, sizeof(count))) {
+        LOG_WARNING(Render, "Pipeline cache: {} isn't a pack of this build", bundled.string());
+        return;
+    }
+    u32 written{};
+    for (u32 i = 0; i < count; ++i) {
+        u32 name_size{};
+        u64 size{};
+        s64 write_time{};
+        if (!take(&name_size, sizeof(name_size)) || pos + name_size > data.size()) {
+            break;
+        }
+        const std::string name{reinterpret_cast<const char*>(data.data() + pos), name_size};
+        pos += name_size;
+        if (!take(&size, sizeof(size)) || !take(&write_time, sizeof(write_time)) ||
+            pos + size > data.size()) {
+            break;
+        }
+        const auto path = cache_path / name;
+        {
+            Common::FS::IOFile file{path, Common::FS::FileAccessMode::Write};
+            if (!file.IsOpen() || file.WriteRaw<u8>(data.data() + pos, size) != size) {
+                pos += size;
+                continue;
+            }
+        }
+        std::filesystem::last_write_time(
+            path,
+            std::filesystem::file_time_type{std::filesystem::file_time_type::duration{write_time}},
+            ec);
+        pos += size;
+        ++written;
+    }
+    std::ofstream{pack_path, std::ios::binary}.write(reinterpret_cast<const char*>(data.data()),
+                                                      static_cast<std::streamsize>(data.size()));
+    LOG_INFO(Render, "Pipeline cache: first start, {} files from {}", written, bundled.string());
+#endif
+}
+
 void DataBase::Open() {
     if (opened) {
         return;
@@ -162,6 +248,7 @@ void DataBase::Open() {
         }
         pack_path = cache_path;
         pack_path += ".pack";
+        SeedPack(game_info.GameSerial());
     }
 
     io_worker = std::jthread{ProcessIO};

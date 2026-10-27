@@ -668,11 +668,6 @@ std::vector<Page> MakePages(int refresh) {
               {"full", "low"},
               {"Full", "Low"},
               "full"},
-             {"Graphics", "shadow_far_update", "Far shadow updates",
-              "Half redraws the far sun shadows every other frame (faster).", Kind::Choice,
-              {"every", "half"},
-              {"Every frame", "Every other"},
-              "every"},
              {"Graphics", "reflection_detail", "Reflections",
               "Small objects left out of water and glass reflections at reduced.", Kind::Choice,
               {"full", "reduced"},
@@ -1003,7 +998,6 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
              {std::pair{"render_resolution", preset.render_resolution},
               std::pair{"shadow_detail", preset.shadow_detail},
               std::pair{"reflection_detail", preset.reflection_detail},
-              std::pair{"shadow_far_update", preset.shadow_far_update},
               std::pair{"texture_detail", preset.texture_detail}}) {
             if (const Option* o = find_option(key)) {
                 ini.Set(o->section, o->key, value, o->help);
@@ -1025,7 +1019,7 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
                 write_preset(*preset);
             }
         } else if (key == "render_resolution" || key == "shadow_detail" ||
-                   key == "reflection_detail" || key == "shadow_far_update" ||
+                   key == "reflection_detail" ||
                    key == "texture_detail") {
             if (const Option* q = find_option("quality")) {
                 ini.Set(q->section, q->key, "custom", q->help);

@@ -52,6 +52,9 @@ private:
     /// took about a minute each launch, as they were rarely still in memory by then.
     void ReadPack();
 
+    /// On a first start, copies the pack that came with the game (shader_cache\ next to the exe).
+    void SeedPack(std::string_view serial);
+
     /// Writes the files read for the preload to the pack, on the IO thread, if it was out of date.
     void WritePack();
 

@@ -72,10 +72,10 @@ GpuInfo LargestGpu() {
 
 namespace AutoQuality = Common::AutoQuality;
 
-constexpr QualityPreset LowestPreset{"lowest", "50", "lowest", "reduced", "every", true, "low"};
-constexpr QualityPreset LowPreset{"low", "67", "low", "reduced", "every", true};
-constexpr QualityPreset MediumPreset{"medium", "85", "reduced", "reduced", "every", true};
-constexpr QualityPreset HighPreset{"high", "100", "reduced", "reduced", "every", false};
+constexpr QualityPreset LowestPreset{"lowest", "50", "lowest", "reduced", true, "low"};
+constexpr QualityPreset LowPreset{"low", "67", "low", "reduced", true};
+constexpr QualityPreset MediumPreset{"medium", "85", "reduced", "reduced", true};
+constexpr QualityPreset HighPreset{"high", "100", "reduced", "reduced", false};
 constexpr std::array<const QualityPreset*, 4> Levels{&LowestPreset, &LowPreset, &MediumPreset,
                                                      &HighPreset};
 
@@ -375,7 +375,7 @@ draw_thread = false
 
 void Settings::ApplyQualityPreset() {
     // quality = auto (the default), lowest, low, medium or high sets render_resolution,
-    // shadow_detail, reflection_detail and shadow_far_update; custom leaves them as written.
+    // shadow_detail and reflection_detail; custom leaves them as written.
     const auto it = values.find("quality");
     const std::string quality = it != values.end() ? it->second : "auto";
     const auto preset = PresetFor(quality);
@@ -386,7 +386,6 @@ void Settings::ApplyQualityPreset() {
     values["render_resolution"] = preset->render_resolution;
     values["shadow_detail"] = preset->shadow_detail;
     values["reflection_detail"] = preset->reflection_detail;
-    values["shadow_far_update"] = preset->shadow_far_update;
     values["texture_detail"] = preset->texture_detail;
     // Below native the game's frame is softer: FSR upscales it to the window and sharpens it.
     if (preset->fsr) {
@@ -665,8 +664,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     // shadow_detail = reduced | low leaves small opaque casters (under 100 | 200 triangles) out
     // of the sun's far shadow cascade, the biggest share of draws in city views from up high;
     // full (the default) draws them all; lowest (slower PCs) leaves casters under 400 triangles
-    // out. Not with shadow_far_update = half: its kept tiles showed huge wrong shadows every
-    // other frame (10-26 19:07 screenshots).
+    // out.
     if (const auto it = values.find("shadow_detail"); it != values.end()) {
         const char* triangles = it->second == "reduced"  ? "100"
                                 : it->second == "low"    ? "200"
@@ -747,22 +745,6 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         } else {
             LOG_WARNING(Config,
                         "settings.ini: render_resolution = {} isn't valid (50 to 100), left 100",
-                        it->second);
-        }
-    }
-    // shadow_far_update = half redraws the far sun shadow cascade every other frame only;
-    // every (the default) redraws it each frame.
-    if (const auto it = values.find("shadow_far_update"); it != values.end()) {
-        if (it->second == "half") {
-#ifdef _WIN32
-            _putenv_s("INFAMOUS_SHADOW_FAR_HALF", "1");
-#else
-            setenv("INFAMOUS_SHADOW_FAR_HALF", "1", 0);
-#endif
-        } else if (it->second != "every") {
-            LOG_WARNING(Config,
-                        "settings.ini: shadow_far_update = {} isn't valid (every or half), left "
-                        "every",
                         it->second);
         }
     }

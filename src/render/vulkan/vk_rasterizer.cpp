@@ -185,10 +185,6 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
              ReflectionCull() != 0
                  ? fmt::format("objects under {} triangles left out", ReflectionCull())
                  : std::string{"full"});
-    if (shadow_far_half) {
-        LOG_INFO(Render_Vulkan, "Far shadow cascades from the {} on drawn every other pass",
-                 shadow_cull_cascade + 1);
-    }
     // Vulkan commands are recorded on a thread of their own (CommandRecorder), which takes the
     // driver's share off this one. It takes commands from one thread at a time: with the draw
     // pipeline that is stage B, and stage A only after draining it, which orders the two.
@@ -612,16 +608,9 @@ Rasterizer::ShadowCull Rasterizer::CheckShadowDraw(const AmdGpu::Regs& regs,
         const u64 frame = Common::Perf::FrameNumber();
         shadow_cascade =
             address == shadow_atlas && frame == shadow_frame ? shadow_cascade + 1 : 0;
-        if (shadow_cascade == 0) {
-            ++shadow_passes;
-        }
         shadow_atlas = address;
         shadow_frame = frame;
-        // Every other shadow pass the far cascades keep the last one's tile: their clear and
-        // casters are left out.
-        shadow_skip_cascade = shadow_far_half && shadow_cascade >= shadow_cull_cascade &&
-                              (shadow_passes & 1) != 0 && AB_TEST_ON("shadow_far_half");
-        return shadow_skip_cascade ? ShadowCull::Skip : ShadowCull::Draw;
+        return ShadowCull::Draw;
     }
     // The cascade before the far ones is thinned at half the triangle count: its casters are
     // nearer, and only ~10% of it is small opaque ones.
@@ -631,9 +620,6 @@ Rasterizer::ShadowCull Rasterizer::CheckShadowDraw(const AmdGpu::Regs& regs,
                         shadow_cascade + 1 == shadow_cull_cascade;
     if (address != shadow_atlas || (shadow_cascade < shadow_cull_cascade && !middle)) {
         return ShadowCull::Draw;
-    }
-    if (shadow_skip_cascade) {
-        return ShadowCull::Skip;
     }
     if (!middle) {
         Common::Perf::Count(Common::Perf::Counter::ShadowFarCascadeDraws);
@@ -925,7 +911,7 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
         return false;
     }
     const GraphicsPipeline* pipeline = new_pipeline ? new_pipeline : last.pipeline;
-    if (ShadowCullLevel() != 0 || shadow_far_half) {
+    if (ShadowCullLevel() != 0) {
         const ShadowCull cull = CheckShadowDraw(regs, pipeline, false);
         early_cull = static_cast<int>(cull);
         if (cull == ShadowCull::Skip) {
@@ -1953,7 +1939,7 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
             }
         }
     }
-    if (ShadowCullLevel() != 0 || shadow_far_half) {
+    if (ShadowCullLevel() != 0) {
         const ShadowCull cull = early_cull ? static_cast<ShadowCull>(*early_cull)
                                            : CheckShadowDraw(regs, pipeline, false);
         if (cull == ShadowCull::Skip) {
@@ -2113,12 +2099,6 @@ void Rasterizer::DrawIndirectNow(bool is_indexed, const IndirectDraw& indirect) 
         front_packet ? front_graphics : pipeline_cache.GetGraphicsPipeline(params);
     if (!pipeline) {
         TraceSkip("DI", "no pipeline (shader translating or not drawable)");
-        return;
-    }
-    if (shadow_far_half && CheckShadowDraw(liverpool->ActiveRegs(), pipeline, true) ==
-                               ShadowCull::Skip) {
-        Common::Perf::Count(Common::Perf::Counter::ShadowCascadeDrawsKept);
-        TraceSkip("DI", "far shadow cascade kept from the last pass");
         return;
     }
 
@@ -5020,7 +5000,7 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
         texture_cache.MetaClearGeneration() != stretch.meta_clear_generation) {
         WORKER_STOP(StopGeneration);
     }
-    if (ShadowCullLevel() != 0 || shadow_far_half) {
+    if (ShadowCullLevel() != 0) {
         const ShadowCull cull = CheckShadowDraw(regs, pipeline, false);
         if (cull == ShadowCull::Skip) {
             Common::Perf::Count(Common::Perf::Counter::ShadowCascadeDrawsKept);

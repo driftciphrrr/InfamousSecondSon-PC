@@ -315,6 +315,9 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             spv = std::move(*patch);
         }
     }
+    if (auto game = GetGameShader(program->info.pgm_hash, program->info.hw_stage, spv)) {
+        spv = std::move(*game);
+    }
 
     // Permutation hash depends on shader variation index. To prevent collisions, we need insert it
     // at the exact position rather than append

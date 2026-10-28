@@ -25,6 +25,8 @@
 #include "shader_translator/recompiler.h"
 #include "shader_translator/runtime_info.h"
 #include "render/amdgpu/liverpool.h"
+#include "render/buffer_cache/buffer.h"
+#include "render/host_shaders/particle_light_walk_vert.h"
 #include "render/buffer_cache/region_manager.h"
 #include "render/cache_storage.h"
 #include "render/fast_paths.h"
@@ -1164,8 +1166,13 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
 
     vk::ShaderModule module;
 
-    auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
-    const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
+    auto patch = EmulatorSettings.IsPatchShaders()
+                     ? GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv")
+                     : std::nullopt;
+    if (!patch) {
+        patch = GetGameShader(info.pgm_hash, info.hw_stage, spv);
+    }
+    const bool is_patched = patch.has_value();
     if (is_patched) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
         module = CompileSPV(*patch, instance.GetDevice());
@@ -1447,8 +1454,13 @@ void PipelineCache::TranslateShader(PendingShader& pending) {
         pending.spec = Shader::StageSpecialization(info, runtime_info, profile, pending.start);
     }
 
-    const auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, pending.perm_idx_hint, "spv");
-    if (patch && EmulatorSettings.IsPatchShaders()) {
+    auto patch = EmulatorSettings.IsPatchShaders()
+                     ? GetShaderPatch(info.pgm_hash, info.hw_stage, pending.perm_idx_hint, "spv")
+                     : std::nullopt;
+    if (!patch) {
+        patch = GetGameShader(info.pgm_hash, info.hw_stage, pending.spv);
+    }
+    if (patch) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
         pending.module = CompileSPV(*patch, instance.GetDevice());
     } else {
@@ -1925,6 +1937,104 @@ std::optional<std::vector<u32>> PipelineCache::GetShaderPatch(u64 hash, Shader::
     const auto file = IOFile{patch_dir / filename, FileAccessMode::Read};
     std::vector<u32> code(file.GetSize() / sizeof(u32));
     file.Read(code);
+    BindPatchScratch(code);
     return code;
+}
+} // namespace Render::Vk
+
+namespace Render::Vk {
+// A replacement shader can keep data from one frame to the next (the particle light walk keeps
+// the tetrahedron it ended in) in a scratch buffer it reaches by address: the 64-bit constant
+// 0x5CA7C4EDC0DE0001 in its SPIR-V is replaced here with that buffer's device address.
+void PipelineCache::BindPatchScratch(std::vector<u32>& code) {
+    constexpr u32 placeholder_lo = 0xC0DE0001u;
+    constexpr u32 placeholder_hi = 0x5CA7C4EDu;
+    constexpr u64 scratch_size = 16_MB;
+    for (size_t i = 0; i + 1 < code.size(); ++i) {
+        if (code[i] != placeholder_lo || code[i + 1] != placeholder_hi) {
+            continue;
+        }
+        static std::mutex mutex;
+        static std::unique_ptr<Render::Buffer> scratch;
+        std::scoped_lock lk{mutex};
+        if (!scratch) {
+            const char* env = std::getenv("INFAMOUS_PATCH_COUNTERS");
+            const bool counters = env && env[0] == '1';
+            scratch = std::make_unique<Render::Buffer>(instance, 0, scratch_size,
+                                                       counters ? Render::MemoryType::Stream
+                                                                : Render::MemoryType::DeviceLocal,
+                                                       "Shader patch scratch");
+            // Left as it comes: entries are taken only when their tag matches.
+            if (counters) {
+                std::memset(scratch->mapped_data.data(), 0, scratch_size);
+            }
+            LOG_INFO(Render_Vulkan, "Shader patch scratch: {} MB at {:#x}", scratch_size >> 20,
+                     scratch->BufferDeviceAddress());
+            // INFAMOUS_PATCH_COUNTERS=1: a patch counting into the 8 dwords at 8 MB gets them logged
+            // and cleared every 10 s.
+            if (counters) {
+                std::thread([data = scratch->mapped_data.data() + 8_MB] {
+                    auto* c = reinterpret_cast<std::atomic<u32>*>(data);
+                    for (;;) {
+                        std::this_thread::sleep_for(std::chrono::seconds(10));
+                        u32 v[8];
+                        for (int k = 0; k < 8; ++k) {
+                            v[k] = c[k].exchange(0);
+                        }
+                        LOG_INFO(Render_Vulkan, "Patch counters: {} {} {} {} {} {} {} {}", v[0], v[1],
+                                 v[2], v[3], v[4], v[5], v[6], v[7]);
+                    }
+                }).detach();
+            }
+        }
+        const u64 addr = scratch->BufferDeviceAddress();
+        code[i] = static_cast<u32>(addr);
+        code[i + 1] = static_cast<u32>(addr >> 32);
+    }
+}
+} // namespace Render::Vk
+
+namespace Render::Vk {
+// Game shaders we rewrote by hand (src/render/host_shaders/game), used in place of the translated
+// ones when the translation is byte for byte the one they were written from.
+// INFAMOUS_GAME_SHADERS=0 turns them off.
+std::optional<std::vector<u32>> PipelineCache::GetGameShader(u64 hash, Shader::HwStage stage,
+                                                             std::span<const u32> translated) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("INFAMOUS_GAME_SHADERS");
+        return !(env && env[0] == '0');
+    }();
+    struct GameShader {
+        u64 hash;
+        Shader::HwStage stage;
+        u64 translated_fnv;
+        std::span<const u32> code;
+    };
+    static const std::array shaders{
+        GameShader{0xbbd2d927, Shader::HwStage::Vertex, 0xf10abf464edb4b75ull,
+                   std::span<const u32>{PARTICLE_LIGHT_WALK_VERT}},
+    };
+    if (!enabled) {
+        return std::nullopt;
+    }
+    for (const auto& shader : shaders) {
+        if (shader.hash != hash || shader.stage != stage) {
+            continue;
+        }
+        u64 fnv = 0xcbf29ce484222325ull;
+        for (const std::byte byte : std::as_bytes(translated)) {
+            fnv = (fnv ^ static_cast<u8>(byte)) * 0x100000001b3ull;
+        }
+        if (fnv != shader.translated_fnv) {
+            LOG_WARNING(Render_Vulkan, "Game shader {:#x}: translation changed ({:#x}), not used",
+                        hash, fnv);
+            return std::nullopt;
+        }
+        std::vector<u32> code{shader.code.begin(), shader.code.end()};
+        BindPatchScratch(code);
+        LOG_INFO(Render_Vulkan, "Game shader {:#x} used in place of the translated one", hash);
+        return code;
+    }
+    return std::nullopt;
 }
 } // namespace Render::Vk

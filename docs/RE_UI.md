@@ -85,3 +85,18 @@ Functions:
   (CUSA00223 run 11-01: running code = file 0x460fe4 + (pc - code start); 85% of words equal,
   the rest relocated pointers). `world_village.xpps` has another copy; `core_common` an older
   one (its Options rows use module slots 0x218.., the world copy 0x220..0x268).
+
+## Options page builder (trace 11-01, CUSA00223 world_seaport copy)
+- Builder fn: runtime 0x215631380..0x215631fc0 (world_seaport.xpps file 0x461364..0x461fa4),
+  entered as a callback (no script caller). Module env (closure frame) 0x20082b0f0 in that run.
+- Function value = 24 bytes {u64 code ptr, u64 0, u64 env}; module vars at env-frame +0x48.
+- Row calls: `op01 push label hash` [+ `op01 push 2nd hash` | `op8b/op8a push values`], `op21 18`,
+  `op07 18 01 08 <slot>` (load helper), `op0d 16`, `op24 18` (call), `op20 <args>` (pop).
+  Slots: 0x220 category header (helper 0x215632990), 0x238 (0x215632adc), 0x250 enum row
+  (0x215632c00, label + values), 0x268 slider row (0x215632d40, label + key hash).
+- Rows end at 0x215631d64; then an item loop (0x215631db8..0x215631e68), helper slot 0x148,
+  layout maths, slot 0x2c8, return `op26` at 0x215631fbc.
+- Prologue `op08`, args/locals `op03/05/06`, return `op26`. Jumps `op28`/`op29-2b`/`op2c`:
+  target = pc + s16 at +2. Lengths: 01 = align(pc+4, b2) + b1 then align 4; 08 = align8(pc+4)+12;
+  0b, 8b = align8(pc+4)+8; 1b, 1e, 9b = align8(pc+4)+16; 14/15 = align8(pc+12)+24;
+  0e/0f/10 = align8(pc+8)+16; 94 = pc+16; 03/05/06/07 = 8; most others 4.

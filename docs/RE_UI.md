@@ -56,3 +56,14 @@ Functions:
 - UI rect: CUi +0x214..+0x220 = left, top, right, bottom floats (SET_RECT `FUN_00538990`; from data
   center +0xb8 ± size +0x90 * 0.5 in `FUN_005384c0`). Coordinate space still to be calibrated.
 - Item focus flag +0x348; item parent menu +0x350; parent object +0x38.
+
+## Script VM (FUN_001aeae0, opcode switch table 0x99a528, 0xaf cases)
+4-byte instruction words, byte 0 = opcode; VM state: +0x20 pc, +0x40 stack top, +0x78 frame.
+- `0x01 n align` push n literal bytes (aligned). `0x21 n` reserve n stack bytes, `0x20 n` pop n.
+- `0x07 size depth 0 | imm32` load variable: frame walked `depth` times through +0x10, copy `size`
+  bytes from `frame->vars(+0x48) + imm32` to the stack. The Options rows load 24-byte function
+  values from module variables 0x218/0x230/0x248/0x260 this way, then:
+- `0x24 n` call the function value at stack - 0x18; `0x1d` call a method by name hash (lookup
+  FUN_004cf4a0(obj+0x20, hash, 0x11)).
+- Link chunks at the end of a pack: `CID ` {u64 offset, u64 class hash}, `PLPS` {u64 offset,
+  u64 class hash, u64 name hash} (symbol sites to resolve).

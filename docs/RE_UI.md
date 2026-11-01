@@ -72,3 +72,12 @@ Functions:
   FUN_004cf4a0(obj+0x20, hash, 0x11)).
 - Link chunks at the end of a pack: `CID ` {u64 offset, u64 class hash}, `PLPS` {u64 offset,
   u64 class hash, u64 name hash} (symbol sites to resolve).
+
+## Symbols and text
+- `FUN_0044a510(&DAT_07d4bea8, scope, hash, flags)`: the global symbol lookup (hash table of every
+  loaded pack object by name hash: buckets at +0x4e0, count +0x4d8, bucket = (hi^lo) % count,
+  entries {u32 fold, u32, u64 hash, ptr, next}). Text boxes resolve their text id (data +0xc0)
+  through it into +0x258 (FUN_005384c0). Hooking it can give new text ids our own strings.
+- Lang packs are loaded by name `lang_%s_%s%s.xpp` (FUN_005ea620; kind 7 = text).
+- 11-01 run: the Options row index is not in the CMenu, its data or its parents: it lives in the
+  page script's frame variables.

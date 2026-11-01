@@ -45,6 +45,11 @@ struct Snapshot {
 /// The latest snapshot, if the hook saw a top menu in the last quarter second.
 std::optional<Snapshot> Latest();
 
+/// The game's pause menu object is the top menu (any of its pages).
+bool PauseMenuUp();
+/// The top menu is a page under the pause screen (Options, PC Settings): back is Circle there.
+bool OnSubPage();
+
 /// The PC Settings page is ready: the game's Options page built with our rows only (its builder
 /// was found and copied).
 bool OptionsRowsReady();

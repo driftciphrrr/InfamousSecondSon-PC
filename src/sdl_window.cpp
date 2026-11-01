@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <mutex>
+#include <unordered_map>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
@@ -21,6 +23,7 @@
 #include "core/debug_state.h"
 #include "core/devtools/layer.h"
 #include "core/emulator_settings.h"
+#include "core/game_ui.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/pad/pad.h"
 #include "core/libraries/system/userservice.h"
@@ -400,8 +403,14 @@ void WindowSDL::WaitEvent() {
             SDL_WarpMouseInWindow(window, w / 2.0f, h / 2.0f);
             SDL_ShowCursor();
         } else {
-            // A left click held in the menu must not stay a held Cross (jump) in the game.
-            controllers[0]->Button(Libraries::Pad::OrbisPadButtonDataOffset::Cross, false);
+            // Nothing the menu pressed stays held in the game (a left click's Cross is a jump),
+            // and taps still queued for the menu don't land in gameplay.
+            using Button = Libraries::Pad::OrbisPadButtonDataOffset;
+            for (const Button button : {Button::Cross, Button::Circle, Button::Up, Button::Down,
+                                        Button::Left, Button::Right}) {
+                controllers[0]->Button(button, false);
+            }
+            ImGui::GameMenuMouse::Cancel();
         }
     };
     if (event.type == SDL_EVENT_MENU_MODE_OFF || event.type == SDL_EVENT_MENU_MODE_ON) {
@@ -418,9 +427,76 @@ void WindowSDL::WaitEvent() {
     // Once the game's clock is known to stop in its menu, it says when the menu closes; Escape,
     // E and right click only go to the game.
     const bool clock_decides = Render::GameMenu::pause_signal_proven.load();
+    const bool infamous = Common::IsInfamousSecondSonTitle(Common::ElfInfo::Instance().GameSerial());
+    // Mouse buttons pressed in gameplay go to the game's bindings until released, even when the
+    // menu opened meanwhile: the menu ate the release and L2 / R2 stayed held.
+    static std::array<bool, 8> button_to_game{};
+    bool release_to_game = false;
+    if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+        event.button.button < button_to_game.size()) {
+        bool& to_game = button_to_game[event.button.button];
+        if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+            to_game = !menu_cursor;
+        } else {
+            release_to_game = menu_cursor && to_game;
+            to_game = false;
+        }
+    }
+    // Menu keys, as on PC: arrows move, Enter confirms, Backspace goes back, and Escape goes back
+    // a page on the pages under the pause screen (the game's Options button closes the whole
+    // menu). A key's button is released with the key, even after the menu closed.
+    static std::unordered_map<SDL_Keycode, Libraries::Pad::OrbisPadButtonDataOffset> menu_keys;
+    if (infamous && (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP)) {
+        using Button = Libraries::Pad::OrbisPadButtonDataOffset;
+        const auto held = menu_keys.find(event.key.key);
+        if (event.type == SDL_EVENT_KEY_UP && held != menu_keys.end()) {
+            ImGui::GameMenuMouse::Hold(static_cast<u32>(held->second), false);
+            menu_keys.erase(held);
+            return;
+        }
+        if (event.type == SDL_EVENT_KEY_DOWN && menu_cursor && !ImGui::PcSettings::IsOpen() &&
+            !dialog_cursor && (event.key.mod & SDL_KMOD_ALT) == 0) {
+            Button button = Button::None;
+            switch (event.key.key) {
+            case SDLK_UP:
+                button = Button::Up;
+                break;
+            case SDLK_DOWN:
+                button = Button::Down;
+                break;
+            case SDLK_LEFT:
+                button = Button::Left;
+                break;
+            case SDLK_RIGHT:
+                button = Button::Right;
+                break;
+            case SDLK_RETURN:
+            case SDLK_KP_ENTER:
+                button = Button::Cross;
+                break;
+            case SDLK_BACKSPACE:
+                button = Button::Circle;
+                break;
+            case SDLK_ESCAPE:
+                if (clock_decides && ::Core::GameUi::OnSubPage()) {
+                    button = Button::Circle;
+                }
+                break;
+            default:
+                break;
+            }
+            if (button != Button::None) {
+                ImGui::GameMenuMouse::CancelFollow();
+                if (!event.key.repeat && held == menu_keys.end()) {
+                    menu_keys.emplace(event.key.key, button);
+                    ImGui::GameMenuMouse::Hold(static_cast<u32>(button), true);
+                }
+                return;
+            }
+        }
+    }
     // While the PC settings page is open its keys (Escape, E, Space) aren't the game's menu's.
-    if (Common::IsInfamousSecondSonTitle(Common::ElfInfo::Instance().GameSerial()) &&
-        !ImGui::PcSettings::IsOpen() && !dialog_cursor) {
+    if (infamous && !ImGui::PcSettings::IsOpen() && !dialog_cursor) {
         const bool key_down = event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat;
         const bool button_down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
         if (menu_cursor && event.type == SDL_EVENT_KEY_DOWN) {
@@ -452,7 +528,7 @@ void WindowSDL::WaitEvent() {
             }
             return;
         } else if (menu_cursor && event.type == SDL_EVENT_MOUSE_BUTTON_UP &&
-                   event.button.button == SDL_BUTTON_RIGHT) {
+                   event.button.button == SDL_BUTTON_RIGHT && !release_to_game) {
             return;
         } else if (menu_cursor && button_down && event.button.button == SDL_BUTTON_LEFT &&
                    ImGui::GameMenuMouse::ClickGoesBack()) {
@@ -501,7 +577,7 @@ void WindowSDL::WaitEvent() {
     const bool to_overlay = ImGui::PcSettings::IsOpen() || dialog_cursor ||
                             ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                               event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
-                             ImGui::PcSettings::PromptHovered());
+                             !release_to_game && ImGui::PcSettings::PromptHovered());
     if (to_overlay) {
         switch (event.type) {
         case SDL_EVENT_MOUSE_MOTION:
@@ -519,8 +595,17 @@ void WindowSDL::WaitEvent() {
     }
     // In the menu the mouse works it the way the game allows, with buttons: the wheel moves the
     // selection up and down and left click confirms. The game has no pointer to click items with.
-    if (menu_cursor) {
+    if (menu_cursor && !release_to_game) {
         using Button = Libraries::Pad::OrbisPadButtonDataOffset;
+        if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+            event.button.button != SDL_BUTTON_LEFT) {
+            // Right click off a list goes back (Circle); the other buttons are gameplay's
+            // (right click was L2, flipping the pause screen's pages).
+            if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_RIGHT) {
+                ImGui::GameMenuMouse::Tap(static_cast<u32>(Button::Circle));
+            }
+            return;
+        }
         if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
             event.button.button == SDL_BUTTON_LEFT) {
             // On a list page a click on a value steps it and a click on a row the selection is

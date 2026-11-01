@@ -75,6 +75,8 @@ std::atomic<bool> g_left_handled{false};
 std::atomic<float> g_pointer_y{0.0f};
 /// When the selection may be judged again: the last tap's end plus Settle.
 std::atomic<Clock::rep> g_settled_at{0};
+/// Menu mode ended: the run of taps and the pointer's pending work stop (Cancel).
+std::atomic<bool> g_cancel{false};
 
 Input::GameController* Pad() {
     return (*Common::Singleton<Input::GameControllers>::Instance())[0];
@@ -123,6 +125,13 @@ void QueueSteps(Button button, int steps) {
 /// Overlay thread, every presented frame.
 void TickFrameTaps() {
     auto& t = g_frame_taps;
+    if (g_cancel.exchange(false)) {
+        t.left = 0;
+        if (t.down) {
+            Pad()->Button(t.button, false);
+            t.down = false;
+        }
+    }
     const u64 frame = Common::Perf::FrameNumber();
     if (frame == t.changed_frame) {
         return;
@@ -748,9 +757,13 @@ void SyncPause() {
     }
     // The game opened its menu on an Escape while menu mode was off (it was pressed as the menu
     // closed, before menu mode followed): the cursor comes back.
+    // Also whenever the game's pause menu object is up with the clock stopped, however it opened
+    // (the touchpad's map, Escape held through the close): the log shows no such menu in
+    // gameplay, loading or the intro.
     const u64 escape_frame = Render::GameMenu::last_escape_frame.load();
-    if (!mode && paused && !on_sent && escape_frame != 0 &&
-        Common::Perf::FrameNumber() - escape_frame < 120 &&
+    const bool after_escape =
+        escape_frame != 0 && Common::Perf::FrameNumber() - escape_frame < 120;
+    if (!mode && paused && !on_sent && (after_escape || ::Core::GameUi::PauseMenuUp()) &&
         Clock::now() - since > std::chrono::milliseconds{100}) {
         on_sent = true;
         SDL_Event event{};
@@ -763,8 +776,22 @@ void CancelFollow() {
     g_follow.store(false);
 }
 
+void Cancel() {
+    g_follow.store(false);
+    g_pending_step.store(Button::None);
+    g_cancel.store(true);
+}
+
 void Tap(u32 button) {
     TapAfter(static_cast<Button>(button), 0);
+}
+
+void Hold(u32 button, bool down) {
+    if (down) {
+        Pad()->Button(static_cast<Button>(button), true);
+    } else {
+        SDL_AddTimer(HoldMs, Release, reinterpret_cast<void*>(static_cast<std::uintptr_t>(button)));
+    }
 }
 
 } // namespace ImGui::GameMenuMouse

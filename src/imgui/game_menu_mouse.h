@@ -36,8 +36,14 @@ void OnRightDown();
 /// The wheel or keys moved the selection: the pointer stops pulling it.
 void CancelFollow();
 
+/// Menu mode ended: taps still to send and a pending value step are dropped.
+void Cancel();
+
 /// A pad button pressed for the game for a moment (released by a timer).
 void Tap(u32 button);
+/// A pad button held for a key: pressed now, released HoldMs after the key so a short press
+/// still spans one of the game's frames.
+void Hold(u32 button, bool down);
 
 /// The presenter, each flip: reads whether the game's clock stands (its pause menu) and ends
 /// the window's menu mode when the menu closed some way Escape didn't tell.

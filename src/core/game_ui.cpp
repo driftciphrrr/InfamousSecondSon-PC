@@ -1193,6 +1193,16 @@ std::optional<Snapshot> Latest() {
     return g_snapshot;
 }
 
+bool PauseMenuUp() {
+    const auto snap = Latest();
+    return snap && snap->pause_menu;
+}
+
+bool OnSubPage() {
+    const auto snap = Latest();
+    return snap && snap->pause_menu && snap->name == OptionsMenuName;
+}
+
 void RequestFocus(u64 menu, u32 generation, s64 key) {
     std::scoped_lock lock{g_mutex};
     g_request = {menu, generation, key};

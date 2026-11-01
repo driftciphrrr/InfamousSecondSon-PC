@@ -27,6 +27,7 @@
 #include "common/path_util.h"
 #include "core/devtools/layer.h"
 #include "core/emulator_settings.h"
+#include "core/game_ui.h"
 #include "imgui/game_style.h"
 #include "imgui/imgui_layer.h"
 #include "imgui/renderer/imgui_core.h"
@@ -1124,7 +1125,8 @@ public:
             const bool options_page =
                 layout && layout->items.size() >= 4 &&
                 layout->zones[static_cast<int>(Render::MenuProbe::Zone::Back)];
-            if (!Render::GameMenu::Visible() || !options_page) {
+            if (!Render::GameMenu::Visible() || !options_page ||
+                ::Core::GameUi::OptionsRowsReady()) {
                 g_prompt_hovered.store(false, std::memory_order_relaxed);
                 return;
             }
@@ -1192,6 +1194,30 @@ bool IsOpen() {
 
 bool PromptHovered() {
     return g_prompt_hovered.load(std::memory_order_relaxed);
+}
+
+std::vector<GameRow> GameRows() {
+    BuildRows();
+    std::vector<GameRow> rows;
+    for (const auto& row : g_rows) {
+        if (!row.values.empty()) {
+            rows.push_back({row.tab, row.key, row.label, row.names, row.index});
+        }
+    }
+    return rows;
+}
+
+const std::vector<std::string>& GameGroups() {
+    static const std::vector<std::string> groups{"PC DISPLAY", "PC GRAPHICS", "NVIDIA DLSS",
+                                                 "PC CONTROLS"};
+    return groups;
+}
+
+void SetGameRow(const std::string& key, int index) {
+    if (Row* row = FindRow(key); row && index >= 0 &&
+                                 index < static_cast<int>(row->values.size())) {
+        SetIndex(*row, index);
+    }
 }
 
 } // namespace ImGui::PcSettings

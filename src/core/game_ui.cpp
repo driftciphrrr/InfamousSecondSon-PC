@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -23,6 +25,7 @@
 #include "common/path_util.h"
 #include "core/cpu_patches.h"
 #include "core/game_ui.h"
+#include "imgui/pc_settings_layer.h"
 
 namespace Core::GameUi {
 
@@ -161,6 +164,110 @@ constexpr u64 SubtitlesRowAt = 0x760;    ///< "Subtitles": push label, push valu
 constexpr u64 SubtitlesRowSize = 0x38;
 constexpr u64 CatVideoHash = 0xbf89e48f87cbcd39ull;  ///< u_options_cat_video
 constexpr u64 SubtitlesHash = 0xb496fa38131ae240ull; ///< u_options_opt_subtitles
+
+// --- Our text in the game's own text system ---
+// FUN_00535fa0(text manager, id hash, 0) finds an id's language record (+8: "id\0Text", +0x18:
+// its language pack); the text box formats the text after the id (FUN_00536350). A cave at its
+// start answers our ids with records of our own (a real record's copy, our string at +8), and
+// notes each of our ids asked for: a row's value text is asked for when the row shows a new value.
+constexpr u64 TextLookupAt = 0x535fa0;
+constexpr u64 TextManager = 0x7f78be0;
+/// push rbp; mov rbp, rsp; push r15..r12; push rbx; sub rsp, 0x118
+constexpr u8 TextLookupStart[20] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+                                    0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x18, 0x01, 0x00, 0x00};
+constexpr u64 MaxTexts = 512;
+constexpr u64 SeenRing = 256;
+struct TextHooks {
+    u64 count; ///< +0: entries in use (written last)
+    struct Entry {
+        u64 hash;
+        u64 record;
+    } entries[MaxTexts]; ///< +8
+    u64 seen_count;      ///< ids asked for
+    u64 seen[SeenRing];
+};
+TextHooks* g_texts = nullptr;
+using TextLookupFnT = u64 PS4_SYSV_ABI (*)(u64 manager, u64 hash, u64 flags);
+
+class TextCave : public Xbyak::CodeGenerator {
+public:
+    TextCave(u8* code, size_t size, TextHooks* texts, const u8* return_to)
+        : Xbyak::CodeGenerator(size, code) {
+        Xbyak::Label loop, found, original;
+        // rdi = manager, rsi = id, rdx = flags; rcx and r8-r11 are free (three arguments).
+        mov(rax, reinterpret_cast<u64>(texts));
+        mov(rcx, qword[rax]);
+        lea(r8, ptr[rax + offsetof(TextHooks, entries)]);
+        L(loop);
+        test(rcx, rcx);
+        jz(original, T_NEAR);
+        cmp(rsi, qword[r8]);
+        je(found, T_NEAR);
+        add(r8, 16);
+        dec(rcx);
+        jmp(loop, T_NEAR);
+        L(found);
+        mov(r9, qword[rax + offsetof(TextHooks, seen_count)]);
+        mov(r10, r9);
+        and_(r10, SeenRing - 1);
+        mov(qword[rax + r10 * 8 + offsetof(TextHooks, seen)], rsi);
+        inc(r9);
+        mov(qword[rax + offsetof(TextHooks, seen_count)], r9);
+        mov(rax, qword[r8 + 8]);
+        ret();
+        L(original);
+        // The function's own first instructions, then back into it.
+        push(rbp);
+        mov(rbp, rsp);
+        push(r15);
+        jmp(return_to, T_NEAR);
+    }
+};
+
+void InstallTextHook(VAddr eboot_base) {
+    u8* const site = reinterpret_cast<u8*>(eboot_base + TextLookupAt);
+    if (std::memcmp(site, TextLookupStart, sizeof(TextLookupStart)) != 0) {
+        LOG_INFO(Core, "Game UI: text lookup not the expected code - no PC rows");
+        return;
+    }
+    auto* texts = static_cast<TextHooks*>(
+        VirtualAlloc(nullptr, sizeof(TextHooks), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    u8* const cave = AllocateTrampolineSpace(site, 256);
+    if (!texts || !cave) {
+        return;
+    }
+    try {
+        TextCave gen(cave, 256, texts, site + 6);
+    } catch (const Xbyak::Error& e) {
+        LOG_WARNING(Core, "Game UI: text cave failed ({})", static_cast<int>(e));
+        return;
+    }
+    const s64 rel = reinterpret_cast<s64>(cave) - reinterpret_cast<s64>(site + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        return;
+    }
+    // jmp rel32 + a 1-byte nop over push rbp; mov rbp, rsp; push r15.
+    u8 patch[6] = {0xe9, 0, 0, 0, 0, 0x90};
+    const s32 rel32 = static_cast<s32>(rel);
+    std::memcpy(patch + 1, &rel32, 4);
+    DWORD old_protect = 0;
+    if (!VirtualProtect(site, sizeof(patch), PAGE_EXECUTE_READWRITE, &old_protect)) {
+        return;
+    }
+    std::memcpy(site, patch, sizeof(patch));
+    VirtualProtect(site, sizeof(patch), old_protect, &old_protect);
+    FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
+    g_texts = texts;
+}
+
+/// The game's name hash: lowercase, then h * 101 + c (docs/RE_UI.md).
+u64 NameHash(std::string_view name) {
+    u64 h = 0;
+    for (const char c : name) {
+        h = h * 101 + static_cast<u8>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return h;
+}
 
 class DispatchCave : public Xbyak::CodeGenerator {
 public:
@@ -415,6 +522,144 @@ const u8* FindBuilderAfter(const u8* pause) {
 const u8* g_copy_source = nullptr;
 std::vector<u8> g_copy_snapshot;
 
+/// Our rows of the Options page: what each value id stands for, and each row's value table
+/// (the order it is shown in starts at the current choice: a row starts at its table's first).
+struct PcRow {
+    std::string key;
+    std::vector<u64> value_hashes; ///< in the settings' order
+    u64* table = nullptr;          ///< {u64* values, u64 count, u64 7} + the values
+    int current = 0;
+};
+std::vector<PcRow> g_pc_rows;
+std::unordered_map<u64, std::pair<size_t, int>> g_value_of; ///< value id -> row, choice
+u64 g_seen_done = 0;          ///< text ids handled so far
+u64 g_quiet_until = 0;        ///< frames (MenuUpdate calls) to ignore value ids until
+u64 g_menu_updates = 0;
+u64 g_builds_seen = 0;
+u64 g_text_template[4] = {};  ///< a real language record, copied for ours
+
+/// Our text: a record that answers `id` with `text`.
+void AddText(u64 id, const std::string& text) {
+    if (!g_texts || g_texts->count >= MaxTexts) {
+        return;
+    }
+    for (u64 i = 0; i < g_texts->count; ++i) {
+        if (g_texts->entries[i].hash == id) {
+            return;
+        }
+    }
+    // "id\0Text\0" as the language packs keep it; never freed.
+    auto* str = new char[text.size() + 3]{};
+    str[0] = 'x';
+    std::memcpy(str + 2, text.c_str(), text.size());
+    auto* record = new u64[4];
+    std::memcpy(record, g_text_template, sizeof(g_text_template));
+    record[1] = reinterpret_cast<u64>(str);
+    g_texts->entries[g_texts->count] = {id, reinterpret_cast<u64>(record)};
+    std::atomic_thread_fence(std::memory_order_release);
+    ++g_texts->count;
+}
+
+/// Writes each row's table so it starts at the current choice.
+void FillTables() {
+    for (auto& row : g_pc_rows) {
+        const int n = static_cast<int>(row.value_hashes.size());
+        u64* values = row.table + 3;
+        for (int i = 0; i < n; ++i) {
+            values[i] = row.value_hashes[(row.current + i) % n];
+        }
+    }
+}
+
+/// The rows (header and settings) as script: copies of the page's own header and enum row with
+/// our ids and tables in. Empty if the text hook or a language record isn't there.
+std::vector<u8> MakePcRows(const u8* builder) {
+    if (!g_texts) {
+        return {};
+    }
+    if (g_text_template[1] == 0) {
+        const auto lookup = reinterpret_cast<TextLookupFnT>(g_base + TextLookupAt);
+        const u64 record = lookup(g_base + TextManager, 0xc6625c1fb39dfeba /* u_options_val_on */, 0);
+        if (record == 0) {
+            return {};
+        }
+        std::memcpy(g_text_template, reinterpret_cast<const void*>(record), sizeof(g_text_template));
+    }
+    const auto rows = ImGui::PcSettings::GameRows();
+    const auto& groups = ImGui::PcSettings::GameGroups();
+    g_pc_rows.clear();
+    g_value_of.clear();
+    std::vector<u8> code;
+    const auto put = [&](u64 at, u64 size, std::initializer_list<std::pair<u64, u64>> literals) {
+        const size_t start = code.size();
+        code.insert(code.end(), builder + at, builder + at + size);
+        for (const auto& [offset, value] : literals) {
+            std::memcpy(code.data() + start + offset, &value, 8);
+        }
+    };
+    int group = -1;
+    for (const auto& row : rows) {
+        if (row.group != group) {
+            group = row.group;
+            const std::string& name = groups[std::clamp<size_t>(group, 0, groups.size() - 1)];
+            const u64 id = NameHash("u_pc_group_" + name);
+            AddText(id, name);
+            put(VideoHeaderAt, VideoHeaderSize, {{8, id}});
+        }
+        PcRow pc{row.key, {}, nullptr, row.index};
+        const u64 label = NameHash("u_pc_" + row.key);
+        AddText(label, row.label);
+        for (size_t v = 0; v < row.names.size(); ++v) {
+            const u64 id = NameHash("u_pc_" + row.key + "=" + std::to_string(v));
+            AddText(id, row.names[v]);
+            pc.value_hashes.push_back(id);
+            g_value_of[id] = {g_pc_rows.size(), static_cast<int>(v)};
+        }
+        pc.table = new u64[3 + pc.value_hashes.size()];
+        pc.table[0] = reinterpret_cast<u64>(pc.table + 3);
+        pc.table[1] = pc.value_hashes.size();
+        pc.table[2] = 7;
+        put(SubtitlesRowAt, SubtitlesRowSize,
+            {{8, label}, {0x18, reinterpret_cast<u64>(pc.table)}});
+        g_pc_rows.push_back(std::move(pc));
+    }
+    FillTables();
+    return code;
+}
+
+/// Game thread, every pause menu frame: a value id of ours asked for after the page was built
+/// is the row showing a new choice: saved and applied.
+void HandleValueTexts() {
+    ++g_menu_updates;
+    if (!g_texts || !g_hooks) {
+        return;
+    }
+    if (g_hooks->redirects != g_builds_seen) {
+        // The page was (re)built: its rows ask for their first values now, not the player.
+        g_builds_seen = g_hooks->redirects;
+        g_quiet_until = g_menu_updates + 3;
+    }
+    const u64 seen = g_texts->seen_count;
+    for (; g_seen_done < seen; ++g_seen_done) {
+        const u64 id = g_texts->seen[g_seen_done % SeenRing];
+        const auto it = g_value_of.find(id);
+        if (it == g_value_of.end() || g_menu_updates < g_quiet_until) {
+            continue;
+        }
+        auto& row = g_pc_rows[it->second.first];
+        if (row.current == it->second.second) {
+            continue;
+        }
+        row.current = it->second.second;
+        LOG_INFO(Core, "Game UI: PC row {} -> choice {}", row.key, row.current);
+        ImGui::PcSettings::SetGameRow(row.key, row.current);
+    }
+    if (g_menu_updates >= g_quiet_until && g_menu_updates == g_quiet_until) {
+        // Ready for the next build: tables start at the current choices again.
+        FillTables();
+    }
+}
+
 /// Game thread, while the pause menu shows: makes the builder's copy with our rows once the
 /// builder is known, and points the cave at it (again if the script was loaded anew).
 void PrepareOptionsCopy() {
@@ -432,18 +677,16 @@ void PrepareOptionsCopy() {
         std::memcmp(builder, g_copy_snapshot.data(), BuilderSize) == 0) {
         return;
     }
-    // The rows to add: a section header and a row, copied from the page's own (proof of the
-    // way in; our own rows and labels come next).
-    std::vector<u8> rows;
-    rows.insert(rows.end(), builder + VideoHeaderAt, builder + VideoHeaderAt + VideoHeaderSize);
-    rows.insert(rows.end(), builder + SubtitlesRowAt,
-                builder + SubtitlesRowAt + SubtitlesRowSize);
+    const std::vector<u8> rows = MakePcRows(builder);
     // Instruction lengths depend on the address mod 8: the copy keeps the builder's, and the rows
     // (each from an 8-aligned place, to one) are a multiple of 8 long.
+    if (rows.empty() || rows.size() % 8 != 0) {
+        return;
+    }
     const size_t total = BuilderSize + rows.size();
     auto* buffer = static_cast<u8*>(
         VirtualAlloc(nullptr, total + 16, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    if (!buffer || rows.size() % 8 != 0) {
+    if (!buffer) {
         return;
     }
     u8* const copy = buffer + (reinterpret_cast<u64>(builder) & 7);
@@ -455,8 +698,8 @@ void PrepareOptionsCopy() {
     // Old copies stay: a build may still be returning through one.
     g_hooks->redirect_to = reinterpret_cast<u64>(copy);
     g_hooks->redirect_for = reinterpret_cast<u64>(builder);
-    LOG_INFO(Core, "Game UI: Options builder at {:#x}: our copy at {} with {} bytes of rows",
-             reinterpret_cast<u64>(builder), fmt::ptr(copy), rows.size());
+    LOG_INFO(Core, "Game UI: Options builder at {:#x}: our copy at {} with {} PC rows ({} bytes)",
+             reinterpret_cast<u64>(builder), fmt::ptr(copy), g_pc_rows.size(), rows.size());
 }
 
 // Game thread only.
@@ -683,6 +926,7 @@ void PS4_SYSV_ABI MenuUpdate(u8* input) {
         g_last_focus = -2;
     }
     PrepareOptionsCopy();
+    HandleValueTexts();
     const auto actions = ReadActions(menu);
     const bool accepts = Read<s32>(menu, FrozenOff) < 1 && JoystickActive(menu);
 
@@ -789,6 +1033,7 @@ void Install(VAddr eboot_base, u64 eboot_size) {
     VirtualProtect(slot, sizeof(u64), old_protect, &old_protect);
     g_installed.store(true, std::memory_order_release);
     InstallTracer(eboot_base);
+    InstallTextHook(eboot_base);
     LOG_INFO(Core, "Game UI: CMenu input hook in (slot {:#x}, vtable {:#x})", eboot_base + InputSlot,
              eboot_base + MenuVtable);
 }
@@ -818,6 +1063,10 @@ void OnMenuKey(const char* key, u64 frame_number) {
     if (g_trace && g_trace->armed) {
         LOG_INFO(Core, "Game UI: key {} at frame {}", key, frame_number);
     }
+}
+
+bool OptionsRowsReady() {
+    return g_hooks && g_hooks->redirect_to != 0 && g_texts != nullptr;
 }
 
 bool Installed() {

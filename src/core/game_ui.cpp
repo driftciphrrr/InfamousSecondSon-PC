@@ -163,6 +163,9 @@ constexpr u64 InsertAt = 0x9e8;          ///< after the last row's call and pop
 /// off an 8-byte boundary, so ours start with a 4-byte no-op.
 constexpr u64 RowsFrom = 0x40c;
 constexpr u64 OptionsTitleHash = 0x43dd7d1c26072f41ull; ///< u_options_title
+/// u_pause_panel_btn_settings: the pause screen's "[G] Options and Saves" prompt.
+constexpr u64 SettingsPromptHash = 0xf7fb63ffb7fb4fdcull;
+constexpr const char* PcPromptText = "[P] PC Settings";
 constexpr u64 OptionsMenuName = 0xafd29c6e627df6f4ull;  ///< the Options page's CMenu
 constexpr u64 VideoHeaderAt = 0x8b8;     ///< "VIDEO" header: push, reserve, load 0x220, call, pop
 constexpr u64 VideoHeaderSize = 0x28;
@@ -555,8 +558,25 @@ u64 g_menu_updates = 0;
 u64 g_builds_seen = 0;
 u64 g_text_template[4] = {};  ///< a real language record, copied for ours
 
+/// A real language record to copy for ours, once the text system has one.
+bool GetTextTemplate() {
+    if (g_text_template[1] != 0) {
+        return true;
+    }
+    const auto lookup = reinterpret_cast<TextLookupFnT>(g_base + TextLookupAt);
+    const u64 record = lookup(g_base + TextManager, 0xc6625c1fb39dfeba /* u_options_val_on */, 0);
+    if (record == 0) {
+        return false;
+    }
+    std::memcpy(g_text_template, reinterpret_cast<const void*>(record), sizeof(g_text_template));
+    return true;
+}
+
 /// Our text: a record that answers `id` with `text`.
+std::mutex g_text_mutex; ///< Adding our texts (game thread and the overlay's).
+
 void AddText(u64 id, const std::string& text) {
+    std::scoped_lock lock{g_text_mutex};
     if (!g_texts || g_texts->count >= MaxTexts) {
         return;
     }
@@ -577,6 +597,30 @@ void AddText(u64 id, const std::string& text) {
     ++g_texts->count;
 }
 
+bool GetTextTemplate();
+bool g_prompt_added = false;
+
+/// The pause screen's "[G] Options and Saves" prompt gets "[P] PC Settings" after it, in the
+/// game's own prompt bar and font (the KBM text prompts write keys as plain text there too).
+void AddPcPrompt() {
+    if (g_prompt_added || !g_texts || !GetTextTemplate()) {
+        return;
+    }
+    const auto lookup = reinterpret_cast<TextLookupFnT>(g_base + TextLookupAt);
+    const u64 record = lookup(g_base + TextManager, SettingsPromptHash, 0);
+    if (record == 0) {
+        return;
+    }
+    const char* id = *reinterpret_cast<const char* const*>(record + 8);
+    if (!id) {
+        return;
+    }
+    const char* text = id + std::strlen(id) + 1;
+    g_prompt_added = true;
+    AddText(SettingsPromptHash, std::string{text} + "     " + PcPromptText);
+    LOG_INFO(Core, "Game UI: pause screen prompt \"{}\" gets \"{}\"", text, PcPromptText);
+}
+
 /// Writes each row's table so it starts at the current choice.
 void FillTables() {
     for (auto& row : g_pc_rows) {
@@ -591,16 +635,8 @@ void FillTables() {
 /// The rows (header and settings) as script: copies of the page's own header and enum row with
 /// our ids and tables in. Empty if the text hook or a language record isn't there.
 std::vector<u8> MakePcRows(const u8* builder) {
-    if (!g_texts) {
+    if (!g_texts || !GetTextTemplate()) {
         return {};
-    }
-    if (g_text_template[1] == 0) {
-        const auto lookup = reinterpret_cast<TextLookupFnT>(g_base + TextLookupAt);
-        const u64 record = lookup(g_base + TextManager, 0xc6625c1fb39dfeba /* u_options_val_on */, 0);
-        if (record == 0) {
-            return {};
-        }
-        std::memcpy(g_text_template, reinterpret_cast<const void*>(record), sizeof(g_text_template));
     }
     const auto rows = ImGui::PcSettings::GameRows();
     const auto& groups = ImGui::PcSettings::GameGroups();
@@ -954,6 +990,7 @@ void PS4_SYSV_ABI MenuUpdate(u8* input) {
         g_seen_actions = action_count;
         g_last_focus = -2;
     }
+    AddPcPrompt();
     PrepareOptionsCopy();
     HandleValueTexts();
     if (g_pc_mode && g_hooks) {
@@ -1112,6 +1149,10 @@ void OnMenuKey(const char* key, u64 frame_number) {
     }
 }
 
+bool PcPromptInGame() {
+    return g_prompt_added && OptionsRowsReady();
+}
+
 void RequestPcPage() {
     if (!g_hooks || g_pc_copy == 0) {
         return;
@@ -1119,6 +1160,15 @@ void RequestPcPage() {
     g_pc_builds_at_start = g_hooks->redirects;
     g_pc_built = false;
     g_pc_seen_page = false;
+    // The page shows the settings as they are now (settings.ini, live changes elsewhere).
+    for (const auto& now : ImGui::PcSettings::GameRows()) {
+        for (auto& row : g_pc_rows) {
+            if (row.key == now.key) {
+                row.current = now.index;
+            }
+        }
+    }
+    FillTables();
     if (g_title_slot != SIZE_MAX) {
         g_texts->entries[g_title_slot].hash = OptionsTitleHash;
     }

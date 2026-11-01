@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_timer.h>
 #include <imgui.h>
@@ -38,13 +39,12 @@ using Clock = std::chrono::steady_clock;
 using Button = Libraries::Pad::OrbisPadButtonDataOffset;
 namespace Probe = Render::MenuProbe;
 
-/// How long a tap holds its button, and the time between taps of a run. The game reads only the
+/// How long a single tap (a click's Cross, a value step) holds its button. The game reads only the
 /// pad's latest state (scePadReadState) once a frame, ~40 fps in the pause menu, so a tap must
-/// span one of its frames, pressed and released; a step it misses the closed loop sends again.
+/// span one of its frames. Runs of D-pad steps go in time with the frames instead (FrameTaps).
 constexpr u32 HoldMs = 40;
-constexpr u32 SpacingMs = 80;
 /// The most taps of one run: the whole way to the pointer in most lists.
-constexpr int MaxRunSteps = 12;
+constexpr int MaxRunSteps = 30;
 /// After the last tap, how long until the picture shows its result (the game's frame, the copy
 /// back every other frame).
 constexpr auto Settle = std::chrono::milliseconds{90};
@@ -65,6 +65,8 @@ std::atomic<u32> g_taps{0};
 /// A click on a value of a row the selection is still moving to: Left or Right once it gets
 /// there (Button::None for none). Only value steps wait like this, never a confirm.
 std::atomic<Button> g_pending_step{Button::None};
+/// The pointer is on the pause screen's own "[P] PC Settings" prompt (Core::GameUi).
+std::atomic<bool> g_over_pc_prompt{false};
 /// The pointer works the menu through the game's own menu object (no D-pad taps to move).
 std::atomic<bool> g_native{false};
 /// The left press was handled here, so its release is too.
@@ -99,6 +101,48 @@ void TapAfter(Button button, u32 delay_ms) {
     }
     const auto done = Clock::now() + std::chrono::milliseconds{delay_ms + HoldMs} + Settle;
     g_settled_at.store(std::max(g_settled_at.load(), done.time_since_epoch().count()));
+}
+
+/// D-pad steps sent in time with the game's frames: pressed for one game frame, released for the
+/// next (the game reads the pad's state once a frame), so a run moves a row every two frames.
+struct FrameTaps {
+    Button button = Button::None;
+    int left = 0;            ///< presses still to send
+    bool down = false;
+    u64 changed_frame = 0;   ///< game frame of the last press or release
+} g_frame_taps;              ///< overlay thread only
+
+void QueueSteps(Button button, int steps) {
+    if (g_frame_taps.button != button) {
+        g_frame_taps.left = 0;
+    }
+    g_frame_taps.button = button;
+    g_frame_taps.left = steps;
+}
+
+/// Overlay thread, every presented frame.
+void TickFrameTaps() {
+    auto& t = g_frame_taps;
+    const u64 frame = Common::Perf::FrameNumber();
+    if (frame == t.changed_frame) {
+        return;
+    }
+    if (t.down) {
+        Pad()->Button(t.button, false);
+        t.down = false;
+        t.changed_frame = frame;
+        if (t.left == 0) {
+            // The run is over: the picture shows its end after the copy back.
+            const auto done = Clock::now() + Settle;
+            g_settled_at.store(std::max(g_settled_at.load(), done.time_since_epoch().count()));
+        }
+    } else if (t.left > 0) {
+        Pad()->Button(t.button, true);
+        t.down = true;
+        --t.left;
+        t.changed_frame = frame;
+        g_settled_at.store(std::numeric_limits<Clock::rep>::max());
+    }
 }
 
 bool Settled(const Probe::Layout& layout) {
@@ -142,6 +186,7 @@ void Reset() {
 class GameMenuMouseLayer final : public ImGui::Layer {
 public:
     void Draw() override {
+        TickFrameTaps();
         // The script trace (diagnostic): armed while the pause menu shows; the menu keys pressed
         // meanwhile go to the log with their frame numbers.
         const u64 frame = Common::Perf::FrameNumber();
@@ -190,6 +235,33 @@ public:
                 zone = z;
             }
         }
+        // The pause screen's right prompt bar: its second text run is "[P] PC Settings" (after
+        // "[G] Options and Saves", before "LMB Abandon Mission").
+        bool over_pc = false;
+        if (::Core::GameUi::PcPromptInGame() && layout->zones[static_cast<int>(
+                                                      Probe::Zone::OptionsAndSaves)] &&
+            layout->bar_runs.size() >= 2) {
+            const auto [x0, x1] = layout->bar_runs[1];
+            const float y0 = 990.0f, y1 = 1047.0f;
+            over_pc = mouse.x >= x0 - 12.0f && mouse.x <= x1 + 12.0f && mouse.y >= y0 &&
+                      mouse.y <= y1;
+            if (over_pc) {
+                zone = -1;
+                ImDrawList* list = ImGui::GetForegroundDrawList(viewport);
+                const float breathe =
+                    0.6f + 0.4f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f);
+                list->AddRect(f(x0 - 12.0f, y0), f(x1 + 12.0f, y1),
+                              GameStyle::WithAlpha(GameStyle::Gold, breathe), 0.0f, 0,
+                              std::max(1.5f, 2.0f * f.scale));
+            } else if (zone == static_cast<int>(Probe::Zone::OptionsAndSaves)) {
+                // The rest of the box: only "[G] Options and Saves" (the first run) is Triangle.
+                const auto [g0, g1] = layout->bar_runs[0];
+                if (mouse.x > g1 + 12.0f) {
+                    zone = -1;
+                }
+            }
+        }
+        g_over_pc_prompt.store(over_pc);
         g_zone.store(zone);
         if (zone >= 0) {
             // A prompt box: a gold frame that breathes, as the PC settings prompt.
@@ -402,9 +474,7 @@ private:
         last_selected_top = selected_top;
         const int steps = std::min(std::abs(target - layout.selected), MaxRunSteps);
         const Button direction = target > layout.selected ? Button::Down : Button::Up;
-        for (int i = 0; i < steps; ++i) {
-            TapAfter(direction, static_cast<u32>(i) * SpacingMs);
-        }
+        QueueSteps(direction, steps);
         g_taps.fetch_add(static_cast<u32>(steps));
     }
 
@@ -587,6 +657,12 @@ bool ClickGoesBack() {
 
 bool OnLeftDown() {
     g_left_handled.store(false);
+    if (g_over_pc_prompt.load()) {
+        ::Core::GameUi::RequestPcPage();
+        TapAfter(Button::Triangle, 0);
+        g_left_handled.store(true);
+        return true;
+    }
     if (const int zone = g_zone.load(); zone >= 0) {
         TapAfter(ZoneButtons[zone], 0);
         g_left_handled.store(true);

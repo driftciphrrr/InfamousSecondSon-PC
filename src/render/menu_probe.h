@@ -61,6 +61,10 @@ struct Layout {
     bool diagram = false;
     /// Which prompt boxes have text in them.
     bool zones[static_cast<int>(Zone::Count)] = {};
+    /// The pause screen's right prompt bar (y 990-1047): its text runs left to right ("[G] Options
+    /// and Saves", "[P] PC Settings", "LMB Abandon Mission"), split where the gap is wider than
+    /// between words.
+    std::vector<std::pair<u32, u32>> bar_runs;
     std::chrono::steady_clock::time_point taken;
 };
 

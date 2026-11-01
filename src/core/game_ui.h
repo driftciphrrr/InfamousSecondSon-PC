@@ -52,6 +52,9 @@ bool OptionsRowsReady();
 /// The next Options page the game builds is the PC Settings page (until it closes).
 void RequestPcPage();
 
+/// The pause screen's own prompt bar shows "[P] PC Settings" (no prompt of ours to draw).
+bool PcPromptInGame();
+
 /// Every frame (overlay thread): arms the script trace while the pause menu shows and writes it
 /// when the menu closes (diagnostic, ui_trace_N.bin in the log folder).
 void OnFrame(bool menu_visible, u64 frame_number);

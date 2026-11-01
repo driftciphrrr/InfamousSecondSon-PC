@@ -1139,7 +1139,9 @@ public:
             }
             const Frame f = GameFrame(viewport);
             bool hovered = false;
-            if (GamePrompt(ImGui::GetForegroundDrawList(viewport), f, &hovered) ||
+            // The game's own prompt bar says "[P] PC Settings" (Core::GameUi): nothing to draw.
+            const bool drawn = !(native && ::Core::GameUi::PcPromptInGame());
+            if ((drawn && GamePrompt(ImGui::GetForegroundDrawList(viewport), f, &hovered)) ||
                 ImGui::IsKeyPressed(ImGuiKey_P, false)) {
                 if (native) {
                     ::Core::GameUi::RequestPcPage();

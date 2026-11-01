@@ -134,6 +134,31 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
         }
         layout.zones[z] = n >= 40;
     }
+    {
+        constexpr u32 BarX0 = 700, BarX1 = 1920, BarY0 = 1002, BarY1 = 1036;
+        constexpr u32 RunGap = 22; ///< wider than a space between words at this size
+        u32 run_start = 0, last_ink = 0;
+        bool in_run = false;
+        for (u32 x = BarX0; x < BarX1; ++x) {
+            bool ink = false;
+            for (u32 y = BarY0; y < BarY1 && !ink; y += 2) {
+                ink = at(x, y) != None;
+            }
+            if (ink) {
+                if (!in_run) {
+                    in_run = true;
+                    run_start = x;
+                }
+                last_ink = x;
+            } else if (in_run && x - last_ink > RunGap) {
+                layout.bar_runs.emplace_back(run_start, last_ink + 1);
+                in_run = false;
+            }
+        }
+        if (in_run) {
+            layout.bar_runs.emplace_back(run_start, last_ink + 1);
+        }
+    }
     for (const Band& band : bands) {
         // Items are indented under their headings (x 412 against 384).
         if (band.left < 400 || band.left > 445) {

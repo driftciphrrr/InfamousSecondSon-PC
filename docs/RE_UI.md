@@ -81,3 +81,7 @@ Functions:
 - Lang packs are loaded by name `lang_%s_%s%s.xpp` (FUN_005ea620; kind 7 = text).
 - 11-01 run: the Options row index is not in the CMenu, its data or its parents: it lives in the
   page script's frame variables.
+- The Options page script that runs in the open world is the copy in `world_seaport.xpps`
+  (CUSA00223 run 11-01: running code = file 0x460fe4 + (pc - code start); 85% of words equal,
+  the rest relocated pointers). `world_village.xpps` has another copy; `core_common` an older
+  one (its Options rows use module slots 0x218.., the world copy 0x220..0x268).

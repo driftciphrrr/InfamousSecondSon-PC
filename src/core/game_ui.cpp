@@ -98,6 +98,16 @@ u64 g_diff_item = 0;
 std::vector<u8> g_diff_bytes;
 u32 g_diff_lines = 0;
 constexpr size_t DiffBytes = 0x600;
+/// The top menu, its parents and its data, last frame: the game's lists (Options) are run by its
+/// script, not by menu items, so the selected row lives somewhere around them. Small integers
+/// that change are logged (a row index moves by one per D-pad press).
+struct Watched {
+    const u8* at;
+    std::vector<u8> bytes;
+};
+std::vector<Watched> g_watched;
+u64 g_watched_menu = 0;
+u32 g_watch_lines = 0;
 
 template <typename T>
 T Read(const u8* p, u32 off) {
@@ -282,6 +292,45 @@ void DiffFocused(const u8* menu, s64 focus) {
     g_diff_bytes.assign(item, item + n);
 }
 
+void WatchSmallInts(const u8* menu) {
+    if (g_watch_lines >= 600) {
+        return;
+    }
+    if (reinterpret_cast<u64>(menu) != g_watched_menu) {
+        g_watched_menu = reinterpret_cast<u64>(menu);
+        g_watched.clear();
+        const auto add = [](const u8* p, size_t n) {
+            if (p) {
+                const size_t ok = Readable(p, n) & ~size_t{3};
+                g_watched.push_back({p, std::vector<u8>(p, p + ok)});
+            }
+        };
+        add(menu, 0x680);
+        add(Read<const u8*>(menu, DataOff), 0x200);
+        const u8* parent = Read<const u8*>(menu, ParentOff);
+        for (int depth = 0; depth < 3 && parent; ++depth) {
+            add(parent, 0x800);
+            parent = Read<const u8*>(parent, ParentOff);
+        }
+        return;
+    }
+    for (size_t w = 0; w < g_watched.size(); ++w) {
+        auto& [at, bytes] = g_watched[w];
+        for (size_t off = 0; off < bytes.size(); off += 4) {
+            s32 was, now;
+            std::memcpy(&was, bytes.data() + off, 4);
+            std::memcpy(&now, at + off, 4);
+            if (was != now && was >= -1 && was <= 64 && now >= -1 && now <= 64 &&
+                g_watch_lines < 600) {
+                ++g_watch_lines;
+                LOG_INFO(Core, "Game UI: menu {:016x} block {} (vt {:#x}) +{:#x}: {} -> {}",
+                         NameOf(menu), w, VtableOf(at), off, was, now);
+            }
+        }
+        std::memcpy(bytes.data(), at, bytes.size());
+    }
+}
+
 void PS4_SYSV_ABI MenuUpdate(u8* input) {
     u8* const menu = input ? input - InputInterfaceOff : nullptr;
     u8* const top = *reinterpret_cast<u8**>(g_base + TopMenuGlobal);
@@ -352,6 +401,7 @@ void PS4_SYSV_ABI MenuUpdate(u8* input) {
     if (focus == g_last_focus) {
         DiffFocused(menu, focus);
     }
+    WatchSmallInts(menu);
     if (focus != g_last_focus) {
         if (g_last_focus != -2 && g_focus_lines < 300) {
             ++g_focus_lines;

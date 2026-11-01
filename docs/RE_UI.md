@@ -51,7 +51,12 @@ Functions:
   OK sound), type 1 = fail sound, type 2/3 = script event 0x1c171790263761f2 (value, id).
 - `FUN_0027e4d0(menu, key)`: set focus. Clears old item +0x348, sets new, `FUN_0027d380(item,0)`
   (state change), fires event 0x70a7f652bed31e7c (old, new) to the script.
-- `FUN_0027d6b0(obj)`: IS_IN_TRANSITION (state target != current).
+- `FUN_0027d6b0(obj)`: a state test on CUi state objects. NOT safe on a menu: calling it with
+  the pause menu crashed (11-01).
+- The pause screen and Options menus have NO items (log 11-01): only type-3 actions (button
+  masks = Orbis pad bits: 0x10 up, 0x40 down, 0x100/0x200 L2/R2, 0x400/0x800 L1/R1, 0x1000
+  triangle, 0x100000 touchpad). Their lists are run by the script; menu names: pause
+  0x0db7e58f9dc7b9e7, Options(?) 0xafd29c6e627df6f4.
 - `DAT_01d1f800`: the top (focused) menu. `FUN_0027d890` push, `FUN_0027d980` pop.
 - UI rect: CUi +0x214..+0x220 = left, top, right, bottom floats (SET_RECT `FUN_00538990`; from data
   center +0xb8 ± size +0x90 * 0.5 in `FUN_005384c0`). Coordinate space still to be calibrated.

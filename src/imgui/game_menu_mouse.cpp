@@ -213,8 +213,10 @@ public:
         DrawHover(*layout, f, hovered, over_value);
         DrawHints(f);
         // The Options page's PS4 controller diagram, while the keyboard and mouse are in use
-        // (the key icons show): our keys over it.
-        const bool card = layout->diagram && Render::TexReplace::PicturesActive();
+        // (the key icons show): our keys over it. Only with the page's list rows showing: the
+        // map page's art read as a diagram too (2026-11-01).
+        const bool card = layout->diagram && layout->items.size() >= 4 &&
+                          Render::TexReplace::PicturesActive();
         card_alpha = std::clamp(card_alpha + (card ? 1.0f : -1.0f) * io.DeltaTime / 0.2f, 0.0f,
                                 1.0f);
         if (card_alpha > 0.0f) {

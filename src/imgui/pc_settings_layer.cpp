@@ -1118,7 +1118,13 @@ public:
         }
         ImGuiViewport* viewport = ImGui::GetMainViewport();
         if (!g_open.load(std::memory_order_relaxed)) {
-            if (!Render::GameMenu::Visible()) {
+            // Only on the game's Options page (its list rows and "[E] Back" show), where the
+            // game's own settings are.
+            const auto layout = Render::MenuProbe::Latest();
+            const bool options_page =
+                layout && layout->items.size() >= 4 &&
+                layout->zones[static_cast<int>(Render::MenuProbe::Zone::Back)];
+            if (!Render::GameMenu::Visible() || !options_page) {
                 g_prompt_hovered.store(false, std::memory_order_relaxed);
                 return;
             }

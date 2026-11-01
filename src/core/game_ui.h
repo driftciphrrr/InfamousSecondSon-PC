@@ -45,6 +45,13 @@ struct Snapshot {
 /// The latest snapshot, if the hook saw a top menu in the last quarter second.
 std::optional<Snapshot> Latest();
 
+/// Every frame (overlay thread): arms the script trace while the pause menu shows and writes it
+/// when the menu closes (diagnostic, ui_trace_N.bin in the log folder).
+void OnFrame(bool menu_visible, u64 frame_number);
+
+/// A key pressed while the trace runs, logged with its frame number to pair it with the trace.
+void OnMenuKey(const char* key, u64 frame_number);
+
 /// Focus `key` in the menu of snapshot (`menu`, `generation`) at its next update, if it's still
 /// that menu and the D-pad could reach the item.
 void RequestFocus(u64 menu, u32 generation, s64 key);

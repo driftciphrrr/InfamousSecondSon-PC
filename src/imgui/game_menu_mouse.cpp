@@ -142,6 +142,20 @@ void Reset() {
 class GameMenuMouseLayer final : public ImGui::Layer {
 public:
     void Draw() override {
+        // The script trace (diagnostic): armed while the pause menu shows; the menu keys pressed
+        // meanwhile go to the log with their frame numbers.
+        const u64 frame = Common::Perf::FrameNumber();
+        ::Core::GameUi::OnFrame(Render::GameMenu::Visible(), frame);
+        constexpr std::pair<ImGuiKey, const char*> TracedKeys[] = {
+            {ImGuiKey_UpArrow, "Up"},     {ImGuiKey_DownArrow, "Down"}, {ImGuiKey_LeftArrow, "Left"},
+            {ImGuiKey_RightArrow, "Right"}, {ImGuiKey_W, "W"},          {ImGuiKey_S, "S"},
+            {ImGuiKey_A, "A"},            {ImGuiKey_D, "D"},            {ImGuiKey_Space, "Space"},
+            {ImGuiKey_Enter, "Enter"},    {ImGuiKey_E, "E"},            {ImGuiKey_Escape, "Escape"}};
+        for (const auto& [key, name] : TracedKeys) {
+            if (ImGui::IsKeyPressed(key, false)) {
+                ::Core::GameUi::OnMenuKey(name, frame);
+            }
+        }
         const bool wanted = Common::IsInfamousSecondSonTitle(
                                 Common::ElfInfo::Instance().GameSerial()) &&
                             Render::GameMenu::Visible() && !ImGui::PcSettings::IsOpen();

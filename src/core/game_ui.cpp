@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -10,11 +11,17 @@
 #include <unordered_set>
 #include <utility>
 
+#include <filesystem>
+#include <fstream>
+
 #include <windows.h>
+#include <xbyak/xbyak.h>
 
 #include <fmt/format.h>
 
 #include "common/logging/log.h"
+#include "common/path_util.h"
+#include "core/cpu_patches.h"
 #include "core/game_ui.h"
 
 namespace Core::GameUi {
@@ -84,6 +91,197 @@ struct Request {
     s64 key = -1;
 } g_request;
 
+// --- Script tracer (diagnostic, 2026-11-01) ---
+// The Options page is built and run by the game's script VM (FUN_001aeae0), not by menu objects.
+// A cave at the VM's opcode dispatch (jmp through the switch table at 0x1aeb5e) finds the VM
+// that pushes the Brightness row's label hash (op 1 literal) and, while the pause menu is up,
+// records every instruction that VM runs (the page script and the row helpers it calls,
+// wherever they are): pc, instruction, VM stack top, three stack slots, script frame and the
+// frame number. Written to the log folder as ui_code.bin (64 KB of code around the Brightness
+// push, as loaded) and ui_trace_N.bin; arrow / WASD presses are logged with frame numbers.
+constexpr u64 DispatchAt = 0x1aeb5e;
+/// movsxd rcx, [rdi + rax*4]; add rcx, rdi; jmp rcx
+constexpr u8 DispatchBytes[9] = {0x48, 0x63, 0x0c, 0x87, 0x48, 0x01, 0xf9, 0xff, 0xe1};
+constexpr u64 GammaHash = 0xc15d4180f649637cull; ///< u_options_opt_gamma
+constexpr u64 TraceCapacity = 1u << 20;          ///< 64 MB
+constexpr u32 TraceChunks = 6;
+struct TraceRecord {
+    u64 pc, insn, sp, s1, s2, s3, frame, frame_number;
+};
+struct TraceRing {
+    u64 found_pc;     ///< +0: the Brightness push, once seen
+    u64 vm;           ///< +8: the VM that ran it (r15)
+    u64 count;        ///< +16: records written
+    u8 full;          ///< +24
+    u8 armed;         ///< +25: record only while the pause menu is up
+    u8 pad[6];
+    u64 frame_number; ///< +32: set each frame by the overlay thread
+    u8 pad2[24];
+    TraceRecord records[TraceCapacity]; ///< +64
+};
+static_assert(offsetof(TraceRing, frame_number) == 32 && offsetof(TraceRing, records) == 64);
+TraceRing* g_trace = nullptr;
+bool g_code_dumped = false;
+u32 g_trace_chunks = 0;
+std::mutex g_trace_mutex; ///< Writing the files.
+
+class DispatchCave : public Xbyak::CodeGenerator {
+public:
+    DispatchCave(u8* code, size_t size, TraceRing* ring) : Xbyak::CodeGenerator(size, code) {
+        Xbyak::Label done, have_vm, set_full, no_slots;
+        // rax = opcode, rdi = switch table, r12 = instruction, r15 = VM; rcx is free.
+        lea(rsp, ptr[rsp - 128]); // past any red zone
+        pushfq();
+        push(rax);
+        push(rdx);
+        push(rsi);
+        push(r11);
+        mov(r11, reinterpret_cast<u64>(ring));
+        cmp(byte[r11 + 24], 0);
+        jne(done, T_NEAR);
+        mov(rdx, qword[r11 + 8]);
+        test(rdx, rdx);
+        jnz(have_vm, T_NEAR);
+        // Not found yet: a push of the Brightness label hash (op 1, literal 8-aligned).
+        cmp(eax, 1);
+        jne(done, T_NEAR);
+        lea(rcx, ptr[r12 + 11]);
+        and_(rcx, -8);
+        mov(rdx, GammaHash);
+        cmp(qword[rcx], rdx);
+        jne(done, T_NEAR);
+        mov(qword[r11 + 0], r12);
+        mov(qword[r11 + 8], r15);
+        mov(rdx, r15);
+        L(have_vm);
+        cmp(byte[r11 + 25], 0);
+        je(done, T_NEAR);
+        cmp(r15, rdx);
+        jne(done, T_NEAR);
+        mov(edx, 1);
+        lock();
+        xadd(qword[r11 + 16], rdx);
+        cmp(rdx, TraceCapacity);
+        jae(set_full, T_NEAR);
+        shl(rdx, 6);
+        lea(rdx, ptr[r11 + rdx + 64]);
+        mov(qword[rdx], r12);
+        mov(rcx, qword[r12]);
+        mov(qword[rdx + 8], rcx);
+        mov(rcx, qword[r11 + 32]);
+        mov(qword[rdx + 56], rcx);
+        mov(rsi, qword[r15 + 0x78]); // script frame
+        mov(qword[rdx + 48], rsi);
+        mov(rcx, qword[r15 + 0x40]); // stack top
+        mov(qword[rdx + 16], rcx);
+        // Stack slots only above the stack's base (+0x38).
+        lea(rsi, ptr[rcx - 24]);
+        cmp(rsi, qword[r15 + 0x38]);
+        jb(no_slots, T_NEAR);
+        mov(rsi, qword[rcx - 8]);
+        mov(qword[rdx + 24], rsi);
+        mov(rsi, qword[rcx - 16]);
+        mov(qword[rdx + 32], rsi);
+        mov(rsi, qword[rcx - 24]);
+        mov(qword[rdx + 40], rsi);
+        L(no_slots);
+        jmp(done, T_NEAR);
+        L(set_full);
+        mov(byte[r11 + 24], 1);
+        L(done);
+        pop(r11);
+        pop(rsi);
+        pop(rdx);
+        pop(rax);
+        popfq();
+        lea(rsp, ptr[rsp + 128]);
+        // The original dispatch.
+        movsxd(rcx, dword[rdi + rax * 4]);
+        add(rcx, rdi);
+        jmp(rcx);
+    }
+};
+
+void InstallTracer(VAddr eboot_base) {
+    u8* const site = reinterpret_cast<u8*>(eboot_base + DispatchAt);
+    if (std::memcmp(site, DispatchBytes, sizeof(DispatchBytes)) != 0) {
+        LOG_INFO(Core, "Game UI: script dispatch not the expected code - no trace");
+        return;
+    }
+    auto* ring = static_cast<TraceRing*>(
+        VirtualAlloc(nullptr, sizeof(TraceRing), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    u8* const cave = AllocateTrampolineSpace(site, 512);
+    if (!ring || !cave) {
+        LOG_WARNING(Core, "Game UI: no memory for the script trace");
+        return;
+    }
+    try {
+        DispatchCave gen(cave, 512, ring);
+    } catch (const Xbyak::Error& e) {
+        LOG_WARNING(Core, "Game UI: trace cave failed ({})", static_cast<int>(e));
+        return;
+    }
+    const s64 rel = reinterpret_cast<s64>(cave) - reinterpret_cast<s64>(site + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        return;
+    }
+    // jmp rel32 + a 4-byte nop over the 9 bytes (the game has not started).
+    u8 patch[9] = {0xe9, 0, 0, 0, 0, 0x0f, 0x1f, 0x40, 0x00};
+    const s32 rel32 = static_cast<s32>(rel);
+    std::memcpy(patch + 1, &rel32, 4);
+    DWORD old_protect = 0;
+    if (!VirtualProtect(site, sizeof(patch), PAGE_EXECUTE_READWRITE, &old_protect)) {
+        return;
+    }
+    std::memcpy(site, patch, sizeof(patch));
+    VirtualProtect(site, sizeof(patch), old_protect, &old_protect);
+    FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
+    g_trace = ring;
+    LOG_INFO(Core, "Game UI: script trace armed (waits for the Options page)");
+}
+
+void WriteLogFile(const std::string& name, const void* data, size_t size) {
+    const auto path = Common::FS::GetUserPath(Common::FS::PathType::LogDir) / name;
+    std::ofstream out{path, std::ios::binary | std::ios::trunc};
+    out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+}
+
+/// Writes what the cave gathered: the code around the Brightness push once, the steps when the
+/// ring is full or `flush` (the pause menu closed).
+void DrainTrace(bool flush) {
+    std::scoped_lock lock{g_trace_mutex};
+    if (!g_trace || g_trace_chunks >= TraceChunks) {
+        return;
+    }
+    const u64 found = g_trace->found_pc;
+    if (found != 0 && !g_code_dumped) {
+        g_code_dumped = true;
+        // 32 KB each side, within the committed region it's in.
+        MEMORY_BASIC_INFORMATION info{};
+        VirtualQuery(reinterpret_cast<const void*>(found), &info, sizeof(info));
+        const u64 region_lo = reinterpret_cast<u64>(info.BaseAddress);
+        const u64 start = std::max(found - 0x8000, region_lo);
+        const u64 end = std::min(found + 0x8000, region_lo + info.RegionSize);
+        std::vector<u8> code(16 + (end - start));
+        std::memcpy(code.data(), &start, 8);
+        std::memcpy(code.data() + 8, &found, 8);
+        std::memcpy(code.data() + 16, reinterpret_cast<const void*>(start), end - start);
+        WriteLogFile("ui_code.bin", code.data(), code.size());
+        LOG_INFO(Core, "Game UI: Options page code: Brightness push at {:#x}, VM {:#x} ({:#x}-{:#x} "
+                       "dumped)",
+                 found, g_trace->vm, start, end);
+    }
+    const u64 count = std::min<u64>(g_trace->count, TraceCapacity);
+    if (count == 0 || (!g_trace->full && !flush)) {
+        return;
+    }
+    const std::string name = fmt::format("ui_trace_{}.bin", g_trace_chunks++);
+    WriteLogFile(name, g_trace->records, count * sizeof(TraceRecord));
+    LOG_INFO(Core, "Game UI: {} script steps written to {}", count, name);
+    g_trace->count = 0;
+    g_trace->full = 0;
+}
+
 // Game thread only.
 u64 g_seen_menu = 0;
 u64 g_seen_items = 0;
@@ -98,16 +296,6 @@ u64 g_diff_item = 0;
 std::vector<u8> g_diff_bytes;
 u32 g_diff_lines = 0;
 constexpr size_t DiffBytes = 0x600;
-/// The top menu, its parents and its data, last frame: the game's lists (Options) are run by its
-/// script, not by menu items, so the selected row lives somewhere around them. Small integers
-/// that change are logged (a row index moves by one per D-pad press).
-struct Watched {
-    const u8* at;
-    std::vector<u8> bytes;
-};
-std::vector<Watched> g_watched;
-u64 g_watched_menu = 0;
-u32 g_watch_lines = 0;
 
 template <typename T>
 T Read(const u8* p, u32 off) {
@@ -292,45 +480,6 @@ void DiffFocused(const u8* menu, s64 focus) {
     g_diff_bytes.assign(item, item + n);
 }
 
-void WatchSmallInts(const u8* menu) {
-    if (g_watch_lines >= 600) {
-        return;
-    }
-    if (reinterpret_cast<u64>(menu) != g_watched_menu) {
-        g_watched_menu = reinterpret_cast<u64>(menu);
-        g_watched.clear();
-        const auto add = [](const u8* p, size_t n) {
-            if (p) {
-                const size_t ok = Readable(p, n) & ~size_t{3};
-                g_watched.push_back({p, std::vector<u8>(p, p + ok)});
-            }
-        };
-        add(menu, 0x680);
-        add(Read<const u8*>(menu, DataOff), 0x200);
-        const u8* parent = Read<const u8*>(menu, ParentOff);
-        for (int depth = 0; depth < 3 && parent; ++depth) {
-            add(parent, 0x800);
-            parent = Read<const u8*>(parent, ParentOff);
-        }
-        return;
-    }
-    for (size_t w = 0; w < g_watched.size(); ++w) {
-        auto& [at, bytes] = g_watched[w];
-        for (size_t off = 0; off < bytes.size(); off += 4) {
-            s32 was, now;
-            std::memcpy(&was, bytes.data() + off, 4);
-            std::memcpy(&now, at + off, 4);
-            if (was != now && was >= -1 && was <= 64 && now >= -1 && now <= 64 &&
-                g_watch_lines < 600) {
-                ++g_watch_lines;
-                LOG_INFO(Core, "Game UI: menu {:016x} block {} (vt {:#x}) +{:#x}: {} -> {}",
-                         NameOf(menu), w, VtableOf(at), off, was, now);
-            }
-        }
-        std::memcpy(bytes.data(), at, bytes.size());
-    }
-}
-
 void PS4_SYSV_ABI MenuUpdate(u8* input) {
     u8* const menu = input ? input - InputInterfaceOff : nullptr;
     u8* const top = *reinterpret_cast<u8**>(g_base + TopMenuGlobal);
@@ -401,7 +550,7 @@ void PS4_SYSV_ABI MenuUpdate(u8* input) {
     if (focus == g_last_focus) {
         DiffFocused(menu, focus);
     }
-    WatchSmallInts(menu);
+
     if (focus != g_last_focus) {
         if (g_last_focus != -2 && g_focus_lines < 300) {
             ++g_focus_lines;
@@ -461,8 +610,25 @@ void Install(VAddr eboot_base, u64 eboot_size) {
     *slot = reinterpret_cast<u64>(&MenuUpdate);
     VirtualProtect(slot, sizeof(u64), old_protect, &old_protect);
     g_installed.store(true, std::memory_order_release);
+    InstallTracer(eboot_base);
     LOG_INFO(Core, "Game UI: CMenu input hook in (slot {:#x}, vtable {:#x})", eboot_base + InputSlot,
              eboot_base + MenuVtable);
+}
+
+void OnFrame(bool menu_visible, u64 frame_number) {
+    if (!g_trace) {
+        return;
+    }
+    g_trace->frame_number = frame_number;
+    const bool was = g_trace->armed != 0;
+    g_trace->armed = menu_visible ? 1 : 0;
+    DrainTrace(was && !menu_visible);
+}
+
+void OnMenuKey(const char* key, u64 frame_number) {
+    if (g_trace && g_trace->armed) {
+        LOG_INFO(Core, "Game UI: key {} at frame {}", key, frame_number);
+    }
 }
 
 bool Installed() {

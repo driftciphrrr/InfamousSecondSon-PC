@@ -804,6 +804,8 @@ if (ARCHITECTURE STREQUAL "x86_64")
     set(CORE ${CORE}
              src/core/cpu_patches.cpp
              src/core/cpu_patches.h
+             src/core/game_ui.cpp
+             src/core/game_ui.h
              src/core/mouse_aim.cpp
              src/core/mouse_aim.h
              src/core/cutscene_skip.cpp

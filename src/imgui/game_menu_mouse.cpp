@@ -18,6 +18,7 @@
 #include "common/logging/log.h"
 #include "common/singleton.h"
 #include "core/cutscene_skip.h"
+#include "core/game_ui.h"
 #include "core/libraries/pad/pad.h"
 #include "input/input_handler.h"
 #include "imgui/game_style.h"
@@ -64,6 +65,8 @@ std::atomic<u32> g_taps{0};
 /// A click on a value of a row the selection is still moving to: Left or Right once it gets
 /// there (Button::None for none). Only value steps wait like this, never a confirm.
 std::atomic<Button> g_pending_step{Button::None};
+/// The pointer works the menu through the game's own menu object (no D-pad taps to move).
+std::atomic<bool> g_native{false};
 /// The left press was handled here, so its release is too.
 std::atomic<bool> g_left_handled{false};
 /// The 1080p y the pointer was at over a row, for clicks (the list may scroll under it).
@@ -193,7 +196,10 @@ public:
             g_pending_step.store(Button::None);
             last_hovered = hovered;
         }
-        if (hovered >= 0 && (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f)) {
+        const bool moved = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
+        const bool native = SteerNative(*layout, mouse, moved);
+        g_native.store(native);
+        if (!native && hovered >= 0 && moved) {
             if (!g_follow.load()) {
                 stalls = 0;
                 last_selected = -1;
@@ -201,7 +207,9 @@ public:
             }
             g_follow.store(true);
         }
-        Steer(*layout);
+        if (!native) {
+            Steer(*layout);
+        }
         DrawHover(*layout, f, hovered, over_value);
         DrawHints(f);
         // The Options page's PS4 controller diagram, while the keyboard and mouse are in use
@@ -219,6 +227,74 @@ public:
     }
 
 private:
+    /// The game's own menu object (Core::GameUi) under the pointer: hovering an item focuses it
+    /// with the game's own setter, at once, no D-pad taps. Only once this menu's item rects proved
+    /// to be in the 1080p frame: the focused item's rect lies on the gold row the picture shows.
+    /// Returns whether the pointer works the menu this way (else the taps do).
+    bool SteerNative(const Probe::Layout& layout, ImVec2 mouse, bool moved) {
+        const auto ui = ::Core::GameUi::Latest();
+        if (!ui || !ui->accepts_input) {
+            return false;
+        }
+        if (ui->menu != native_menu || ui->generation != native_generation) {
+            native_menu = ui->menu;
+            native_generation = ui->generation;
+            native_calibrated = false;
+        }
+        const auto focused = std::find_if(ui->items.begin(), ui->items.end(),
+                                          [](const auto& i) { return i.focused; });
+        if (!native_calibrated && focused != ui->items.end() && layout.selected >= 0 &&
+            Settled(layout)) {
+            const auto& gold = layout.items[layout.selected];
+            native_calibrated = focused->top <= gold.bottom + 12.0f &&
+                                focused->bottom >= gold.top - 12.0f;
+            if (native_logged < 60) {
+                ++native_logged;
+                LOG_INFO(Frontend, "Menu mouse: menu {:016x} focused rect y {:.1f}-{:.1f}, gold row "
+                                   "y {:.0f}-{:.0f}: {}",
+                         ui->name, focused->top, focused->bottom, gold.top, gold.bottom,
+                         native_calibrated ? "pointer drives the game's focus" : "taps instead");
+            }
+        }
+        if (!native_calibrated) {
+            return false;
+        }
+        int hit = -1;
+        float hit_area = 0.0f;
+        for (int i = 0; i < static_cast<int>(ui->items.size()); ++i) {
+            const auto& it = ui->items[i];
+            if (!it.reachable || mouse.x < it.left - 4.0f || mouse.x > it.right + 4.0f ||
+                mouse.y < it.top - 4.0f || mouse.y > it.bottom + 4.0f) {
+                continue;
+            }
+            const float area = (it.right - it.left) * (it.bottom - it.top);
+            if (hit < 0 || area < hit_area) {
+                hit = i;
+                hit_area = area;
+            }
+        }
+        g_follow.store(false);
+        if (hit < 0) {
+            g_over_item.store(false);
+            g_over_selected.store(false);
+            return true;
+        }
+        const auto& item = ui->items[hit];
+        g_over_item.store(true);
+        g_over_selected.store(item.focused);
+        if (!item.focused && moved) {
+            ::Core::GameUi::RequestFocus(ui->menu, ui->generation, item.key);
+        }
+        // A click on a value of a row that wasn't focused yet: its step once the focus is there.
+        if (item.focused) {
+            if (const Button pending = g_pending_step.exchange(Button::None);
+                pending != Button::None) {
+                TapAfter(pending, 0);
+            }
+        }
+        return true;
+    }
+
     /// Moves the game's selection toward the row under the pointer. It never confirms anything
     /// by itself: the top rows of the Options page save, start a new game and load.
     void Steer(const Probe::Layout& layout) {
@@ -395,6 +471,10 @@ private:
         }
     }
 
+    u64 native_menu = 0;
+    u32 native_generation = 0;
+    bool native_calibrated = false;
+    u32 native_logged = 0;
     float card_alpha = 0.0f;
     u32 logged = 0;
     int stalls = 0;
@@ -452,7 +532,7 @@ bool OnLeftDown() {
     if (!g_over_selected.load()) {
         // Not the selected row yet: the click selects it, and on a value steps it once there.
         g_pending_step.store(g_over_value.load() ? Button::Right : Button::None);
-        g_follow.store(true);
+        g_follow.store(!g_native.load());
         g_left_handled.store(true);
         return true;
     }
@@ -475,7 +555,7 @@ void OnRightDown() {
         TapAfter(Button::Left, 0);
     } else {
         g_pending_step.store(Button::Left);
-        g_follow.store(true);
+        g_follow.store(!g_native.load());
     }
 }
 

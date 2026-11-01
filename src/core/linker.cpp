@@ -27,6 +27,7 @@
 #include "core/linker.h"
 #include "core/cutscene_skip.h"
 #include "core/memory.h"
+#include "core/game_ui.h"
 #include "core/mouse_aim.h"
 #include "core/tls.h"
 #include "ipc/ipc.h"
@@ -198,6 +199,8 @@ void Linker::Execute(const std::vector<std::string>& args) {
 
         // 1:1 mouse aim: the camera hook goes into the eboot before its entry runs.
         Core::MouseAim::InstallCameraHook(module->GetBaseAddress(), module->aligned_base_size);
+        // Pointer on the game's own menus: a hook on its menu objects' input update.
+        Core::GameUi::Install(module->GetBaseAddress(), module->aligned_base_size);
         // Cutscene skip: stops the playing movie through the game's movie manager.
         Core::CutsceneSkip::InstallMovieHook(module->GetBaseAddress(), module->aligned_base_size);
 

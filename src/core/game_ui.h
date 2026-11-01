@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <chrono>
+#include <optional>
+#include <vector>
+
+#include "common/types.h"
+
+/// The game's own menus, from the inside. Every list the game shows with the pad (pause menu,
+/// Options, confirm dialogs, powers) is a CMenu object: a sorted list of items, a focused item
+/// key and a table of actions (button + focused item -> new focus, or a script event). A hook on
+/// CMenu's per-frame input update (vtable slot 0x280) publishes the top menu's items and moves the
+/// focus with the game's own setter, on the game's thread, when the pointer asks for an item.
+/// docs/RE_UI.md has the layout. INFAMOUS_GAME_UI=0 leaves the game's code alone.
+namespace Core::GameUi {
+
+/// Patches the CMenu vtable once the eboot is loaded, before its entry runs.
+void Install(VAddr eboot_base, u64 eboot_size);
+
+/// The hook is in (the game's code matched).
+bool Installed();
+
+struct Item {
+    s64 key;
+    float left, top, right, bottom; ///< The item's rect (CUi +0x214), not yet calibrated.
+    bool focused;
+    bool reachable; ///< The D-pad can get here from the focused item.
+};
+
+/// The top menu as last seen by the hook. Plain data: never guest pointers to follow.
+struct Snapshot {
+    u64 menu = 0;       ///< Identity only.
+    u32 generation = 0; ///< Bumped when the menu or its item list changes.
+    u64 name = 0;       ///< The menu object's name hash.
+    s64 focus = -1;
+    bool pause_menu = false; ///< IS_PAUSE_MENU.
+    bool accepts_input = false; ///< Active, not frozen, not in a transition.
+    std::vector<Item> items;
+    std::chrono::steady_clock::time_point taken;
+};
+
+/// The latest snapshot, if the hook saw a top menu in the last quarter second.
+std::optional<Snapshot> Latest();
+
+/// Focus `key` in the menu of snapshot (`menu`, `generation`) at its next update, if it's still
+/// that menu and the D-pad could reach the item.
+void RequestFocus(u64 menu, u32 generation, s64 key);
+
+} // namespace Core::GameUi

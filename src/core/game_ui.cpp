@@ -104,7 +104,7 @@ constexpr u64 DispatchAt = 0x1aeb5e;
 constexpr u8 DispatchBytes[9] = {0x48, 0x63, 0x0c, 0x87, 0x48, 0x01, 0xf9, 0xff, 0xe1};
 constexpr u64 GammaHash = 0xc15d4180f649637cull; ///< u_options_opt_gamma
 constexpr u64 TraceCapacity = 1u << 20;          ///< 64 MB
-constexpr u32 TraceChunks = 6;
+constexpr u32 TraceChunks = 16;
 struct TraceRecord {
     u64 pc, insn, sp, s1, s2, s3, frame, frame_number;
 };
@@ -174,10 +174,14 @@ public:
         mov(qword[rdx + 48], rsi);
         mov(rcx, qword[r15 + 0x40]); // stack top
         mov(qword[rdx + 16], rcx);
-        // Stack slots only above the stack's base (+0x38).
-        lea(rsi, ptr[rcx - 24]);
-        cmp(rsi, qword[r15 + 0x38]);
+        // Stack slots only with the top 24 bytes to 1 MB above the stack's base (+0x38), compared
+        // unsigned: the first build read address -1 when the top was near 0 (crash 2026-11-01).
+        mov(rsi, rcx);
+        sub(rsi, qword[r15 + 0x38]);
+        cmp(rsi, 24);
         jb(no_slots, T_NEAR);
+        cmp(rsi, 0x100000);
+        ja(no_slots, T_NEAR);
         mov(rsi, qword[rcx - 8]);
         mov(qword[rdx + 24], rsi);
         mov(rsi, qword[rcx - 16]);
@@ -237,7 +241,8 @@ void InstallTracer(VAddr eboot_base) {
     VirtualProtect(site, sizeof(patch), old_protect, &old_protect);
     FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
     g_trace = ring;
-    LOG_INFO(Core, "Game UI: script trace armed (waits for the Options page)");
+    LOG_INFO(Core, "Game UI: script trace armed (waits for the Options page); cave at {}",
+             fmt::ptr(cave));
 }
 
 void WriteLogFile(const std::string& name, const void* data, size_t size) {
@@ -622,7 +627,8 @@ void OnFrame(bool menu_visible, u64 frame_number) {
     g_trace->frame_number = frame_number;
     const bool was = g_trace->armed != 0;
     g_trace->armed = menu_visible ? 1 : 0;
-    DrainTrace(was && !menu_visible);
+    // Written in parts as it goes too, so a crash loses little.
+    DrainTrace((was && !menu_visible) || g_trace->count >= 200000);
 }
 
 void OnMenuKey(const char* key, u64 frame_number) {

@@ -78,6 +78,21 @@ std::atomic<Clock::rep> g_settled_at{0};
 /// Menu mode ended: the run of taps and the pointer's pending work stop (Cancel).
 std::atomic<bool> g_cancel{false};
 
+/// A left press off the list and the prompt boxes: a click (Cross on release), a long press
+/// (Cross held from HoldAfter on, for prompts that want it held) or a drag (the left stick
+/// pans the map: the picture follows the pointer, as dragging a map on PC).
+enum class Press : u8 { None, Pending, Held, Drag };
+std::atomic<Press> g_press{Press::None};
+std::atomic<Clock::rep> g_press_at{0};
+std::atomic<float> g_press_travel{0.0f};
+/// Pointer movement not yet turned into stick tilt (main thread adds, overlay thread takes).
+std::atomic<float> g_drag_x{0.0f};
+std::atomic<float> g_drag_y{0.0f};
+constexpr float DragStartPx = 6.0f;
+constexpr auto HoldAfter = std::chrono::milliseconds{220};
+/// Pointer speed (1080p px per second) that tilts the stick all the way.
+constexpr float FullTiltSpeed = 1400.0f;
+
 Input::GameController* Pad() {
     return (*Common::Singleton<Input::GameControllers>::Instance())[0];
 }
@@ -103,6 +118,49 @@ void TapAfter(Button button, u32 delay_ms) {
     }
     const auto done = Clock::now() + std::chrono::milliseconds{delay_ms + HoldMs} + Settle;
     g_settled_at.store(std::max(g_settled_at.load(), done.time_since_epoch().count()));
+}
+
+void CenterLeftStick() {
+    Pad()->Axis(Input::Axis::LeftX, Input::GetAxis(-0x80, 0x7f, 0), false);
+    Pad()->Axis(Input::Axis::LeftY, Input::GetAxis(-0x80, 0x7f, 0), false);
+}
+
+/// Overlay thread, every presented frame: a long press starts holding Cross; a drag tilts the
+/// left stick by the pointer's speed (smoothed, mouse events come in bunches).
+void TickPress() {
+    static Clock::time_point last = Clock::now();
+    static float speed_x = 0.0f;
+    static float speed_y = 0.0f;
+    static bool tilted = false;
+    const auto now = Clock::now();
+    const float dt = std::max(std::chrono::duration<float>(now - last).count(), 0.001f);
+    last = now;
+    Press press = g_press.load();
+    if (press == Press::Pending &&
+        now.time_since_epoch().count() - g_press_at.load() >=
+            std::chrono::duration_cast<Clock::duration>(HoldAfter).count() &&
+        g_press.compare_exchange_strong(press, Press::Held)) {
+        Pad()->Button(Button::Cross, true);
+    }
+    const float dx = g_drag_x.exchange(0.0f);
+    const float dy = g_drag_y.exchange(0.0f);
+    if (g_press.load() != Press::Drag) {
+        speed_x = speed_y = 0.0f;
+        if (tilted) {
+            CenterLeftStick();
+            tilted = false;
+        }
+        return;
+    }
+    speed_x = speed_x * 0.5f + dx / dt * 0.5f;
+    speed_y = speed_y * 0.5f + dy / dt * 0.5f;
+    // The picture follows the pointer: the view moves the other way.
+    const auto tilt = [](float speed) {
+        return std::clamp(static_cast<int>(-speed / FullTiltSpeed * 127.0f), -128, 127);
+    };
+    Pad()->Axis(Input::Axis::LeftX, Input::GetAxis(-0x80, 0x7f, tilt(speed_x)), false);
+    Pad()->Axis(Input::Axis::LeftY, Input::GetAxis(-0x80, 0x7f, tilt(speed_y)), false);
+    tilted = true;
 }
 
 /// D-pad steps sent in time with the game's frames: pressed for one game frame, released for the
@@ -132,6 +190,7 @@ void TickFrameTaps() {
             t.down = false;
         }
     }
+    TickPress();
     const u64 frame = Common::Perf::FrameNumber();
     if (frame == t.changed_frame) {
         return;
@@ -779,7 +838,45 @@ void CancelFollow() {
 void Cancel() {
     g_follow.store(false);
     g_pending_step.store(Button::None);
+    g_press.store(Press::None);
     g_cancel.store(true);
+}
+
+void PressDown() {
+    g_press_travel.store(0.0f);
+    g_drag_x.store(0.0f);
+    g_drag_y.store(0.0f);
+    g_press_at.store(Clock::now().time_since_epoch().count());
+    g_press.store(Press::Pending);
+}
+
+void PressUp() {
+    switch (g_press.exchange(Press::None)) {
+    case Press::Pending:
+        TapAfter(Button::Cross, 0);
+        break;
+    case Press::Held:
+        Pad()->Button(Button::Cross, false);
+        break;
+    default:
+        break;
+    }
+}
+
+void OnMotion(float dx, float dy) {
+    Press press = g_press.load();
+    if (press == Press::Pending) {
+        const float travel = g_press_travel.load() + std::hypot(dx, dy);
+        g_press_travel.store(travel);
+        if (travel < DragStartPx || !g_press.compare_exchange_strong(press, Press::Drag)) {
+            return;
+        }
+        press = Press::Drag;
+    }
+    if (press == Press::Drag) {
+        g_drag_x.fetch_add(dx);
+        g_drag_y.fetch_add(dy);
+    }
 }
 
 void Tap(u32 button) {

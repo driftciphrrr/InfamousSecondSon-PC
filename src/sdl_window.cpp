@@ -606,15 +606,27 @@ void WindowSDL::WaitEvent() {
             }
             return;
         }
+        if (event.type == SDL_EVENT_MOUSE_MOTION) {
+            // A left drag pans the map (game_menu_mouse.h), in 1080p pixels.
+            int w = 0, h = 0;
+            SDL_GetWindowSize(window, &w, &h);
+            const float scale = h > 0 ? 1080.0f / static_cast<float>(h) : 1.0f;
+            ImGui::GameMenuMouse::OnMotion(event.motion.xrel * scale, event.motion.yrel * scale);
+        }
         if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
             event.button.button == SDL_BUTTON_LEFT) {
             // On a list page a click on a value steps it and a click on a row the selection is
-            // still moving to waits for it (game_menu_mouse.h); else Cross while held.
+            // still moving to waits for it (game_menu_mouse.h); else a click is Cross, a long
+            // press holds it and a drag pans the map.
             const bool down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
             if (down ? ImGui::GameMenuMouse::OnLeftDown() : ImGui::GameMenuMouse::OnLeftUp()) {
                 return;
             }
-            controllers[0]->Button(Button::Cross, down);
+            if (down) {
+                ImGui::GameMenuMouse::PressDown();
+            } else {
+                ImGui::GameMenuMouse::PressUp();
+            }
             return;
         }
         if (event.type == SDL_EVENT_MOUSE_WHEEL && event.wheel.y != 0) {

@@ -36,8 +36,15 @@ void OnRightDown();
 /// The wheel or keys moved the selection: the pointer stops pulling it.
 void CancelFollow();
 
-/// Menu mode ended: taps still to send and a pending value step are dropped.
+/// Menu mode ended: taps still to send, a pending value step and a press or drag are dropped.
 void Cancel();
+
+/// sdl_window, a left press OnLeftDown didn't take (off the lists and prompt boxes) and its
+/// release: a click is Cross on release, a long press holds Cross, a drag pans the map with the
+/// left stick. OnMotion: pointer movement in menu mode, in 1080p pixels.
+void PressDown();
+void PressUp();
+void OnMotion(float dx, float dy);
 
 /// A pad button pressed for the game for a moment (released by a timer).
 void Tap(u32 button);

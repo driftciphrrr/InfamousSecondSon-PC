@@ -1,0 +1,58 @@
+# inFAMOUS UI reverse engineering notes (CUSA00004 EU eboot, 2026-11-01)
+
+Addresses are eboot vaddrs with base 0 (runtime = module base + vaddr). Earlier notes said the
+movie manager offsets match CUSA00223; UI offsets here are verified on CUSA00004 only and every
+hook checks bytes before patching.
+
+## Tools (`tools/re/`)
+- `self2elf.py eboot.bin eboot.elf` — fake-SELF to a plain x86-64 ELF Ghidra loads (ET_EXEC, only
+  the three PT_LOAD segments kept; file offset = vaddr + 0x4000). SELF file offset = vaddr + 0x6f30.
+- `ghidra/run_ghidra.cmd` — headless import + analysis (~7 min, JDK 27). `ghidra/dump.cmd X.java args`
+  runs a post-script read-only: `Decomp.java out addr..`, `Xrefs.java`, `DumpStrRefs.java`,
+  `FindDisp.java out lo hi disp..` (functions using all listed displacements).
+- `langtab.py lang_english_text.xpps` — dumps `hash id` pairs (`langhash.txt`).
+- `refl.py` — reflection field/method table scan (see below).
+
+## Text
+`art/cache/lang_*_text.xpps` (KCAP pack, data at 0x208): records `{u64 hash, u64 ptr, 0, 0}`, ptr ->
+`"u_id\0Text\0"`. Ids are hashed with an unknown 64-bit hash (not FNV/CRC64/xxh64/murmur64A);
+prefix-sharing ids share high bits. Code never contains the ids; UI scripts hold the hashes.
+
+## UI = sprig script data
+`art/cache/core_common.sprig.xpps` holds the menus as bytecode (4-byte words): `0108 0800 <u64>` pushes
+a 64-bit constant, `8b00.. <u64>` a pointer, `0718 0108 <n>` calls import slot n (0x18 apart).
+Options page (data off 0x81277c): category rows (slot 0x218, one text hash), enum rows (slot 0x248,
+label hash + pointer to `{u64 values*, u64 count, u64 7}` with value text hashes), slider rows
+(slot 0x260, two hashes). Pause panels, map waypoint prompts, purchase prompt hashes are in the
+same file (0x604d54.., 0x6112d4, 0x740ffc).
+
+## Reflection tables (RELRO 0xcc8000-0xda0000)
+0x60-byte entries: `+0 method fn (or 0)`, `+8 field offset`, `+0x40 name ptr`, `+0x48 sig ptr`,
+`+0x50 u64 name hash`, `+0x58 type`. Kind name tables: 0xdac288 (`MENU`), 0xdae298 (`CMenu`);
+kind of an object = `vtable[+0x28](obj)` (MENU = 0x2b). Object name hash = `*(*(obj+0x28)+0x18)`.
+Objects of a kind: `FUN_001bc790(&DAT_07f111e0, kind)` -> list linked through obj+0x88.
+
+## CMenu (vtable 0xcdfc10, ctor FUN_0027d730; only one vtable, no subclasses)
+| offset | meaning |
+|---|---|
+| +0x5c0 | joystick thunk (`vt[0](thr, joy, mask)` pressed, `vt[0x10]` consume, `vt[0x60]` active) |
+| +0x5d8 / +0x5e0 | items: sorted array of `{i64 key, obj* item}` (16 B), count |
+| +0x5f0 / +0x5f8 | actions: `{i32 type, u32 mask, i64 from_id, i64 to_or_value}` (24 B), count |
+| +0x608 | focused item key (-1 none) |
+| +0x610 | joy id; +0x614 last stick direction bits |
+| +0x618 | IS_PAUSE_MENU (bool) |
+| +0x628 / +0x630 | menu stack link / focus target |
+| +0x638 / +0x640 | nav OK / fail sound |
+| +0x648 | frozen count (input ignored while > 0) |
+
+Functions:
+- `FUN_0027f060(menu)` vtable slot 0x280: per-frame input. Matches actions whose from_id is -1 or the
+  focused key against pressed buttons / stick edges. type 0 = navigate (`FUN_0027e4d0(menu, to)` +
+  OK sound), type 1 = fail sound, type 2/3 = script event 0x1c171790263761f2 (value, id).
+- `FUN_0027e4d0(menu, key)`: set focus. Clears old item +0x348, sets new, `FUN_0027d380(item,0)`
+  (state change), fires event 0x70a7f652bed31e7c (old, new) to the script.
+- `FUN_0027d6b0(obj)`: IS_IN_TRANSITION (state target != current).
+- `DAT_01d1f800`: the top (focused) menu. `FUN_0027d890` push, `FUN_0027d980` pop.
+- UI rect: CUi +0x214..+0x220 = left, top, right, bottom floats (SET_RECT `FUN_00538990`; from data
+  center +0xb8 ± size +0x90 * 0.5 in `FUN_005384c0`). Coordinate space still to be calibrated.
+- Item focus flag +0x348; item parent menu +0x350; parent object +0x38.

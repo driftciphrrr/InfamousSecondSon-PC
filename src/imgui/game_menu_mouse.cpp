@@ -243,7 +243,111 @@ int ItemAt(const Probe::Layout& layout, float y) {
     return -1;
 }
 
+/// The pause screen's cards (map, surveillance target, genome analysis): the focused one in front
+/// on the left, the other two stacked on the right. A click on a stacked card brings it to the
+/// front with L2 or R2; one on the front card opens it (Cross, as any other click).
+/// Which of L2 / R2 brings which slot is a guess (the nearer card is the next) checked after each
+/// switch: the clicked card's colours must have left the stack. If the other card came instead,
+/// one more press the same way brings the clicked one (three cards in a ring), and the guess
+/// flips for later clicks.
+constexpr Probe::CardRect CardHits[3] = {
+    {110, 95, 1170, 995},   // front card and its details box
+    {1215, 240, 1555, 455}, // upper stacked card (its uncovered part)
+    {1260, 455, 1665, 858}, // lower stacked card
+};
+std::atomic<int> g_card{-1};       ///< card slot under the pointer, -1 for none
+std::atomic<int> g_card_click{-1}; ///< stacked slot clicked, for the overlay thread
+std::array<Button, 2> g_card_buttons{Button::L2, Button::R2}; ///< overlay thread only
+
+float ColourDistance(const Probe::CardColours& a, const Probe::CardColours& b) {
+    float d = 0.0f;
+    for (int i = 0; i < Probe::CardCells; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            d += std::abs(a[i][k] - b[i][k]);
+        }
+    }
+    return d / (Probe::CardCells * 3);
+}
+
+/// Overlay thread, each frame the pause menu shows.
+void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_prompt) {
+    struct Switch {
+        int slot = -1;
+        Probe::CardColours target{}, other{}, last[2]{};
+        Clock::time_point started{}, last_taken{};
+        int stable = 0;
+        bool retried = false;
+    };
+    static Switch s;
+    const bool hub = ::Core::GameUi::OnPauseScreen() &&
+                     layout.zones[static_cast<int>(Probe::Zone::Details)] &&
+                     !layout.zones[static_cast<int>(Probe::Zone::Back)];
+    int card = -1;
+    if (hub && !over_prompt) {
+        for (int c = 2; c >= 0 && card < 0; --c) {
+            const auto& r = CardHits[c];
+            if (mouse.x >= r.x0 && mouse.x < r.x1 && mouse.y >= r.y0 && mouse.y < r.y1) {
+                card = c;
+            }
+        }
+    }
+    g_card.store(card);
+    if (card >= 0 && s.slot < 0) {
+        const auto& r = CardHits[card];
+        ImDrawList* list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+        const float breathe = 0.6f + 0.4f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f);
+        list->AddRect(f(r.x0, r.y0), f(r.x1, r.y1), GameStyle::WithAlpha(GameStyle::Gold, breathe),
+                      0.0f, 0, std::max(1.5f, 2.0f * f.scale));
+    }
+    if (const int clicked = g_card_click.exchange(-1); clicked > 0 && s.slot < 0 && hub) {
+        s = Switch{};
+        s.slot = clicked;
+        s.target = layout.cards[clicked - 1];
+        s.other = layout.cards[2 - clicked];
+        s.started = Clock::now();
+        TapAfter(g_card_buttons[clicked - 1], 0);
+        return;
+    }
+    if (s.slot < 0 || layout.taken == s.last_taken) {
+        return;
+    }
+    s.last_taken = layout.taken;
+    const auto since = Clock::now() - s.started;
+    if (since > std::chrono::milliseconds{3000}) {
+        LOG_INFO(Frontend, "Menu mouse: card switch not confirmed (the stack never settled)");
+        s.slot = -1;
+        return;
+    }
+    // Settled: the stack's colours unchanged over three probes, after the cards' move began.
+    const bool still = ColourDistance(layout.cards[0], s.last[0]) < 3.0f &&
+                       ColourDistance(layout.cards[1], s.last[1]) < 3.0f;
+    s.last[0] = layout.cards[0];
+    s.last[1] = layout.cards[1];
+    s.stable = still ? s.stable + 1 : 0;
+    if (since < std::chrono::milliseconds{250} || s.stable < 3) {
+        return;
+    }
+    const float to_target = std::min(ColourDistance(s.target, layout.cards[0]),
+                                      ColourDistance(s.target, layout.cards[1]));
+    const float to_other = std::min(ColourDistance(s.other, layout.cards[0]),
+                                     ColourDistance(s.other, layout.cards[1]));
+    LOG_INFO(Frontend, "Menu mouse: card {} via {} - stack now like the clicked card {:.1f}, like "
+             "the other {:.1f}", s.slot == 1 ? "upper" : "lower",
+             g_card_buttons[s.slot - 1] == Button::L2 ? "L2" : "R2", to_target, to_other);
+    if (to_target + 8.0f < to_other && !s.retried) {
+        // The other card came: once more the same way, and the other way round from now on.
+        TapAfter(g_card_buttons[s.slot - 1], 0);
+        std::swap(g_card_buttons[0], g_card_buttons[1]);
+        s.retried = true;
+        s.started = Clock::now();
+        s.stable = 0;
+        return;
+    }
+    s.slot = -1;
+}
+
 void Reset() {
+    g_card.store(-1);
     g_over_item.store(false);
     g_over_value.store(false);
     g_over_selected.store(false);
@@ -331,6 +435,7 @@ public:
         }
         g_over_pc_prompt.store(over_pc);
         g_zone.store(zone);
+        Cards(*layout, f, mouse, zone >= 0 || over_pc);
         if (zone >= 0) {
             // A prompt box: a gold frame that breathes, as the PC settings prompt.
             ImDrawList* list = ImGui::GetForegroundDrawList(viewport);
@@ -733,6 +838,12 @@ bool OnLeftDown() {
     }
     if (const int zone = g_zone.load(); zone >= 0) {
         TapAfter(ZoneButtons[zone], 0);
+        g_left_handled.store(true);
+        return true;
+    }
+    if (const int card = g_card.load(); card > 0) {
+        // A stacked card of the pause screen: brought to the front (Cards).
+        g_card_click.store(card);
         g_left_handled.store(true);
         return true;
     }

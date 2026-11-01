@@ -134,6 +134,31 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
         }
         layout.zones[z] = n >= 40;
     }
+    for (int c = 0; c < 2; ++c) {
+        const CardRect& r = CardSamples[c];
+        for (int cell = 0; cell < CardCells; ++cell) {
+            const u32 cx0 = r.x0 + (r.x1 - r.x0) * (cell % 8) / 8;
+            const u32 cx1 = r.x0 + (r.x1 - r.x0) * (cell % 8 + 1) / 8;
+            const u32 cy0 = r.y0 + (r.y1 - r.y0) * (cell / 8) / 4;
+            const u32 cy1 = r.y0 + (r.y1 - r.y0) * (cell / 8 + 1) / 4;
+            float sum[3] = {};
+            u32 n = 0;
+            for (u32 y = cy0; y < cy1; y += 3) {
+                for (u32 x = cx0; x < cx1; x += 3) {
+                    const u32 px = std::min(width - 1, static_cast<u32>(x * scale_x));
+                    const u32 py = std::min(height - 1, static_cast<u32>(y * scale_y));
+                    const u8* p = pixels.data() + (size_t{py} * pitch_pixels + px) * 4;
+                    sum[0] += bgra ? p[2] : p[0];
+                    sum[1] += p[1];
+                    sum[2] += bgra ? p[0] : p[2];
+                    ++n;
+                }
+            }
+            for (int k = 0; k < 3; ++k) {
+                layout.cards[c][cell][k] = n ? sum[k] / static_cast<float>(n) : 0.0f;
+            }
+        }
+    }
     {
         constexpr u32 BarX0 = 700, BarX1 = 1920, BarY0 = 1002, BarY1 = 1036;
         constexpr u32 RunGap = 22; ///< wider than a space between words at this size

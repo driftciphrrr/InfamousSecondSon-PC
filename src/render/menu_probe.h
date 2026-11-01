@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <optional>
@@ -54,8 +55,20 @@ constexpr ZoneRect ZoneRects[] = {
     {1636, 938, 1912, 996},  // "[E] Back" (Circle)
 };
 
+/// The pause screen's two stacked cards right of the front one (the focused card, left): upper
+/// (behind) and lower (in front), measured with the map in front. Their top parts, which neither
+/// covers, give each card's colours (CardColours): the cards are told apart by them.
+struct CardRect {
+    u32 x0, y0, x1, y1;
+};
+constexpr CardRect CardSamples[2] = {{1220, 250, 1550, 450}, {1265, 460, 1660, 660}};
+constexpr int CardCells = 32; ///< 8 x 4 cells
+using CardColours = std::array<std::array<float, 3>, CardCells>;
+
 struct Layout {
     std::vector<Item> items;
+    /// Mean colour of each cell of CardSamples (0-255).
+    CardColours cards[2] = {};
     int selected = -1; ///< The gold item, -1 when none is.
     /// The Options page's controller diagram is on screen (its labels on both sides).
     bool diagram = false;

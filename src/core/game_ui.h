@@ -47,6 +47,8 @@ std::optional<Snapshot> Latest();
 
 /// The game's pause menu object is the top menu (any of its pages).
 bool PauseMenuUp();
+/// The top menu is the pause screen itself (its cards, or one opened).
+bool OnPauseScreen();
 /// The top menu is a page under the pause screen (Options, PC Settings): back is Circle there.
 bool OnSubPage();
 

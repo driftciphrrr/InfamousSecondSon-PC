@@ -167,6 +167,7 @@ constexpr u64 OptionsTitleHash = 0x43dd7d1c26072f41ull; ///< u_options_title
 constexpr u64 SettingsPromptHash = 0xf7fb63ffb7fb4fdcull;
 constexpr const char* PcPromptText = "[P] PC Settings";
 constexpr u64 OptionsMenuName = 0xafd29c6e627df6f4ull;  ///< the Options page's CMenu
+constexpr u64 PauseMenuName = 0x0db7e58f9dc7b9e7ull;    ///< the pause screen's CMenu (all its cards)
 constexpr u64 VideoHeaderAt = 0x8b8;     ///< "VIDEO" header: push, reserve, load 0x220, call, pop
 constexpr u64 VideoHeaderSize = 0x28;
 constexpr u64 SubtitlesRowAt = 0x760;    ///< "Subtitles": push label, push values, load 0x250, ...
@@ -1196,6 +1197,11 @@ std::optional<Snapshot> Latest() {
 bool PauseMenuUp() {
     const auto snap = Latest();
     return snap && snap->pause_menu;
+}
+
+bool OnPauseScreen() {
+    const auto snap = Latest();
+    return snap && snap->name == PauseMenuName;
 }
 
 bool OnSubPage() {

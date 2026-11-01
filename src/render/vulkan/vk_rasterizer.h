@@ -81,6 +81,7 @@ public:
     /// Returns whether the draw recording thread was still busy and had to be waited for.
     bool DrainDrawPipe() {
         if (draw_pipe && !DrawPipe::OnStageB()) {
+            ++drain_epoch;
             return draw_pipe->Drain();
         }
         return false;
@@ -432,6 +433,8 @@ private:
     bool unordered_dispatch{};
     bool unordered_dispatches_allowed{true};
     u64 last_dispatch_sync_epoch{~0ULL};
+    /// Draw pipe drains (GPU command thread), part of the copy epoch handed to draws.
+    u64 drain_epoch{};
     s32 last_dispatch_queue{-1};
     u32 last_dispatch_groups{~0u};
     u64 unordered_barriers_skipped{};

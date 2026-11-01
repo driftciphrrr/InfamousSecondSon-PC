@@ -572,7 +572,8 @@ void OnFlip() {
                  "({:.2f} MB), {:.0f} read protecting for readbacks ({:.2f} MB), {:.0f} "
                  "unprotecting ({:.2f} MB); small buffers of CPU-modified memory: {:.0f} "
                  "uploaded and protected, {:.0f} copied as rewritten ({:.0f} of them not the "
-                 "first use of their page in the frame), {:.0f} copied as an "
+                 "first use of their page in the frame) and {:.0f} bound from a copy of their page made "
+                 "earlier, {:.0f} copied as an "
                  "upload would have ended the render pass (and {:.0f} larger ones)",
                  per_frame(Counter::GpuProtectWrite),
                  per_frame(Counter::GpuProtectWriteBytes) / 1048576.0,
@@ -582,6 +583,7 @@ void OnFlip() {
                  per_frame(Counter::GpuProtectNoneBytes) / 1048576.0,
                  per_frame(Counter::SmallBuffersSynced), per_frame(Counter::SmallBuffersRewritten),
                  per_frame(Counter::SmallBuffersRewrittenAgain),
+                 per_frame(Counter::SmallBuffersPageReused),
                  per_frame(Counter::SmallBuffersStreamed),
                  per_frame(Counter::InOrderUploadsStreamed));
         {

@@ -150,6 +150,11 @@ struct StreamBuffer : public Buffer {
         return last_tick;
     }
 
+    /// How many times the buffer went round to its start.
+    [[nodiscard]] u64 Wraps() const noexcept {
+        return wraps;
+    }
+
     /// Maps and commits a memory region with user provided data
     u64 Copy(auto src, size_t size, size_t alignment = 0) {
         const auto [data, offset] = Map(size, alignment);
@@ -183,6 +188,7 @@ private:
     vk::DeviceSize non_coherent_atom_size{};
     u64 offset{};
     u64 mapped_size{};
+    u64 wraps{};
     u64 last_tick{};
     std::vector<Watch> current_watches;
     std::size_t current_watch_cursor{};

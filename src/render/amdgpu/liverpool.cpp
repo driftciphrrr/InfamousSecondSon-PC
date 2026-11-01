@@ -693,6 +693,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     if (!std::exchange(entering_indirect_buffer, false)) {
         Render::BumpHotPageEpoch();
     }
+    ++copy_epoch;
     PrefetchCompute(dcb, mapped_queues[GfxQueueId].cs_state);
 
     cblock.Reset();
@@ -735,6 +736,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             const PM4ItOpcode opcode = header->type3.opcode;
             if (!UnorderedOpcode(opcode)) {
                 ++guest_sync_epoch;
+            }
+            if (!PipelinedOpcode(opcode, header, guest_markers_enabled, early_idle)) {
+                ++copy_epoch;
             }
             if (rasterizer && !PipelinedOpcode(opcode, header, guest_markers_enabled, early_idle) &&
                 rasterizer->DrainDrawPipe()) {
@@ -1403,6 +1407,7 @@ template <bool is_indirect>
 Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     FIBER_ENTER(acb_task_name[vqid]);
     auto& queue = asc_queues[{vqid}];
+    ++copy_epoch;
 
     struct IndirectPatch {
         const PM4Header* header;

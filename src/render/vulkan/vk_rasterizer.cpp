@@ -1673,6 +1673,7 @@ void Rasterizer::HandOver(PipeKind kind, bool is_indexed, u32 index_offset,
         .nondynamic_serial = dirty.nondynamic_serial,
         .pipeline_serial = dirty.pipeline_serial,
         .last_bump_word = dirty.last_bump_word,
+        .reserved2 = static_cast<u32>(liverpool->CopyEpoch() + drain_epoch),
     };
     std::memcpy(out, &packet, sizeof(packet));
     u8* state = out + sizeof(packet);
@@ -1835,6 +1836,7 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
 
     rasterizer->pipe_queue = packet.queue;
     rasterizer->pipe_sync_epoch = packet.sync_epoch;
+    rasterizer->buffer_cache.SetPageCopyEpoch(packet.reserved2);
     rasterizer->pipe_serials = {packet.state_serial, packet.nondynamic_serial,
                                 packet.pipeline_serial, packet.last_bump_word};
     if (kind == PipeKind::Draw) {
@@ -4834,6 +4836,7 @@ bool Rasterizer::RunRepeatStretch() {
             std::memcpy(&packet, stretch_packets[to - 1], sizeof(packet));
             pipe_queue = packet.queue;
             pipe_sync_epoch = packet.sync_epoch;
+            buffer_cache.SetPageCopyEpoch(packet.reserved2);
             pipe_serials = {packet.state_serial, packet.nondynamic_serial, packet.pipeline_serial,
                             packet.last_bump_word};
         }

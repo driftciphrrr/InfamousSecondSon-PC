@@ -91,6 +91,11 @@ public:
         return fault_manager->GetFaultBuffer();
     }
 
+    /// Draw recording thread: the copy epoch of the draw being made (0 when not known).
+    void SetPageCopyEpoch(u32 epoch) noexcept {
+        page_copy_epoch = epoch;
+    }
+
     /// Retrieves the stream buffer.
     [[nodiscard]] StreamBuffer& GetStreamBuffer() noexcept {
         return stream_buffer;
@@ -423,6 +428,18 @@ private:
     };
     /// Addresses of memory the game keeps writing that were copied for a draw, and in which frame.
     std::array<RewriteCopy, 1024> rewrite_copies{};
+    /// A 4 KB page of rewritten memory copied whole into the stream buffer, for the small
+    /// buffers in it that later draws of the same copy epoch read.
+    struct PageCopy {
+        u64 page{~0ULL};
+        u32 epoch{};
+        u64 wraps{};
+        u64 offset{};
+    };
+    std::array<PageCopy, 2048> page_copies{};
+    u32 page_copy_epoch{};
+    std::optional<std::pair<const Buffer*, u64>> CopySmallFromPage(VAddr device_addr, u64 size);
+
     struct SmallRewriteCopy {
         u64 page{~0ULL};
         u64 frame{};

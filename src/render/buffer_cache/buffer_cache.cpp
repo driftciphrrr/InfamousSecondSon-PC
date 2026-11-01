@@ -1005,6 +1005,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                     // be copied each time too (see SmallRewriteAlwaysEnabled).
                     bool copy = false;
                     if (memory_tracker->IsRegionRewritten(device_addr, size)) {
+                        if (auto reused = CopySmallFromPage(device_addr, size)) {
+                            return *reused;
+                        }
                         copy = TakeSmallRewriteCopy(device_addr);
                         if (!copy && size <= SMALL_REWRITE_ALWAYS_THRESHOLD &&
                             SmallRewriteAlwaysEnabled() && TakeSmallRewriteAlwaysBytes(size)) {
@@ -1780,4 +1783,40 @@ void BufferCache::SubmitPendingArenaBinds(Render::Vk::SubmitInfo& info) {
     pending_binds.clear();
 }
 
+} // namespace Render
+
+namespace Render {
+// Small buffers of memory the game rewrites every frame (its draw constants) were copied one by
+// one for each draw: ~11k copies a frame in city views, a tenth of the draw recording thread.
+// Their page is copied whole once instead, and the others in it that draws of the same copy epoch
+// read are bound from that copy. Within an epoch (one submission, up to a packet that drains the
+// draw pipe) the memory the game handed to the GPU doesn't change. INFAMOUS_PAGE_COPY=0 off.
+std::optional<std::pair<const Buffer*, u64>> BufferCache::CopySmallFromPage(VAddr device_addr,
+                                                                           u64 size) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("INFAMOUS_PAGE_COPY");
+        return !(env && env[0] == '0');
+    }();
+    constexpr u64 page_size = 4_KB;
+    const u64 page = device_addr / page_size;
+    if (!enabled || page_copy_epoch == 0 || (device_addr + size - 1) / page_size != page) {
+        return std::nullopt;
+    }
+    auto& copy = page_copies[page % page_copies.size()];
+    const u64 in_page = device_addr % page_size;
+    if (copy.page == page && copy.epoch == page_copy_epoch &&
+        copy.wraps == stream_buffer.Wraps()) {
+        Common::Perf::Count(Common::Perf::Counter::SmallBuffersPageReused);
+        return std::pair{static_cast<const Buffer*>(&stream_buffer), copy.offset + in_page};
+    }
+    const auto [data, offset] = stream_buffer.Map(page_size, instance.UniformMinAlignment());
+    if (!data) {
+        return std::nullopt;
+    }
+    memory->CopySparseMemory(page * page_size, data, page_size);
+    stream_buffer.Commit();
+    copy = {page, page_copy_epoch, stream_buffer.Wraps(), offset};
+    Common::Perf::Count(Common::Perf::Counter::SmallBuffersRewritten);
+    return std::pair{static_cast<const Buffer*>(&stream_buffer), offset + in_page};
+}
 } // namespace Render

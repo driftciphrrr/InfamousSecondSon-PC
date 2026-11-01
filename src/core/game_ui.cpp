@@ -121,14 +121,52 @@ struct TraceRing {
 };
 static_assert(offsetof(TraceRing, frame_number) == 32 && offsetof(TraceRing, records) == 64);
 TraceRing* g_trace = nullptr;
+/// INFAMOUS_UI_TRACE=1 records script steps (diagnostic); the Options redirect needs no trace.
+bool g_trace_enabled = false;
 bool g_code_dumped = false;
 u32 g_trace_chunks = 0;
 std::mutex g_trace_mutex; ///< Writing the files.
 
+// --- PC rows in the game's own Options page ---
+// The page's rows are made by one script function (the Options builder, docs/RE_UI.md): a run of
+// "push label [, values]; load row helper; call" sequences. The cave below knows the builder's
+// first 40 bytes and, when the VM enters it, continues in a copy of it instead (it only moves the
+// VM's pc: the entry instruction reads the same bytes there). The copy is the builder with our
+// rows put in after its last row, where no jump crosses, so nothing else in it moves. The pause
+// page's own function is known too: it runs when Escape opens the menu, and the builder is found
+// after it in the same loaded script, so the copy is ready before Options first opens.
+struct ScriptHooks {
+    u64 pause_pc;     ///< +0: the pause page function, last entered
+    u64 builder_pc;   ///< +8: the Options builder, last entered
+    u64 redirect_for; ///< +16: the builder our copy was made from
+    u64 redirect_to;  ///< +24: the copy
+    u64 redirects;    ///< +32: builds that ran our copy
+};
+ScriptHooks* g_hooks = nullptr;
+
+/// The pause page's first 40 bytes (world_seaport.xpps 0x4300c8, world_village 0x7bb40,
+/// core_common 0x6ac5c8: the same in all).
+constexpr u64 PauseSig[5] = {0x0000000000100008ull, 0x0000004000000000ull, 0x0000082100000000ull,
+                             0x00001a0d0004039eull, 0x0000081b20940078ull};
+/// The Options builder's first 40 bytes (world_seaport 0x461364, world_village 0x8932c,
+/// core_common 0x81c2d4).
+constexpr u64 BuilderSig[5] = {0x0000000000000008ull, 0x0000000000000000ull, 0x0000000000000028ull,
+                               0x0000041e00000421ull, 0x0000000000000000ull};
+/// The open-world copy of the builder (CUSA00223 / CUSA00004 world packs, 2026-11-01 trace).
+constexpr u64 BuilderSize = 0xc40;
+constexpr u64 InsertAt = 0x9e8;          ///< after the last row's call and pop
+constexpr u64 VideoHeaderAt = 0x8b8;     ///< "VIDEO" header: push, reserve, load 0x220, call, pop
+constexpr u64 VideoHeaderSize = 0x28;
+constexpr u64 SubtitlesRowAt = 0x760;    ///< "Subtitles": push label, push values, load 0x250, ...
+constexpr u64 SubtitlesRowSize = 0x38;
+constexpr u64 CatVideoHash = 0xbf89e48f87cbcd39ull;  ///< u_options_cat_video
+constexpr u64 SubtitlesHash = 0xb496fa38131ae240ull; ///< u_options_opt_subtitles
+
 class DispatchCave : public Xbyak::CodeGenerator {
 public:
-    DispatchCave(u8* code, size_t size, TraceRing* ring) : Xbyak::CodeGenerator(size, code) {
-        Xbyak::Label done, have_vm, set_full, no_slots;
+    DispatchCave(u8* code, size_t size, TraceRing* ring, ScriptHooks* hooks)
+        : Xbyak::CodeGenerator(size, code) {
+        Xbyak::Label done, have_vm, set_full, no_slots, not_entry, check_builder;
         // rax = opcode, rdi = switch table, r12 = instruction, r15 = VM; rcx is free.
         lea(rsp, ptr[rsp - 128]); // past any red zone
         pushfq();
@@ -136,6 +174,39 @@ public:
         push(rdx);
         push(rsi);
         push(r11);
+        // Function entries (op 8): the pause page and the Options builder.
+        cmp(eax, 8);
+        jne(not_entry, T_NEAR);
+        mov(rsi, reinterpret_cast<u64>(hooks));
+        mov(rdx, qword[r12]);
+        mov(rcx, BuilderSig[0]);
+        cmp(rdx, rcx);
+        je(check_builder, T_NEAR);
+        mov(rcx, PauseSig[0]);
+        cmp(rdx, rcx);
+        jne(not_entry, T_NEAR);
+        for (int k = 1; k < 5; ++k) {
+            mov(rcx, PauseSig[k]);
+            cmp(qword[r12 + 8 * k], rcx);
+            jne(not_entry, T_NEAR);
+        }
+        mov(qword[rsi + 0], r12);
+        jmp(not_entry, T_NEAR);
+        L(check_builder);
+        for (int k = 1; k < 5; ++k) {
+            mov(rcx, BuilderSig[k]);
+            cmp(qword[r12 + 8 * k], rcx);
+            jne(not_entry, T_NEAR);
+        }
+        mov(qword[rsi + 8], r12);
+        cmp(r12, qword[rsi + 16]);
+        jne(not_entry, T_NEAR);
+        // Continue in our copy: the entry instruction reads its operands at the VM's pc.
+        mov(rdx, qword[rsi + 24]);
+        add(rdx, 4);
+        mov(qword[r15 + 0x20], rdx);
+        inc(qword[rsi + 32]);
+        L(not_entry);
         mov(r11, reinterpret_cast<u64>(ring));
         cmp(byte[r11 + 24], 0);
         jne(done, T_NEAR);
@@ -212,15 +283,21 @@ void InstallTracer(VAddr eboot_base) {
         LOG_INFO(Core, "Game UI: script dispatch not the expected code - no trace");
         return;
     }
-    auto* ring = static_cast<TraceRing*>(
-        VirtualAlloc(nullptr, sizeof(TraceRing), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    u8* const cave = AllocateTrampolineSpace(site, 512);
-    if (!ring || !cave) {
-        LOG_WARNING(Core, "Game UI: no memory for the script trace");
+    if (const char* v = std::getenv("INFAMOUS_UI_TRACE"); v && v[0] == '1') {
+        g_trace_enabled = true;
+    }
+    auto* ring = static_cast<TraceRing*>(VirtualAlloc(
+        nullptr, g_trace_enabled ? sizeof(TraceRing) : offsetof(TraceRing, records),
+        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    auto* hooks = static_cast<ScriptHooks*>(
+        VirtualAlloc(nullptr, sizeof(ScriptHooks), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    u8* const cave = AllocateTrampolineSpace(site, 1024);
+    if (!ring || !hooks || !cave) {
+        LOG_WARNING(Core, "Game UI: no memory for the script hooks");
         return;
     }
     try {
-        DispatchCave gen(cave, 512, ring);
+        DispatchCave gen(cave, 1024, ring, hooks);
     } catch (const Xbyak::Error& e) {
         LOG_WARNING(Core, "Game UI: trace cave failed ({})", static_cast<int>(e));
         return;
@@ -241,8 +318,9 @@ void InstallTracer(VAddr eboot_base) {
     VirtualProtect(site, sizeof(patch), old_protect, &old_protect);
     FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
     g_trace = ring;
-    LOG_INFO(Core, "Game UI: script trace armed (waits for the Options page); cave at {}",
-             fmt::ptr(cave));
+    g_hooks = hooks;
+    LOG_INFO(Core, "Game UI: script hooks in (Options rows{}); cave at {}",
+             g_trace_enabled ? ", script trace" : "", fmt::ptr(cave));
 }
 
 void WriteLogFile(const std::string& name, const void* data, size_t size) {
@@ -285,6 +363,100 @@ void DrainTrace(bool flush) {
     LOG_INFO(Core, "Game UI: {} script steps written to {}", count, name);
     g_trace->count = 0;
     g_trace->full = 0;
+}
+
+/// The builder at `at` is the open-world one this was made for (its size, its "VIDEO" header and
+/// "Subtitles" row where expected).
+bool BuilderMatches(const u8* at) {
+    const auto qword = [at](u64 off) {
+        u64 v;
+        std::memcpy(&v, at + off, 8);
+        return v;
+    };
+    const auto dword = [at](u64 off) {
+        u32 v;
+        std::memcpy(&v, at + off, 4);
+        return v;
+    };
+    for (int k = 0; k < 5; ++k) {
+        if (qword(8 * k) != BuilderSig[k]) {
+            return false;
+        }
+    }
+    return at[BuilderSize - 4] == 0x26 &&                                  // return
+           at[VideoHeaderAt] == 0x01 && qword(VideoHeaderAt + 8) == CatVideoHash &&
+           at[VideoHeaderAt + 0x14] == 0x07 && dword(VideoHeaderAt + 0x18) == 0x220 &&
+           at[SubtitlesRowAt] == 0x01 && qword(SubtitlesRowAt + 8) == SubtitlesHash &&
+           at[SubtitlesRowAt + 0x24] == 0x07 && dword(SubtitlesRowAt + 0x28) == 0x250;
+}
+
+/// The builder after the pause page in the same loaded script, within 4 MB.
+const u8* FindBuilderAfter(const u8* pause) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (!pause || VirtualQuery(pause, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT) {
+        return nullptr;
+    }
+    const u8* const region_end = static_cast<const u8*>(info.BaseAddress) + info.RegionSize;
+    const u8* const end = std::min(region_end, pause + 0x400000);
+    u8 sig[40];
+    std::memcpy(sig, BuilderSig, sizeof(sig));
+    for (const u8* at = pause; at + BuilderSize <= end; at += 4) {
+        at = std::search(at, end, std::begin(sig), std::end(sig));
+        if (at + BuilderSize > end) {
+            break;
+        }
+        if (BuilderMatches(at)) {
+            return at;
+        }
+    }
+    return nullptr;
+}
+
+const u8* g_copy_source = nullptr;
+std::vector<u8> g_copy_snapshot;
+
+/// Game thread, while the pause menu shows: makes the builder's copy with our rows once the
+/// builder is known, and points the cave at it (again if the script was loaded anew).
+void PrepareOptionsCopy() {
+    if (!g_hooks) {
+        return;
+    }
+    const u8* builder = reinterpret_cast<const u8*>(g_hooks->builder_pc);
+    if (!builder || !BuilderMatches(builder)) {
+        builder = FindBuilderAfter(reinterpret_cast<const u8*>(g_hooks->pause_pc));
+    }
+    if (!builder) {
+        return;
+    }
+    if (builder == g_copy_source &&
+        std::memcmp(builder, g_copy_snapshot.data(), BuilderSize) == 0) {
+        return;
+    }
+    // The rows to add: a section header and a row, copied from the page's own (proof of the
+    // way in; our own rows and labels come next).
+    std::vector<u8> rows;
+    rows.insert(rows.end(), builder + VideoHeaderAt, builder + VideoHeaderAt + VideoHeaderSize);
+    rows.insert(rows.end(), builder + SubtitlesRowAt,
+                builder + SubtitlesRowAt + SubtitlesRowSize);
+    // Instruction lengths depend on the address mod 8: the copy keeps the builder's, and the rows
+    // (each from an 8-aligned place, to one) are a multiple of 8 long.
+    const size_t total = BuilderSize + rows.size();
+    auto* buffer = static_cast<u8*>(
+        VirtualAlloc(nullptr, total + 16, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!buffer || rows.size() % 8 != 0) {
+        return;
+    }
+    u8* const copy = buffer + (reinterpret_cast<u64>(builder) & 7);
+    std::memcpy(copy, builder, InsertAt);
+    std::memcpy(copy + InsertAt, rows.data(), rows.size());
+    std::memcpy(copy + InsertAt + rows.size(), builder + InsertAt, BuilderSize - InsertAt);
+    g_copy_source = builder;
+    g_copy_snapshot.assign(builder, builder + BuilderSize);
+    // Old copies stay: a build may still be returning through one.
+    g_hooks->redirect_to = reinterpret_cast<u64>(copy);
+    g_hooks->redirect_for = reinterpret_cast<u64>(builder);
+    LOG_INFO(Core, "Game UI: Options builder at {:#x}: our copy at {} with {} bytes of rows",
+             reinterpret_cast<u64>(builder), fmt::ptr(copy), rows.size());
 }
 
 // Game thread only.
@@ -510,6 +682,7 @@ void PS4_SYSV_ABI MenuUpdate(u8* input) {
         g_seen_actions = action_count;
         g_last_focus = -2;
     }
+    PrepareOptionsCopy();
     const auto actions = ReadActions(menu);
     const bool accepts = Read<s32>(menu, FrozenOff) < 1 && JoystickActive(menu);
 
@@ -625,6 +798,16 @@ void OnFrame(bool menu_visible, u64 frame_number) {
         return;
     }
     g_trace->frame_number = frame_number;
+    if (g_hooks) {
+        static u64 logged_redirects = 0;
+        if (g_hooks->redirects != logged_redirects) {
+            logged_redirects = g_hooks->redirects;
+            LOG_INFO(Core, "Game UI: Options page built from our copy ({} times)", logged_redirects);
+        }
+    }
+    if (!g_trace_enabled) {
+        return;
+    }
     const bool was = g_trace->armed != 0;
     g_trace->armed = menu_visible ? 1 : 0;
     // Written in parts as it goes too, so a crash loses little.

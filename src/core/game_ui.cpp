@@ -22,7 +22,16 @@ using Clock = std::chrono::steady_clock;
 
 // eboot vaddrs (CUSA00004, Ghidra 2026-11-01; docs/RE_UI.md).
 constexpr u64 MenuVtable = 0xcdfc10;
-constexpr u64 UpdateSlot = 0x280;
+/// The game calls the input update through CMenu's input interface (its second base, at
+/// menu + 0x5c8, vtable 0xcdff58): slot 0x10 holds a thunk that takes 0x5c8 off and jumps to the
+/// update. The main vtable's own slot 0x280 is never called (the first build hooked it: no menu
+/// ever showed in the log, 2026-11-01).
+constexpr u64 InputInterfaceOff = 0x5c8;
+constexpr u64 InputSlot = 0xcdff68;
+constexpr u64 InputThunk = 0x27f3b0;
+/// add rdi, -0x5c8; jmp FUN_0027f060
+constexpr u8 InputThunkBytes[12] = {0x48, 0x81, 0xc7, 0x38, 0xfa, 0xff,
+                                    0xff, 0xe9, 0xa4, 0xfc, 0xff, 0xff};
 constexpr u64 UpdateFn = 0x27f060;    ///< CMenu input update
 constexpr u64 SetFocusFn = 0x27e4d0;  ///< FUN_0027e4d0(menu, key)
 constexpr u64 InTransitionFn = 0x27d6b0;
@@ -200,7 +209,8 @@ void DumpMenu(u8* menu, const std::vector<Item>& items, const std::vector<Action
     LOG_INFO(Core, "Game UI:   rects {} as 1080p screen space", plausible ? "fit" : "don't fit");
 }
 
-void PS4_SYSV_ABI MenuUpdate(u8* menu) {
+void PS4_SYSV_ABI MenuUpdate(u8* input) {
+    u8* const menu = input ? input - InputInterfaceOff : nullptr;
     u8* const top = *reinterpret_cast<u8**>(g_base + TopMenuGlobal);
     if (menu == nullptr || menu != top) {
         g_original(menu);
@@ -299,9 +309,11 @@ void Install(VAddr eboot_base, u64 eboot_size) {
         LOG_INFO(Core, "Game UI: off (INFAMOUS_GAME_UI=0)");
         return;
     }
-    auto* const slot = reinterpret_cast<u64*>(eboot_base + MenuVtable + UpdateSlot);
+    auto* const slot = reinterpret_cast<u64*>(eboot_base + InputSlot);
     const bool matches =
-        *slot == eboot_base + UpdateFn &&
+        *slot == eboot_base + InputThunk &&
+        std::memcmp(reinterpret_cast<const void*>(eboot_base + InputThunk), InputThunkBytes,
+                    sizeof(InputThunkBytes)) == 0 &&
         std::memcmp(reinterpret_cast<const void*>(eboot_base + UpdateFn), UpdateStart,
                     sizeof(UpdateStart)) == 0 &&
         std::memcmp(reinterpret_cast<const void*>(eboot_base + SetFocusFn), SetFocusStart,
@@ -325,7 +337,8 @@ void Install(VAddr eboot_base, u64 eboot_size) {
     *slot = reinterpret_cast<u64>(&MenuUpdate);
     VirtualProtect(slot, sizeof(u64), old_protect, &old_protect);
     g_installed.store(true, std::memory_order_release);
-    LOG_INFO(Core, "Game UI: CMenu update hook in (vtable {:#x})", eboot_base + MenuVtable);
+    LOG_INFO(Core, "Game UI: CMenu input hook in (slot {:#x}, vtable {:#x})", eboot_base + InputSlot,
+             eboot_base + MenuVtable);
 }
 
 bool Installed() {

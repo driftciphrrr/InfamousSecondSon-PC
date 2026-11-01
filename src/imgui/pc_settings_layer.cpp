@@ -33,6 +33,7 @@
 #include "imgui_internal.h"
 #include "input/input_handler.h"
 #include "render/game_menu.h"
+#include "render/menu_probe.h"
 #include "render/vulkan/vk_dlss.h"
 #include "render/vulkan/vk_presenter.h"
 
@@ -49,7 +50,6 @@ constexpr ImU32 Ember = IM_COL32(255, 112, 40, 255);
 constexpr ImU32 White = IM_COL32(240, 240, 244, 255);
 constexpr ImU32 Grey = IM_COL32(150, 152, 160, 255);
 constexpr ImU32 Ink = IM_COL32(14, 14, 18, 255);
-constexpr ImU32 BarFill = IM_COL32(12, 12, 12, 225);
 constexpr float BarTop = 988.0f; ///< The bottom prompt bar ("Spc Details", "[G] Options ...").
 constexpr float BarBottom = 1046.0f;
 constexpr float BarRightEdge = 1530.0f; ///< Just left of the "[G] Options and Saves" box.
@@ -541,33 +541,37 @@ Frame GameFrame(const ImGuiViewport* viewport) {
                           viewport->Pos.y + (viewport->Size.y - 1080.0f * scale) * 0.5f}};
 }
 
-/// A box of the game's bottom prompt bar with its text; returns whether it was clicked. The PC
-/// settings prompt (`accent`) gets a gold edge that breathes, so it is found at a glance.
-bool PromptBox(ImDrawList* list, const Frame& f, float right, const char* text, bool left_aligned,
-               bool accent = false, bool* out_hovered = nullptr) {
+/// The "[P] PC Settings" prompt as one of the game's own prompt boxes ("[E] Back"): its dark box
+/// and plain grey text, on the row of the game's boxes and just left of them. Returns whether it
+/// was clicked.
+bool GamePrompt(ImDrawList* list, const Frame& f, bool* out_hovered) {
+    using Probe = Render::MenuProbe::Zone;
+    // The Options page has "[E] Back" on a row of its own; the pause screen's bottom bar ends in
+    // "[G] Options and Saves".
+    float right = BarRightEdge, top = BarTop, bottom = BarBottom;
+    if (const auto layout = Render::MenuProbe::Latest()) {
+        for (const Probe zone : {Probe::Back, Probe::OptionsAndSaves}) {
+            if (layout->zones[static_cast<int>(zone)]) {
+                const auto& r = Render::MenuProbe::ZoneRects[static_cast<int>(zone)];
+                right = static_cast<float>(r.x0) - 10.0f;
+                top = static_cast<float>(r.y0);
+                bottom = static_cast<float>(r.y1);
+                break;
+            }
+        }
+    }
+    constexpr const char* Text = "[P] PC Settings";
     ImFont* font = ImGui::Core::GetGameMenuFont();
     const float size = 27.0f * f.scale;
-    const ImVec2 text_size = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
-    const float pad = 26.0f * f.scale;
-    const ImVec2 min = left_aligned ? f(right, BarTop)
-                                    : ImVec2{f(right, BarTop).x - text_size.x - 2 * pad,
-                                             f(right, BarTop).y};
-    const ImVec2 max = left_aligned ? ImVec2{min.x + text_size.x + 2 * pad, f(0, BarBottom).y}
-                                    : f(right, BarBottom);
+    const ImVec2 text_size = font->CalcTextSizeA(size, FLT_MAX, 0.0f, Text);
+    const float pad = 22.0f * f.scale;
+    const ImVec2 max = f(right, bottom);
+    const ImVec2 min{max.x - text_size.x - 2 * pad, f(0, top).y};
     const bool hovered = ImGui::IsMouseHoveringRect(min, max, false);
-    list->AddRectFilled(min, max, BarFill);
-    if (accent) {
-        const float breathe = 0.55f + 0.45f * std::sin(static_cast<float>(ImGui::GetTime()) * 3.0f);
-        list->AddRectFilledMultiColor(min, max, GameStyle::WithAlpha(Gold, 0.0f),
-                                      GameStyle::WithAlpha(Gold, 0.0f),
-                                      GameStyle::WithAlpha(Gold, 0.22f * breathe),
-                                      GameStyle::WithAlpha(Gold, 0.22f * breathe));
-        list->AddRectFilled({min.x, max.y - 3.0f * f.scale}, max,
-                            GameStyle::WithAlpha(Gold, hovered ? 1.0f : 0.5f + 0.5f * breathe));
-    }
-    list->AddText(font, size,
-                  ImVec2{min.x + pad, min.y + (max.y - min.y - text_size.y) * 0.5f},
-                  hovered ? Gold : GameStyle::White, text);
+    // Measured on the game's "[E] Back" box (user screenshot 2026-11-01).
+    list->AddRectFilled(min, max, IM_COL32(22, 17, 20, 222));
+    list->AddText(font, size, ImVec2{min.x + pad, min.y + (max.y - min.y - text_size.y) * 0.5f},
+                  hovered ? IM_COL32(236, 236, 236, 255) : IM_COL32(166, 166, 166, 255), Text);
     if (out_hovered) {
         *out_hovered = hovered;
     }
@@ -1120,8 +1124,7 @@ public:
             }
             const Frame f = GameFrame(viewport);
             bool hovered = false;
-            if (PromptBox(ImGui::GetForegroundDrawList(viewport), f, BarRightEdge,
-                          "[P] PC Settings", false, true, &hovered) ||
+            if (GamePrompt(ImGui::GetForegroundDrawList(viewport), f, &hovered) ||
                 ImGui::IsKeyPressed(ImGuiKey_P, false)) {
                 Open();
                 hovered = false;

@@ -228,8 +228,9 @@ public:
 
 private:
     /// The game's own menu object (Core::GameUi) under the pointer: hovering an item focuses it
-    /// with the game's own setter, at once, no D-pad taps. Only once this menu's item rects proved
-    /// to be in the 1080p frame: the focused item's rect lies on the gold row the picture shows.
+    /// with the game's own setter, at once, no D-pad taps. The item is found by its rect once this
+    /// menu's rects proved to be in the 1080p frame (the focused item's rect lies on the gold row
+    /// the picture shows), else by counting rows from the gold one.
     /// Returns whether the pointer works the menu this way (else the taps do).
     bool SteerNative(const Probe::Layout& layout, ImVec2 mouse, bool moved) {
         const auto ui = ::Core::GameUi::Latest();
@@ -256,22 +257,60 @@ private:
                          native_calibrated ? "pointer drives the game's focus" : "taps instead");
             }
         }
-        if (!native_calibrated) {
-            return false;
-        }
         int hit = -1;
-        float hit_area = 0.0f;
-        for (int i = 0; i < static_cast<int>(ui->items.size()); ++i) {
-            const auto& it = ui->items[i];
-            if (!it.reachable || mouse.x < it.left - 4.0f || mouse.x > it.right + 4.0f ||
-                mouse.y < it.top - 4.0f || mouse.y > it.bottom + 4.0f) {
-                continue;
+        if (native_calibrated) {
+            float hit_area = 0.0f;
+            for (int i = 0; i < static_cast<int>(ui->items.size()); ++i) {
+                const auto& it = ui->items[i];
+                if (!it.reachable || mouse.x < it.left - 4.0f || mouse.x > it.right + 4.0f ||
+                    mouse.y < it.top - 4.0f || mouse.y > it.bottom + 4.0f) {
+                    continue;
+                }
+                const float area = (it.right - it.left) * (it.bottom - it.top);
+                if (hit < 0 || area < hit_area) {
+                    hit = i;
+                    hit_area = area;
+                }
             }
-            const float area = (it.right - it.left) * (it.bottom - it.top);
-            if (hit < 0 || area < hit_area) {
-                hit = i;
-                hit_area = area;
+        } else {
+            // The rects aren't in the picture's frame: the picture's rows are the menu's reachable
+            // items in top-to-bottom order, so the row under the pointer is as many items from the
+            // focused one as it is rows from the gold row (scrolled lists too).
+            if (layout.selected < 0 || focused == ui->items.end() || !focused->reachable ||
+                mouse.x < 380.0f || mouse.x > 1005.0f) {
+                return false;
             }
+            if (!Settled(layout)) {
+                // The picture doesn't show the last focus change yet: counting from its gold
+                // row would aim off by that change.
+                g_follow.store(false);
+                return true;
+            }
+            const int row = ItemAt(layout, mouse.y);
+            if (row < 0) {
+                g_follow.store(false);
+                g_over_item.store(false);
+                g_over_selected.store(false);
+                return true;
+            }
+            std::vector<int> order;
+            for (int i = 0; i < static_cast<int>(ui->items.size()); ++i) {
+                if (ui->items[i].reachable) {
+                    order.push_back(i);
+                }
+            }
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                return ui->items[a].top < ui->items[b].top;
+            });
+            const int at = static_cast<int>(
+                std::find(order.begin(), order.end(),
+                          static_cast<int>(focused - ui->items.begin())) -
+                order.begin());
+            const int want = at + (row - layout.selected);
+            if (want < 0 || want >= static_cast<int>(order.size())) {
+                return false;
+            }
+            hit = order[want];
         }
         g_follow.store(false);
         if (hit < 0) {
@@ -282,8 +321,18 @@ private:
         const auto& item = ui->items[hit];
         g_over_item.store(true);
         g_over_selected.store(item.focused);
-        if (!item.focused && moved) {
+        // Asked for when the pointer moves onto it, and again until the focus is there (the keys
+        // can still move the focus away from a pointer that stands still).
+        if (moved) {
+            native_want = item.key;
+        }
+        if (item.focused) {
+            native_want = -1;
+        } else if (native_want == item.key) {
             ::Core::GameUi::RequestFocus(ui->menu, ui->generation, item.key);
+            // Until the picture shows it: a game frame or two, then the copy back.
+            const auto done = Clock::now() + std::chrono::milliseconds{60} + Settle;
+            g_settled_at.store(std::max(g_settled_at.load(), done.time_since_epoch().count()));
         }
         // A click on a value of a row that wasn't focused yet: its step once the focus is there.
         if (item.focused) {
@@ -474,6 +523,7 @@ private:
     u64 native_menu = 0;
     u32 native_generation = 0;
     bool native_calibrated = false;
+    s64 native_want = -1;
     u32 native_logged = 0;
     float card_alpha = 0.0f;
     u32 logged = 0;

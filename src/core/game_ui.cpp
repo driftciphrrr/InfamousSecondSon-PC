@@ -158,6 +158,12 @@ constexpr u64 BuilderSig[5] = {0x0000000000000008ull, 0x0000000000000000ull, 0x0
 /// The open-world copy of the builder (CUSA00223 / CUSA00004 world packs, 2026-11-01 trace).
 constexpr u64 BuilderSize = 0xc40;
 constexpr u64 InsertAt = 0x9e8;          ///< after the last row's call and pop
+/// The page's own rows ("Saved Data" header .. the last VIDEO row): replaced by ours on the PC
+/// Settings page (no jump crosses either end, nothing in it is kept for later). It starts 4 bytes
+/// off an 8-byte boundary, so ours start with a 4-byte no-op.
+constexpr u64 RowsFrom = 0x40c;
+constexpr u64 OptionsTitleHash = 0x43dd7d1c26072f41ull; ///< u_options_title
+constexpr u64 OptionsMenuName = 0xafd29c6e627df6f4ull;  ///< the Options page's CMenu
 constexpr u64 VideoHeaderAt = 0x8b8;     ///< "VIDEO" header: push, reserve, load 0x220, call, pop
 constexpr u64 VideoHeaderSize = 0x28;
 constexpr u64 SubtitlesRowAt = 0x760;    ///< "Subtitles": push label, push values, load 0x250, ...
@@ -521,6 +527,17 @@ const u8* FindBuilderAfter(const u8* pause) {
 
 const u8* g_copy_source = nullptr;
 std::vector<u8> g_copy_snapshot;
+/// The PC Settings page: the game's Options page built by our copy (its rows ours only). Asked
+/// for from the pause screen; ends when the Options page closes.
+std::atomic<bool> g_pc_mode{false};
+u64 g_pc_builds_at_start = 0;
+bool g_pc_built = false;
+size_t g_title_slot = SIZE_MAX; ///< the text entry for the page's title while in PC mode
+u64 g_pc_copy = 0;
+bool g_pc_seen_page = false;
+/// A text id nothing asks for (the lookup is also called with -1 for "no text").
+constexpr u64 InertId = 1;
+u64 g_pc_builder = 0;
 
 /// Our rows of the Options page: what each value id stands for, and each row's value table
 /// (the order it is shown in starts at the current choice: a row starts at its table's first).
@@ -589,7 +606,7 @@ std::vector<u8> MakePcRows(const u8* builder) {
     const auto& groups = ImGui::PcSettings::GameGroups();
     g_pc_rows.clear();
     g_value_of.clear();
-    std::vector<u8> code;
+    std::vector<u8> code(4, 0); // op 0: no-op
     const auto put = [&](u64 at, u64 size, std::initializer_list<std::pair<u64, u64>> literals) {
         const size_t start = code.size();
         code.insert(code.end(), builder + at, builder + at + size);
@@ -680,25 +697,37 @@ void PrepareOptionsCopy() {
     const std::vector<u8> rows = MakePcRows(builder);
     // Instruction lengths depend on the address mod 8: the copy keeps the builder's, and the rows
     // (each from an 8-aligned place, to one) are a multiple of 8 long.
-    if (rows.empty() || rows.size() % 8 != 0) {
+    if (rows.empty()) {
         return;
     }
-    const size_t total = BuilderSize + rows.size();
+    // The page's rows out, ours in: the rest keeps its place mod 8 (both 4 mod 8 long).
+    const size_t total = BuilderSize - (InsertAt - RowsFrom) + rows.size();
+    if (rows.size() % 8 != (InsertAt - RowsFrom) % 8) {
+        return;
+    }
     auto* buffer = static_cast<u8*>(
         VirtualAlloc(nullptr, total + 16, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!buffer) {
         return;
     }
     u8* const copy = buffer + (reinterpret_cast<u64>(builder) & 7);
-    std::memcpy(copy, builder, InsertAt);
-    std::memcpy(copy + InsertAt, rows.data(), rows.size());
-    std::memcpy(copy + InsertAt + rows.size(), builder + InsertAt, BuilderSize - InsertAt);
+    std::memcpy(copy, builder, RowsFrom);
+    std::memcpy(copy + RowsFrom, rows.data(), rows.size());
+    std::memcpy(copy + RowsFrom + rows.size(), builder + InsertAt, BuilderSize - InsertAt);
     g_copy_source = builder;
     g_copy_snapshot.assign(builder, builder + BuilderSize);
-    // Old copies stay: a build may still be returning through one.
-    g_hooks->redirect_to = reinterpret_cast<u64>(copy);
-    g_hooks->redirect_for = reinterpret_cast<u64>(builder);
-    LOG_INFO(Core, "Game UI: Options builder at {:#x}: our copy at {} with {} PC rows ({} bytes)",
+    if (g_title_slot == SIZE_MAX && g_texts && g_texts->count < MaxTexts) {
+        AddText(InertId, "PC SETTINGS"); // its id is the Options title's while in PC mode
+        g_title_slot = g_texts->count - 1;
+    }
+    // Old copies stay: a build may still be returning through one. The cave only goes to it
+    // in PC mode.
+    g_pc_copy = reinterpret_cast<u64>(copy);
+    g_pc_builder = reinterpret_cast<u64>(builder);
+    g_hooks->redirect_to = g_pc_copy;
+    g_hooks->redirect_for = g_pc_mode ? g_pc_builder : 0;
+    LOG_INFO(Core, "Game UI: Options builder at {:#x}: PC Settings copy at {} with {} rows "
+                   "({} bytes)",
              reinterpret_cast<u64>(builder), fmt::ptr(copy), g_pc_rows.size(), rows.size());
 }
 
@@ -927,6 +956,24 @@ void PS4_SYSV_ABI MenuUpdate(u8* input) {
     }
     PrepareOptionsCopy();
     HandleValueTexts();
+    if (g_pc_mode && g_hooks) {
+        if (g_hooks->redirects != g_pc_builds_at_start) {
+            g_pc_built = true;
+        }
+        const bool on_page = NameOf(menu) == OptionsMenuName;
+        g_pc_seen_page = g_pc_seen_page || (g_pc_built && on_page);
+        // Built, shown, and the Options page has gone (back to the pause screen): PC mode ends.
+        if (g_pc_seen_page && !on_page) {
+            g_pc_mode = false;
+            g_pc_built = false;
+            g_pc_seen_page = false;
+            g_hooks->redirect_for = 0;
+            if (g_title_slot != SIZE_MAX) {
+                g_texts->entries[g_title_slot].hash = InertId;
+            }
+            LOG_INFO(Core, "Game UI: PC Settings page closed");
+        }
+    }
     const auto actions = ReadActions(menu);
     const bool accepts = Read<s32>(menu, FrozenOff) < 1 && JoystickActive(menu);
 
@@ -1065,8 +1112,23 @@ void OnMenuKey(const char* key, u64 frame_number) {
     }
 }
 
+void RequestPcPage() {
+    if (!g_hooks || g_pc_copy == 0) {
+        return;
+    }
+    g_pc_builds_at_start = g_hooks->redirects;
+    g_pc_built = false;
+    g_pc_seen_page = false;
+    if (g_title_slot != SIZE_MAX) {
+        g_texts->entries[g_title_slot].hash = OptionsTitleHash;
+    }
+    g_hooks->redirect_for = g_pc_builder;
+    g_pc_mode = true;
+    LOG_INFO(Core, "Game UI: PC Settings page asked for");
+}
+
 bool OptionsRowsReady() {
-    return g_hooks && g_hooks->redirect_to != 0 && g_texts != nullptr;
+    return g_hooks && g_pc_copy != 0 && g_texts != nullptr;
 }
 
 bool Installed() {

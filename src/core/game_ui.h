@@ -45,8 +45,12 @@ struct Snapshot {
 /// The latest snapshot, if the hook saw a top menu in the last quarter second.
 std::optional<Snapshot> Latest();
 
-/// The game's Options page gets our rows (its builder was found and copied with them).
+/// The PC Settings page is ready: the game's Options page built with our rows only (its builder
+/// was found and copied).
 bool OptionsRowsReady();
+
+/// The next Options page the game builds is the PC Settings page (until it closes).
+void RequestPcPage();
 
 /// Every frame (overlay thread): arms the script trace while the pause menu shows and writes it
 /// when the menu closes (diagnostic, ui_trace_N.bin in the log folder).

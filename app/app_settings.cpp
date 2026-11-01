@@ -593,6 +593,11 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
                         it->second);
         }
     }
+    // ui_trace = true records the game's menu scripts while the pause menu shows (diagnostic:
+    // log/ui_trace_N.bin, docs/RE_UI.md). It costs frames in script-heavy scenes.
+    if (const auto it = values.find("ui_trace"); it != values.end() && Lower(it->second) == "true") {
+        _putenv_s("INFAMOUS_UI_TRACE", "1");
+    }
     // mouse_aim = false makes the mouse tilt the right stick again instead of turning the camera
     // 1:1; mouse_aim_sensitivity is how far it turns, in degrees per 100 pixels (5.12 default).
     if (const auto it = values.find("mouse_aim_sensitivity"); it != values.end()) {

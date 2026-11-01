@@ -28,6 +28,8 @@
 #include "core/devtools/layer.h"
 #include "core/emulator_settings.h"
 #include "core/game_ui.h"
+#include "core/libraries/pad/pad.h"
+#include "imgui/game_menu_mouse.h"
 #include "imgui/game_style.h"
 #include "imgui/imgui_layer.h"
 #include "imgui/renderer/imgui_core.h"
@@ -1121,12 +1123,17 @@ public:
         if (!g_open.load(std::memory_order_relaxed)) {
             // Only on the game's Options page (its list rows and "[E] Back" show), where the
             // game's own settings are.
+            // With the game's own PC Settings page: the prompt is on the pause screen, by
+            // "[G] Options and Saves", and opens the game's Options page in PC mode. Without it:
+            // this overlay, from the Options page.
+            using Zone = Render::MenuProbe::Zone;
             const auto layout = Render::MenuProbe::Latest();
-            const bool options_page =
-                layout && layout->items.size() >= 4 &&
-                layout->zones[static_cast<int>(Render::MenuProbe::Zone::Back)];
-            if (!Render::GameMenu::Visible() || !options_page ||
-                ::Core::GameUi::OptionsRowsReady()) {
+            const bool native = ::Core::GameUi::OptionsRowsReady();
+            const bool options_page = layout && layout->items.size() >= 4 &&
+                                      layout->zones[static_cast<int>(Zone::Back)];
+            const bool pause_screen =
+                layout && layout->zones[static_cast<int>(Zone::OptionsAndSaves)] && !options_page;
+            if (!Render::GameMenu::Visible() || !(native ? pause_screen : options_page)) {
                 g_prompt_hovered.store(false, std::memory_order_relaxed);
                 return;
             }
@@ -1134,7 +1141,13 @@ public:
             bool hovered = false;
             if (GamePrompt(ImGui::GetForegroundDrawList(viewport), f, &hovered) ||
                 ImGui::IsKeyPressed(ImGuiKey_P, false)) {
-                Open();
+                if (native) {
+                    ::Core::GameUi::RequestPcPage();
+                    ImGui::GameMenuMouse::Tap(static_cast<u32>(
+                        Libraries::Pad::OrbisPadButtonDataOffset::Triangle));
+                } else {
+                    Open();
+                }
                 hovered = false;
             }
             g_prompt_hovered.store(hovered, std::memory_order_relaxed);

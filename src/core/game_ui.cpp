@@ -6,10 +6,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_set>
 #include <utility>
 
 #include <windows.h>
+
+#include <fmt/format.h>
 
 #include "common/logging/log.h"
 #include "core/game_ui.h"
@@ -34,7 +37,6 @@ constexpr u8 InputThunkBytes[12] = {0x48, 0x81, 0xc7, 0x38, 0xfa, 0xff,
                                     0xff, 0xe9, 0xa4, 0xfc, 0xff, 0xff};
 constexpr u64 UpdateFn = 0x27f060;    ///< CMenu input update
 constexpr u64 SetFocusFn = 0x27e4d0;  ///< FUN_0027e4d0(menu, key)
-constexpr u64 InTransitionFn = 0x27d6b0;
 constexpr u64 TopMenuGlobal = 0x1d1f800;
 /// lea r15, [rip + TopMenuGlobal] in the menu push (FUN_0027d890 + 0x3b).
 constexpr u64 TopMenuLeaAt = 0x27d8cb;
@@ -73,7 +75,6 @@ std::atomic<bool> g_installed{false};
 VAddr g_base = 0;
 UpdateFnT g_original = nullptr;
 SetFocusFnT g_set_focus = nullptr;
-BoolFnT g_in_transition = nullptr;
 
 std::mutex g_mutex; ///< Guards the two below.
 Snapshot g_snapshot;
@@ -92,6 +93,11 @@ u32 g_generation = 0;
 s64 g_last_focus = -2;
 u32 g_dumps = 0;
 u32 g_focus_lines = 0;
+/// The focused item's bytes last frame, to log what a value change writes (its value index).
+u64 g_diff_item = 0;
+std::vector<u8> g_diff_bytes;
+u32 g_diff_lines = 0;
+constexpr size_t DiffBytes = 0x600;
 
 template <typename T>
 T Read(const u8* p, u32 off) {
@@ -169,37 +175,68 @@ bool JoystickActive(u8* menu) {
     return reinterpret_cast<BoolFnT>(Read<u64>(vtable, 0x60))(joy) != 0;
 }
 
+/// Readable bytes at `p`, up to `want` (stops at the end of its committed region).
+size_t Readable(const u8* p, size_t want) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(p, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT ||
+        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        return 0;
+    }
+    const auto end = static_cast<const u8*>(info.BaseAddress) + info.RegionSize;
+    return std::min(want, static_cast<size_t>(end - p));
+}
+
+u64 VtableOf(const u8* obj) {
+    const u64 vtable = Read<u64>(obj, 0);
+    return vtable >= g_base ? vtable - g_base : vtable;
+}
+
+std::string Hex(const u8* p, size_t n) {
+    std::string out;
+    out.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        out += fmt::format("{:02x}", p[i]);
+    }
+    return out;
+}
+
+/// Everything about a menu, to map it offline (docs/RE_UI.md): no guest calls here.
 void DumpMenu(u8* menu, const std::vector<Item>& items, const std::vector<Action>& actions) {
     if (g_dumps >= 80) {
         return;
     }
     ++g_dumps;
-    LOG_INFO(Core, "Game UI: menu {:#x} gen {} name {:016x} pause_menu {} joyid {} items {} "
-                   "actions {} focus {:#x}",
-             reinterpret_cast<u64>(menu) - g_base, g_generation, NameOf(menu),
+    LOG_INFO(Core, "Game UI: menu {:#x} gen {} name {:016x} vt {:#x} pause_menu {} joyid {} "
+                   "items {} actions {} focus {:#x}",
+             reinterpret_cast<u64>(menu) - g_base, g_generation, NameOf(menu), VtableOf(menu),
              Read<u8>(menu, PauseMenuOff), Read<s32>(menu, JoyIdOff), items.size(), actions.size(),
              Read<s64>(menu, FocusOff));
     const u8* arr = Read<const u8*>(menu, ItemsOff);
     bool plausible = items.size() >= 2;
     for (size_t i = 0; i < items.size(); ++i) {
-        u8* item = Read<u8*>(arr, static_cast<u32>(i * 16 + 8));
+        const u8* item = Read<const u8*>(arr, static_cast<u32>(i * 16 + 8));
         const auto& it = items[i];
         plausible = plausible && it.left >= -1.0f && it.right <= 1921.0f && it.top >= -1.0f &&
                     it.bottom <= 1081.0f && it.right > it.left && it.bottom > it.top;
-        LOG_INFO(Core, "Game UI:   item {:#x} name {:016x} kind {:#x} rect ({:.1f} {:.1f} {:.1f} "
-                       "{:.1f}) focus {} reach {}",
-                 it.key, item ? NameOf(item) : 0, item ? KindOf(item) : -1, it.left, it.top,
-                 it.right, it.bottom, item ? Read<u8>(item, HasFocusOff) : 0, it.reachable);
-        u8* parent = item ? Read<u8*>(item, ParentOff) : nullptr;
+        if (!item) {
+            continue;
+        }
+        const u8* data = Read<const u8*>(item, DataOff);
+        LOG_INFO(Core, "Game UI:   item {:#x} name {:016x} vt {:#x} rect ({:.1f} {:.1f} {:.1f} "
+                       "{:.1f}) focus {} reach {} data {}",
+                 it.key, NameOf(item), VtableOf(item), it.left, it.top, it.right, it.bottom,
+                 Read<u8>(item, HasFocusOff), it.reachable,
+                 data ? Hex(data, Readable(data, 0x60)) : std::string{"-"});
+        const u8* parent = Read<const u8*>(item, ParentOff);
         for (int depth = 0; depth < 4 && parent && i < 3; ++depth) {
-            LOG_INFO(Core, "Game UI:     parent {} name {:016x} kind {:#x} rect ({:.1f} {:.1f} "
+            LOG_INFO(Core, "Game UI:     parent {} name {:016x} vt {:#x} rect ({:.1f} {:.1f} "
                            "{:.1f} {:.1f}) m0 ({:.3f} {:.3f} {:.3f} {:.3f})",
-                     depth, NameOf(parent), KindOf(parent), Read<float>(parent, RectOff),
+                     depth, NameOf(parent), VtableOf(parent), Read<float>(parent, RectOff),
                      Read<float>(parent, RectOff + 4), Read<float>(parent, RectOff + 8),
                      Read<float>(parent, RectOff + 12), Read<float>(parent, MatrixOff),
                      Read<float>(parent, MatrixOff + 4), Read<float>(parent, MatrixOff + 8),
                      Read<float>(parent, MatrixOff + 12));
-            parent = Read<u8*>(parent, ParentOff);
+            parent = Read<const u8*>(parent, ParentOff);
         }
     }
     for (const auto& a : actions) {
@@ -207,6 +244,42 @@ void DumpMenu(u8* menu, const std::vector<Item>& items, const std::vector<Action
                  a.from, a.to);
     }
     LOG_INFO(Core, "Game UI:   rects {} as 1080p screen space", plausible ? "fit" : "don't fit");
+}
+
+/// Logs the dwords of the focused item that change while it stays focused (a value change on an
+/// Options row: Left / Right), to find where a row keeps its value.
+void DiffFocused(const u8* menu, s64 focus) {
+    if (g_diff_lines >= 400) {
+        return;
+    }
+    const u8* arr = Read<const u8*>(menu, ItemsOff);
+    const s32 count = Read<s32>(menu, ItemCountOff);
+    const u8* item = nullptr;
+    for (s32 i = 0; i < count; ++i) {
+        if (Read<s64>(arr, i * 16) == focus) {
+            item = Read<const u8*>(arr, i * 16 + 8);
+        }
+    }
+    if (!item) {
+        g_diff_item = 0;
+        return;
+    }
+    const size_t n = Readable(item, DiffBytes) & ~size_t{3};
+    if (reinterpret_cast<u64>(item) != g_diff_item || g_diff_bytes.size() != n) {
+        g_diff_item = reinterpret_cast<u64>(item);
+        g_diff_bytes.assign(item, item + n);
+        return;
+    }
+    for (size_t off = 0; off < n && g_diff_lines < 400; off += 4) {
+        u32 was, now;
+        std::memcpy(&was, g_diff_bytes.data() + off, 4);
+        std::memcpy(&now, item + off, 4);
+        if (was != now) {
+            ++g_diff_lines;
+            LOG_INFO(Core, "Game UI: focused {:#x} +{:#x}: {:#x} -> {:#x}", focus, off, was, now);
+        }
+    }
+    g_diff_bytes.assign(item, item + n);
 }
 
 void PS4_SYSV_ABI MenuUpdate(u8* input) {
@@ -235,8 +308,7 @@ void PS4_SYSV_ABI MenuUpdate(u8* input) {
         g_last_focus = -2;
     }
     const auto actions = ReadActions(menu);
-    const bool accepts = Read<s32>(menu, FrozenOff) < 1 && JoystickActive(menu) &&
-                         g_in_transition(menu) == 0;
+    const bool accepts = Read<s32>(menu, FrozenOff) < 1 && JoystickActive(menu);
 
     // A focus the pointer asked for, if still this menu and reachable by the D-pad.
     Request request;
@@ -276,6 +348,9 @@ void PS4_SYSV_ABI MenuUpdate(u8* input) {
     }
     if (changed) {
         DumpMenu(menu, snap.items, actions);
+    }
+    if (focus == g_last_focus) {
+        DiffFocused(menu, focus);
     }
     if (focus != g_last_focus) {
         if (g_last_focus != -2 && g_focus_lines < 300) {
@@ -328,7 +403,6 @@ void Install(VAddr eboot_base, u64 eboot_size) {
     g_base = eboot_base;
     g_original = reinterpret_cast<UpdateFnT>(eboot_base + UpdateFn);
     g_set_focus = reinterpret_cast<SetFocusFnT>(eboot_base + SetFocusFn);
-    g_in_transition = reinterpret_cast<BoolFnT>(eboot_base + InTransitionFn);
     DWORD old_protect = 0;
     if (!VirtualProtect(slot, sizeof(u64), PAGE_READWRITE, &old_protect)) {
         LOG_WARNING(Core, "Game UI: VirtualProtect failed - off");

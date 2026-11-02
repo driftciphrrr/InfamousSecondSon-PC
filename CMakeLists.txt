@@ -738,8 +738,7 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/file_sys/backends/host_fs.h
          src/core/file_sys/backends/zarchive_fs.cpp
          src/core/file_sys/backends/zarchive_fs.h
-         src/core/ipc/ipc.cpp
-         src/core/ipc/ipc.h
+
          src/core/loader/dwarf.cpp
          src/core/loader/dwarf.h
          src/core/loader/elf.cpp

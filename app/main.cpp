@@ -27,7 +27,7 @@
 #include "core/debugger.h"
 #include "core/emulator_settings.h"
 #include "core/file_sys/fs.h"
-#include "core/ipc/ipc.h"
+
 #include "core/user_settings.h"
 #include "emulator.h"
 
@@ -102,7 +102,7 @@ int main(int argc, char* argv[]) {
     Common::Log::Setup("startup.log");
     LOG_INFO(Debug, "Run: {}", fmt::join(std::span(argv, argc), " "));
 
-    IPC::Instance().Init();
+
     KeyManager::GetInstance()->LoadFromFile();
     EmulatorSettings.Load();
     UserSettings.Load();

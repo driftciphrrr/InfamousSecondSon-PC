@@ -323,12 +323,7 @@ private:
     Render::Vk::Rasterizer* rasterizer{};
     Libraries::VideoOut::VideoOutPort* vo_port{};
     const bool guest_markers_enabled;
-    /// INFAMOUS_EARLY_IDLE=1: the guest hears the GPU is idle once its draws are handed to the
-    /// draw recording thread, not once they are made (Process).
-    const bool early_idle = [] {
-        const char* v = std::getenv("INFAMOUS_EARLY_IDLE");
-        return v && v[0] == '1';
-    }();
+
     std::jthread process_thread{};
     std::atomic<u32> num_submits{};
     std::atomic<u32> num_commands{};

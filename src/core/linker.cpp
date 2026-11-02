@@ -30,7 +30,7 @@
 #include "core/game_ui.h"
 #include "core/mouse_aim.h"
 #include "core/tls.h"
-#include "ipc/ipc.h"
+
 
 
 namespace Core {
@@ -148,9 +148,6 @@ void Linker::Execute(const std::vector<std::string>& args) {
         // With the GPU threads keeping up, the frame rate is this thread's: log where it goes.
         Common::Perf::SampleCurrentThread("game");
 
-        if (auto& ipc = IPC::Instance()) {
-            ipc.WaitForStart();
-        }
 
         // Load libSceLibcInternal, run malloc_init.
         if (has_libcinternal) {

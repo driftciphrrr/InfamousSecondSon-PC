@@ -45,8 +45,6 @@ struct DrainStats {
     std::array<u32, 256> compute{};
     u32 commands{};
     u32 submit_done{};
-    /// Copies back handed to the draw recording thread in order, not waited for.
-    u32 ordered{};
     std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
 
     void Report() {
@@ -83,11 +81,7 @@ struct DrainStats {
         if (!text.empty()) {
             LOG_INFO(Render, "Draw pipe waits over 10 s, by what came next: {}", text);
         }
-        if (ordered != 0) {
-            LOG_INFO(Render, "Draw pipe: {} copies back handed over in order over 10 s, not waited "
-                             "for",
-                     ordered);
-        }
+
         *this = {};
         last_report = now;
     }
@@ -140,29 +134,11 @@ Liverpool::~Liverpool() {
     process_thread.join();
 }
 
-namespace {
-// Copies back for game threads run on the GPU command thread after the draw recording thread ran
-// dry, as other commands do, unless INFAMOUS_ORDERED_READBACK=1 hands them over in order. On by
-// default from 2026-10-21 (with the readback queue), every build since lost the device minutes
-// into play, on an RTX 5060 and a GTX 1650, also with the readback queue off; none before.
-const bool ordered_readback = [] {
-    const char* env = std::getenv("INFAMOUS_ORDERED_READBACK");
-    return env && env[0] == '1';
-}();
-
-void RunOrderedCommand(Render::Vk::Rasterizer&, const u8* data, u32) {
-    Common::UniqueFunction<void>* callback;
-    std::memcpy(&callback, data, sizeof(callback));
-    (*callback)();
-    delete callback;
-}
-} // namespace
 
 void Liverpool::ProcessCommands(bool top_level) {
     // Process incoming commands with high priority
     while (num_commands) {
         Common::UniqueFunction<void> callback{};
-        bool ordered = false;
         {
             std::scoped_lock lk{submit_mutex};
             if (!command_queue.empty()) {
@@ -171,22 +147,10 @@ void Liverpool::ProcessCommands(bool top_level) {
             } else {
                 callback = std::move(ordered_command_queue.front());
                 ordered_command_queue.pop();
-                ordered = true;
             }
             --num_commands;
         }
-        // A copy back for a game thread made in order with the draws handed over before: the
-        // draw recording thread makes it when it gets there, and this thread reads on. Waiting
-        // for that thread to run dry first left it without draws after (its time is the frame
-        // rate's limit), and game threads waited 0.5-1.6 ms for theirs to be taken up anyway.
-        // Not from within a command buffer being read (ServeCommands), where a draw may be half
-        // handed over.
-        if (ordered && top_level && ordered_readback && rasterizer) {
-            auto* heap = new Common::UniqueFunction<void>(std::move(callback));
-            rasterizer->RunInOrder(&RunOrderedCommand, &heap, sizeof(heap));
-            ++drain_stats.ordered;
-            continue;
-        }
+
         // Commands from other threads (flips, copies back) work on the caches and the scheduler.
         // Drained right before each: a command sent between a check up front and the loop ran
         // while the draw recording thread was recording, and its flush handed that thread a
@@ -329,8 +293,7 @@ void Liverpool::Process(std::stop_token stoken) {
                 // The guest hears of submissions being done only when none is left
                 // (WaitGpuIdle, IsGpuIdle), and takes that for leave to reuse the memory their
                 // draws read, so they are made before. Fences and labels drain on their own.
-                if (rasterizer && num_submits == 1 && !early_idle &&
-                    rasterizer->DrainDrawPipe()) {
+                if (rasterizer && num_submits == 1 && rasterizer->DrainDrawPipe()) {
                     ++drain_stats.submit_done;
                 }
                 drain_stats.Report();
@@ -344,11 +307,9 @@ void Liverpool::Process(std::stop_token stoken) {
             }
         }
 
-        // Every draw handed over is made before the guest hears the GPU is idle; with early idle
-        // (INFAMOUS_EARLY_IDLE=1) it hears so once they are all handed over, and its next frame's
-        // submit overlaps the draw recording thread's work on this one. Its labels and fences are
-        // written in order on that thread either way.
-        if (rasterizer && !early_idle) {
+        // Every draw handed over is made before the guest hears the GPU is idle. Its labels and
+        // fences are written in order on the draw recording thread.
+        if (rasterizer) {
             rasterizer->DrainDrawPipe();
         }
         if (submit_done) {
@@ -381,8 +342,7 @@ bool SkippedDmaData(const PM4Header* header) {
 /// earlier draws: register writes, the draws and dispatches it hands over, and packets that
 /// touch neither the caches nor the scheduler. Every other packet first waits for the draw
 /// recording thread to run dry. Adapted from bbport's PipelinedOpcode.
-bool PipelinedOpcode(PM4ItOpcode opcode, const PM4Header* header, bool guest_markers,
-                     bool flip_in_order) {
+bool PipelinedOpcode(PM4ItOpcode opcode, const PM4Header* header, bool guest_markers) {
     switch (opcode) {
     case PM4ItOpcode::Nop: {
         // Flips and guest markers go to the presenter and the scheduler.
@@ -392,8 +352,7 @@ bool PipelinedOpcode(PM4ItOpcode opcode, const PM4Header* header, bool guest_mar
         }
         const auto payload = nop->data_block[0];
         if (payload == PM4CmdNop::PayloadType::PatchedFlip) {
-            // With early idle the flip is made in order on the draw recording thread.
-            return flip_in_order;
+            return false;
         }
         return !guest_markers;
     }
@@ -736,7 +695,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             if (!UnorderedOpcode(opcode)) {
                 ++guest_sync_epoch;
             }
-            if (rasterizer && !PipelinedOpcode(opcode, header, guest_markers_enabled, early_idle) &&
+            if (rasterizer && !PipelinedOpcode(opcode, header, guest_markers_enabled) &&
                 rasterizer->DrainDrawPipe()) {
                 ++drain_stats.graphics[static_cast<u32>(opcode) & 0xFF];
             }
@@ -751,19 +710,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 case PM4CmdNop::PayloadType::PatchedFlip: {
                     // There is no evidence that GPU CP drives flip events by parsing
                     // special NOP packets. For convenience lets assume that it does.
-                    // With early idle the flip (the presenter copying the frame) is made on the
-                    // draw recording thread after the frame's draws, so this thread goes on with
-                    // the next frame instead of waiting for them.
-                    const auto flip = [](Render::Vk::Rasterizer&, const u8*, u32) {
-                        Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
-                    };
-                    if (early_idle && rasterizer) {
-                        const u8 none = 0;
-                        rasterizer->RunInOrder(flip, &none, 1);
-                    } else {
-                        Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
-                    }
+                    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
                     break;
+
                 }
                 case PM4CmdNop::PayloadType::DebugMarkerPush: {
                     if (guest_markers_enabled) {

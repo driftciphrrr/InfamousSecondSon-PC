@@ -82,15 +82,6 @@ public:
         return present_queue != graphics_queue;
     }
 
-    /// A queue of the graphics family for copying memory back to the game, or the graphics
-    /// queue if the family has no third one.
-    vk::Queue GetReadbackQueue() const {
-        return readback_queue;
-    }
-
-    bool HasSeparateReadbackQueue() const {
-        return readback_queue != graphics_queue && readback_queue != present_queue;
-    }
 
     /// Whether command buffers carry markers telling how far the GPU got, for a device lost
     /// (INFAMOUS_GPU_DIAG=1). See Scheduler::Checkpoint.
@@ -539,7 +530,7 @@ private:
     std::string vendor_name;
     VmaAllocator allocator{};
     vk::Queue present_queue;
-    vk::Queue readback_queue;
+
     vk::Queue graphics_queue;
     std::vector<vk::PhysicalDevice> physical_devices;
     std::vector<std::string> available_extensions;

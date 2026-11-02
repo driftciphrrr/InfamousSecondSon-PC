@@ -612,8 +612,9 @@ bool Instance::CreateDevice() {
 
     // A second queue of the family, when there is one, is for presenting: a present that blocks
     // in the driver (as it does every few seconds on laptops whose display hangs off the iGPU)
-    // then holds up only presenting, not the game's GPU work. A third copies memory back to the
-    // game, so a copy waits for the work that wrote it rather than all of the work queued since.
+    // then holds up only presenting, not the game's GPU work. A third is created but unused (it
+    // copied memory back to the game until 11-02), kept so DLSS's queues stay where tested.
+
     static constexpr std::array queue_priorities = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
                                                     1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     const u32 family_queues = family_properties[queue_family_index].queueCount;
@@ -923,9 +924,8 @@ bool Instance::CreateDevice() {
         Dlss::DeviceCreated(*instance, physical_device, *device, dlss_placement);
     }
     present_queue = device->getQueue(queue_family_index, num_queues > 1 ? 1 : 0);
-    readback_queue = device->getQueue(queue_family_index, num_queues > 2 ? 2 : 0);
-    LOG_INFO(Render_Vulkan, "Present queue: {}, readback queue: {}",
-             num_queues > 1 ? "separate" : "shared", num_queues > 2 ? "separate" : "shared");
+    LOG_INFO(Render_Vulkan, "Present queue: {}", num_queues > 1 ? "separate" : "shared");
+
     current_instance = this;
     if (gpu_checkpoints) {
         LOG_INFO(Render_Vulkan, "GPU checkpoints: on (INFAMOUS_GPU_DIAG)");

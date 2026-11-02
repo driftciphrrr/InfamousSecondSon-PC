@@ -855,32 +855,6 @@ void Runtime::FlushBarriers() {
         }
     }
 
-    // INFAMOUS_INPASS_FEEDBACK=1 (off: measured slower, GPU 11.4-14 ms vs 9.2-10.3 a frame at
-    // ~3k draws, 2026-10-25): a draw sampling the colour target it renders into (a feedback
-    // loop, ~116 a frame in city views) waits for the draws before it with a by-region barrier
-    // inside the render pass, instead of ending and starting the pass again. Only for barriers
-    // that keep the feedback loop layout and write nothing else.
-    static const bool in_pass_feedback = [] {
-        const char* env = std::getenv("INFAMOUS_INPASS_FEEDBACK");
-        return env && env[0] == '1';
-    }();
-    if (in_pass_feedback && scheduler.OpenRenderPass() != 0 && !image_barriers.empty() &&
-        std::ranges::all_of(image_barriers, [](const vk::ImageMemoryBarrier2& barrier) {
-            return barrier.oldLayout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT &&
-                   barrier.newLayout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT;
-        }) &&
-        !(memory_barrier.srcStageMask & ~vk::PipelineStageFlags2{vk::PipelineStageFlagBits2::eAllGraphics})) {
-        dep_info.dependencyFlags = vk::DependencyFlagBits::eByRegion;
-        scheduler.Cmd().pipelineBarrier2(dep_info);
-        Common::Perf::Count(Common::Perf::Counter::Barriers);
-        memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
-        memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
-        image_barriers.clear();
-        ++barrier_epoch;
-        other_access_since_barrier = false;
-        return;
-    }
-
     if (scheduler.OpenRenderPass() != 0) {
         // Why render passes end, for the "render passes ended" Perf line.
         using Common::Perf::Counter;

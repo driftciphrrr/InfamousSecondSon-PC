@@ -166,28 +166,7 @@ BufferCache::BufferCache(const Render::Vk::Instance& instance_, Render::Vk::Sche
     bda_pagetable_buffer = std::make_unique<Buffer>(
         instance, 0, bda_pagetable_size, MemoryType::DeviceLocal, "BDA Page Table Buffer");
     runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
-    const char* async_readback = std::getenv("INFAMOUS_ASYNC_READBACK");
-    // Off unless turned on (INFAMOUS_ASYNC_READBACK=1, settings.ini async_readback = true). Memory
-    // last written by command buffers submitted already is copied back on a queue of its own,
-    // after just the last of them: otherwise the copy goes into the command buffer being recorded,
-    // which is submitted early for it, and the game thread waits for all work before. On by
-    // default from 2026-10-21 12:07, every build since lost the device a few minutes into play
-    // (GPU page faults, nvlddmkm TDRs from the first run on); none in the runs before.
-    if (instance.HasSeparateReadbackQueue() && async_readback && async_readback[0] == '1') {
-        readback_queue = std::make_unique<ReadbackQueue>();
-        readback_queue->queue = instance.GetReadbackQueue();
-        readback_queue->pool =
-            device
-                .createCommandPoolUnique({
-                    .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer |
-                             vk::CommandPoolCreateFlagBits::eTransient,
-                    .queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex(),
-                })
-                .value;
-        readback_queue->semaphore = std::make_unique<Render::Vk::Semaphore>(instance);
-    }
-    LOG_INFO(Render, "Copies back to the game: {}",
-             readback_queue ? "on a queue of their own" : "in the game's command buffers");
+
     readback_thread = std::jthread{[this](std::stop_token token) { ReadbackThread(token); }};
     // A lost device's fault addresses named by the arena they fall in (or just past), with the
     // guest address and whether that memory was made resident, to tell what the GPU read.
@@ -539,9 +518,7 @@ std::shared_ptr<BufferCache::Readback> BufferCache::StartReadback(VAddr device_a
         return nullptr;
     }
     ++readback_stats.on_fault;
-    if (!readback->async_tick) {
-        scheduler.Flush();
-    }
+    scheduler.Flush();
     return readback;
 }
 
@@ -562,119 +539,9 @@ std::shared_ptr<BufferCache::Readback> BufferCache::RecordReadback(const Buffer*
         copy.dstOffset += readback->staging.offset;
     }
     readback->tick = scheduler.CurrentTick();
-    // Memory last written by command buffers submitted already is copied on the readback queue,
-    // which waits for just the last of them. Memory the one being recorded writes is copied in
-    // it, after that work.
-    const u64 writer = readback_queue ? LastGpuWriteTick(start, end) : readback->tick;
-    if (writer < readback->tick) {
-        SubmitReadbackCopy(arena, *readback, writer);
-        ++readback_stats.on_queue;
-        readback_stats.writer_age += readback->tick - writer;
-    } else {
-        runtime.CopyBuffer(arena, readback->staging.buffer, readback->copies);
-    }
+    runtime.CopyBuffer(arena, readback->staging.buffer, readback->copies);
     readbacks.push_back(readback);
     return readback;
-}
-
-void BufferCache::NoteGpuWrite(VAddr device_addr, u64 size) {
-    if (!readback_queue || size == 0) {
-        return;
-    }
-    const u64 tick = scheduler.CurrentTick();
-    // Buffers written by every draw or dispatch come again and again in a command buffer.
-    if (device_addr == last_noted_write && size == last_noted_size && tick == last_noted_tick) {
-        return;
-    }
-    last_noted_write = device_addr;
-    last_noted_size = size;
-    last_noted_tick = tick;
-    std::scoped_lock lock{write_ticks_mutex};
-    const u64 last = (device_addr + size - 1) >> WriteTickShift;
-    for (u64 block = device_addr >> WriteTickShift; block <= last; ++block) {
-        write_ticks[block] = tick;
-    }
-}
-
-u64 BufferCache::LastGpuWriteTick(VAddr start, VAddr end) {
-    std::scoped_lock lock{write_ticks_mutex};
-    u64 tick = 0;
-    const u64 last = (end - 1) >> WriteTickShift;
-    for (u64 block = start >> WriteTickShift; block <= last; ++block) {
-        if (const auto it = write_ticks.find(block); it != write_ticks.end()) {
-            tick = std::max(tick, it->second);
-        }
-    }
-    return tick;
-}
-
-void BufferCache::SubmitReadbackCopy(const Buffer* arena, Readback& readback, u64 wait_tick) {
-    auto& rq = *readback_queue;
-    rq.semaphore->Refresh();
-    while (!rq.in_use.empty() && rq.semaphore->IsFree(rq.in_use.front().second)) {
-        rq.free.push_back(rq.in_use.front().first);
-        rq.in_use.pop_front();
-    }
-    const auto device = instance.GetDevice();
-    vk::CommandBuffer cmdbuf;
-    if (!rq.free.empty()) {
-        cmdbuf = rq.free.back();
-        rq.free.pop_back();
-        cmdbuf.reset();
-    } else {
-        cmdbuf = device
-                     .allocateCommandBuffers({
-                         .commandPool = *rq.pool,
-                         .level = vk::CommandBufferLevel::ePrimary,
-                         .commandBufferCount = 1,
-                     })
-                     .value[0];
-    }
-    cmdbuf.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-    cmdbuf.copyBuffer(arena->Handle(), readback.staging.buffer->Handle(), readback.copies);
-    const vk::MemoryBarrier2 to_host = {
-        .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eHost,
-        .dstAccessMask = vk::AccessFlagBits2::eHostRead,
-    };
-    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &to_host});
-    cmdbuf.end();
-
-    // The copy waits for the command buffer that wrote the memory last on the game's queue.
-    const u64 signal_value = rq.semaphore->NextTick();
-    const vk::Semaphore wait_semaphore = scheduler.GetWorkSemaphore()->Handle();
-    const vk::Semaphore signal_semaphore = rq.semaphore->Handle();
-    const vk::PipelineStageFlags wait_stage = vk::PipelineStageFlagBits::eTransfer;
-    const vk::TimelineSemaphoreSubmitInfo timeline = {
-        .waitSemaphoreValueCount = 1,
-        .pWaitSemaphoreValues = &wait_tick,
-        .signalSemaphoreValueCount = 1,
-        .pSignalSemaphoreValues = &signal_value,
-    };
-    const vk::SubmitInfo submit = {
-        .pNext = &timeline,
-        .waitSemaphoreCount = 1,
-        .pWaitSemaphores = &wait_semaphore,
-        .pWaitDstStageMask = &wait_stage,
-        .commandBufferCount = 1,
-        .pCommandBuffers = &cmdbuf,
-        .signalSemaphoreCount = 1,
-        .pSignalSemaphores = &signal_semaphore,
-    };
-    const auto result = rq.queue.submit(submit);
-    ASSERT_MSG(result == vk::Result::eSuccess, "Readback copy submit failed: {}",
-               vk::to_string(result));
-    rq.in_use.emplace_back(cmdbuf, signal_value);
-    readback.async_tick = signal_value;
-}
-
-void BufferCache::WaitReadbackCopy(const Readback& readback) {
-    if (readback.async_tick) {
-        readback_queue->semaphore->Wait(readback.async_tick);
-    } else {
-        scheduler.GetWorkSemaphore()->Wait(readback.tick);
-    }
 }
 
 void BufferCache::PrefetchReadbacks() {
@@ -732,12 +599,7 @@ void BufferCache::PrefetchReadbacks() {
         }
     }
     if (!prefetched.empty()) {
-        // Copies on the readback queue are submitted already.
-        if (std::ranges::any_of(prefetched, [](const auto& readback) {
-                return readback->async_tick == 0;
-            })) {
-            scheduler.Flush();
-        }
+        scheduler.Flush();
         // Written back by a thread of their own once the GPU is done with them, instead of by
         // the GPU thread on a later fence: that was hundreds of megabytes a second to copy.
         {
@@ -757,16 +619,13 @@ void BufferCache::PrefetchReadbacks() {
                  "as they kept going stale, {} windows tracked; game threads waited {:.2f} ms on "
                  "average for this thread to take theirs up, {:.1f} command buffers were in "
                  "flight then, and {:.0f}% were of memory the one being recorded hadn't touched; "
-                 "{} copies made on the readback queue, of memory last written {:.1f} command "
-                 "buffers before the one being recorded; {} exposure reads let through stale",
+                 "{} exposure reads let through stale",
                  readback_stats.on_fault + readback_stats.joined, readback_stats.joined,
                  readback_stats.prefetched, readback_stats.written_ahead, readback_stats.skipped,
                  hot_windows.size(), static_cast<double>(readback_stats.pickup_ns) / pickups / 1e6,
                  static_cast<double>(readback_stats.in_flight) / pickups,
                  static_cast<double>(readback_stats.untouched) * 100.0 / pickups,
-                 readback_stats.on_queue,
-                 static_cast<double>(readback_stats.writer_age) /
-                     static_cast<double>(std::max<u64>(readback_stats.on_queue, 1)),
+
                  readback_stats.released);
         {
             const double waits =
@@ -815,9 +674,8 @@ void BufferCache::ReadbackThread(std::stop_token token) {
             finished_readbacks.pop_front();
         }
         // Waits in steps, so that stopping isn't held up by a copy that will never finish.
-        const vk::Semaphore copy_semaphore =
-            readback->async_tick ? readback_queue->semaphore->Handle() : semaphore;
-        const u64 copy_tick = readback->async_tick ? readback->async_tick : readback->tick;
+        const vk::Semaphore copy_semaphore = semaphore;
+        const u64 copy_tick = readback->tick;
         const vk::SemaphoreWaitInfo wait_info = {
             .semaphoreCount = 1,
             .pSemaphores = &copy_semaphore,
@@ -901,7 +759,7 @@ void PS4_SYSV_ABI ParticleArenaDiscardHook() {
 bool BufferCache::FinishReadback(Readback& readback, bool ahead) {
     if (!ahead) {
         Common::Perf::ScopedStall stall{Common::Perf::Stall::ReadbackWait};
-        WaitReadbackCopy(readback);
+        scheduler.GetWorkSemaphore()->Wait(readback.tick);
     }
     std::scoped_lock lock{readback.mutex};
     if (readback.applied) {
@@ -999,20 +857,12 @@ void BufferCache::RatePrefetch(Readback& readback, bool useful) {
 }
 
 void BufferCache::PruneReadbacks() {
-    if (readback_queue) {
-        readback_queue->semaphore->Refresh();
-    }
+
     std::erase_if(readbacks, [this](const std::shared_ptr<Readback>& readback) {
         if (!readback->Done()) {
             return false;
         }
-        // A copy on the readback queue that went stale is done with here but may still run
-        // there: its staging memory is freed only once that queue is past it. Freed before (on
-        // the game queue's ticks), a trimmed staging buffer was written by the copy: device lost
-        // with faults in no buffer arena.
-        if (readback->async_tick && !readback_queue->semaphore->IsFree(readback->async_tick)) {
-            return false;
-        }
+
         // Copies that went stale were counted against their window when recovered.
         if (readback->applied.load(std::memory_order_acquire)) {
             readback_stats.written_ahead += readback->applied_ahead ? 1 : 0;
@@ -1238,7 +1088,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         if (tolerant_writer) [[unlikely]] {
             NoteTolerantWrite(device_addr, size);
         }
-        NoteGpuWrite(device_addr, size);
+
         if (track_written_bindings) {
             NoteWrittenBinding(device_addr, size);
         }

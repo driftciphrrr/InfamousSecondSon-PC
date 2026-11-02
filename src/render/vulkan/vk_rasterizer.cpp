@@ -133,7 +133,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
       pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
-    pipeline_cache.SetMemoryEpoch(&memory_epoch);
+
     // INFAMOUS_DRAW_PIPE=0 makes every draw on the GPU command thread, as before.
     const char* draw_pipe_env = std::getenv("INFAMOUS_DRAW_PIPE");
     const bool use_draw_pipe = !(draw_pipe_env && draw_pipe_env[0] == '0') &&
@@ -3704,21 +3704,18 @@ bool Rasterizer::RenderMemoMatches(const GraphicsPipeline* pipeline) {
 
 void Rasterizer::RememberRenderState(const GraphicsPipeline* pipeline, const RenderState& state) {
     if (const u64 frame = Common::Perf::FrameNumber(); frame >= render_memo_log_frame + 450) {
-        // Counted by stage A's lookups with the front lookup, so not read from here then.
-        const auto [lookups_reused, lookups_made] =
-            front_lookup ? std::pair<u64, u64>{} : pipeline_cache.TakeStageLookupStats();
+
         if (render_memo_hits + render_memo_misses != 0) {
             LOG_INFO(Render_Vulkan,
                      "Fast paths: render state reused for {:.1f}% of draws, texture sets for "
                      "{:.1f}% of shader stages binding textures, dynamic state for {:.1f}% of "
-                     "draws, shader stage lookups for {:.1f}% ({:.0f} a frame)",
+                     "draws",
                      100.0 * render_memo_hits / (render_memo_hits + render_memo_misses),
                      100.0 * texture_memo_hits /
                          std::max<u64>(texture_memo_hits + texture_memo_misses, 1),
                      100.0 * dynamic_state_hits /
-                         std::max<u64>(dynamic_state_hits + dynamic_state_misses, 1),
-                     100.0 * lookups_reused / std::max<u64>(lookups_reused + lookups_made, 1),
-                     (lookups_reused + lookups_made) / 450.0);
+                         std::max<u64>(dynamic_state_hits + dynamic_state_misses, 1));
+
         }
         dynamic_state_hits = dynamic_state_misses = 0;
         render_memo_hits = render_memo_misses = 0;

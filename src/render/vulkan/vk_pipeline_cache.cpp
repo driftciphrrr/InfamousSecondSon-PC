@@ -132,7 +132,7 @@ void FillComputeRuntimeInfo(Shader::RuntimeInfo& info, const AmdGpu::ComputeProg
 
 const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStage l_stage) {
     auto& info = runtime_infos[u32(l_stage)];
-    ++runtime_info_writes[u32(l_stage)];
+
     const auto& regs = liverpool->ActiveRegs();
     const auto BuildCommon = [&](const auto& program) {
         info.props.num_user_data = program.settings.num_user_regs;
@@ -925,10 +925,6 @@ bool PipelineCache::RefreshGraphicsStages() {
     const auto& regs = liverpool->ActiveRegs();
     auto& key = graphics_key;
     fetch_shader = nullptr;
-    // Not on the draw pipeline's stage B, whose registers are a copy the serial isn't of.
-    const bool memo_enabled = stage_lookup_memo_env && !stage_lookup_memo_off &&
-                              !DrawPipe::OnStageB() && Render::FastPaths::Enabled();
-    const u64 state_serial = liverpool->pipe_dirty.state_serial;
     stage_records = {};
 
     Shader::Backend::Bindings binding{};
@@ -949,85 +945,11 @@ bool PipelineCache::RefreshGraphicsStages() {
         }
 
         const auto params = AmdGpu::GetParams(*pgm);
-        if (!memo_enabled) {
-            const auto binding_in = binding;
-            std::tie(infos[stage_out_idx], modules[stage_out_idx],
-                     key.stage_hashes[stage_out_idx]) =
-                GetProgram(stage_in, stage_out, params, binding);
-            stage_records[stage_in_idx] = {!program_pending, stage_out, params.hash, binding_in,
-                                           binding};
-            // The stages after one still being translated would be bound from the wrong
-            // binding numbers, so the draw stops here and is skipped.
-            return !program_pending;
-        }
-        auto& memo = stage_lookup_memos[stage_in_idx];
-        const u64 cpu_generation =
-            Render::cpu_modified_generation.load(std::memory_order_acquire);
-        const u64 epoch = memory_epoch ? memory_epoch->load(std::memory_order_acquire) : 0;
-        const bool memo_usable =
-            memo_enabled && memo.valid && memo.sw_stage == stage_out &&
-            memo.params_hash == params.hash && memo.state_serial == state_serial &&
-            memo.cpu_generation == cpu_generation && memo.memory_epoch == epoch &&
-            memo.runtime_serial == runtime_info_writes[stage_out_idx] &&
-            memo.program->lookup_serial == memo.program_serial &&
-            std::memcmp(&memo.binding_in, &binding, sizeof(binding)) == 0 &&
-            memo.indirect.vertex_sgpr_offset == draw_indirect_params.vertex_sgpr_offset &&
-            memo.indirect.instance_sgpr_offset == draw_indirect_params.instance_sgpr_offset &&
-            std::memcmp(&memo.regs, pgm, sizeof(AmdGpu::ShaderProgram)) == 0;
-        const bool verify = memo_usable && ++stage_lookup_check % 64 == 0;
-        if (memo_usable && !verify) {
-            stage_records[stage_in_idx] = {true, stage_out, params.hash, memo.binding_in,
-                                           memo.binding_out};
-            infos[stage_out_idx] = memo.info;
-            modules[stage_out_idx] = memo.module;
-            key.stage_hashes[stage_out_idx] = memo.hash;
-            binding = memo.binding_out;
-            if (memo.fetch) {
-                fetch_shader = memo.fetch;
-            }
-            ++stage_lookups_reused;
-            return true;
-        }
         const auto binding_in = binding;
-        const auto* fetch_before = fetch_shader;
         std::tie(infos[stage_out_idx], modules[stage_out_idx], key.stage_hashes[stage_out_idx]) =
             GetProgram(stage_in, stage_out, params, binding);
-        ++stage_lookups_made;
         stage_records[stage_in_idx] = {!program_pending, stage_out, params.hash, binding_in,
                                        binding};
-        auto* const fetch_now = fetch_shader != fetch_before ? fetch_shader : nullptr;
-        if (verify && (infos[stage_out_idx] != memo.info || modules[stage_out_idx] != memo.module ||
-                       key.stage_hashes[stage_out_idx] != memo.hash || fetch_now != memo.fetch ||
-                       std::memcmp(&binding, &memo.binding_out, sizeof(binding)) != 0)) {
-            LOG_ERROR(Render_Vulkan,
-                      "Fast paths: a remembered {} shader lookup ({:#x}) differed from the one "
-                      "made in full; stage lookup reuse is off for this session",
-                      stage_in, params.hash);
-            stage_lookup_memo_off = true;
-        }
-        // Remembered when its program is the one this stage looked up last, which is what the
-        // lookup serial is read from.
-        const auto& [last_hash, last_program] = last_programs[stage_in_idx];
-        memo.valid = !program_pending && infos[stage_out_idx] && last_program &&
-                     last_hash == params.hash;
-        if (memo.valid) {
-            memo.sw_stage = stage_out;
-            std::memcpy(&memo.regs, pgm, sizeof(AmdGpu::ShaderProgram));
-            memo.params_hash = params.hash;
-            memo.state_serial = state_serial;
-            memo.cpu_generation = cpu_generation;
-            memo.memory_epoch = epoch;
-            memo.runtime_serial = runtime_info_writes[stage_out_idx];
-            memo.indirect = draw_indirect_params;
-            memo.binding_in = binding_in;
-            memo.binding_out = binding;
-            memo.program = last_program;
-            memo.program_serial = last_program->lookup_serial;
-            memo.info = infos[stage_out_idx];
-            memo.module = modules[stage_out_idx];
-            memo.hash = key.stage_hashes[stage_out_idx];
-            memo.fetch = fetch_now;
-        }
         // The stages after one still being translated would be bound from the wrong binding
         // numbers, so the draw stops here and is skipped.
         return !program_pending;
@@ -1276,7 +1198,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
     info.PgmBase() = params.Base(); // Needs to be actualized for inline cbuffer address fixup
     info.UserData() = params.user_data;
     info.RefreshFlatBuf();
-    program->lookup_serial = ++program_lookup_counter;
+
 
     Common::Perf::Count(Common::Perf::Counter::ShaderLookups);
     if (!program->sharp_dwords_found) {
@@ -1536,7 +1458,7 @@ void PipelineCache::PrefetchCompute(const AmdGpu::ComputeProgram& cs,
     info.PgmBase() = params.Base();
     info.UserData() = params.user_data;
     info.RefreshFlatBuf();
-    program.lookup_serial = ++program_lookup_counter;
+
     const auto restore = [&] {
         info.UserData() = saved_user_data;
         info.PgmBase() = saved_base;
@@ -1880,11 +1802,9 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
             }
         }
     }
-    stage_lookup_memos = {};
     if (module_related_pipelines.contains(module)) {
         last_graphics_pipeline = nullptr;
         recent_graphics = {};
-        stage_lookup_memos = {};
         auto& pipeline_keys = module_related_pipelines[module];
         for (auto& key : pipeline_keys) {
             if (std::holds_alternative<GraphicsPipelineKey>(key)) {

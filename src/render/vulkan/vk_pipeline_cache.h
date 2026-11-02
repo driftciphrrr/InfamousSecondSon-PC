@@ -145,9 +145,7 @@ struct Program {
     bool compare_all_dwords{};
     /// Permutations being translated on compiler threads.
     std::vector<std::unique_ptr<PendingShader>> pending_permuts;
-    /// Bumped by every lookup, which sets info's user data and flattened user data: a stage
-    /// lookup remembered with this value still holds for info while it is unchanged.
-    u64 lookup_serial{};
+
 
     /// Lists the dwords sharps are read from, once the resources of the program are known.
     void FindSharpDwords();
@@ -328,46 +326,6 @@ private:
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
     /// The program each hardware stage looked up last, by hash.
     std::array<std::pair<size_t, Program*>, 8> last_programs{};
-    u64 program_lookup_counter{};
-    /// Writes of each logical stage's runtime info (BuildRuntimeInfo).
-    std::array<u64, MaxShaderStages> runtime_info_writes{};
-    /// The last lookup of each hardware stage of a draw: with the same shader registers, register
-    /// state (Liverpool's state serial), memory (no CPU write or DMA since), bindings before it
-    /// and nothing else looked its program up since, it comes out the same, and is taken as it
-    /// was without looking at the program's user data and sharps again. Most stages of most
-    /// draws are as the draw before's. Every 64th is looked up anyway and compared; a
-    /// difference turns it off. Off by default: in the city only ~28% of stage lookups were
-    /// reused (vertex stage user data changes per draw) and draws/s fell ~9% (2026-10-20).
-    /// INFAMOUS_STAGE_LOOKUP_MEMO=1 turns it on.
-    struct StageLookupMemo {
-        bool valid{};
-        Shader::SwStage sw_stage{};
-        AmdGpu::ShaderProgram regs{};
-        u64 params_hash{};
-        u64 state_serial{};
-        u64 cpu_generation{};
-        u64 memory_epoch{};
-        u64 runtime_serial{};
-        DrawIndirectParams indirect{};
-        Shader::Backend::Bindings binding_in{};
-        Shader::Backend::Bindings binding_out{};
-        const Program* program{};
-        u64 program_serial{};
-        const Shader::Info* info{};
-        vk::ShaderModule module{};
-        u64 hash{};
-        Shader::Gcn::FetchShaderData* fetch{};
-    };
-    std::array<StageLookupMemo, 6> stage_lookup_memos{};
-    u32 stage_lookup_check{};
-    bool stage_lookup_memo_off{};
-    const bool stage_lookup_memo_env = [] {
-        const char* env = std::getenv("INFAMOUS_STAGE_LOOKUP_MEMO");
-        return env && env[0] == '1';
-    }();
-    const std::atomic<u64>* memory_epoch{};
-    u64 stage_lookups_reused{};
-    u64 stage_lookups_made{};
 
     /// How each hardware stage was looked up by the last GetGraphicsPipeline, and the pipeline it
     /// found: a repeat draw whose stages differ only in user data looks up those stages alone.
@@ -389,14 +347,7 @@ public:
     /// came out as that pipeline's stage, so the pipeline is the draw's; otherwise the full
     /// lookup is to be made.
     bool RepeatLookup(const GraphicsPipeline* pipeline, u32 changed_hw_stages);
-    /// The rasterizer's counter of game thread faults, DMA and mapping changes.
-    void SetMemoryEpoch(const std::atomic<u64>* epoch) {
-        memory_epoch = epoch;
-    }
-    /// Stage lookups taken as remembered and made, since the last call.
-    std::pair<u64, u64> TakeStageLookupStats() {
-        return {std::exchange(stage_lookups_reused, 0), std::exchange(stage_lookups_made, 0)};
-    }
+
     /// Whether pipelines can be looked up on the GPU command thread ahead of the draw recording
     /// thread (Rasterizer::front_lookup): not when shaders are translated in place, which
     /// changes a program's info while the recording thread may be reading it.

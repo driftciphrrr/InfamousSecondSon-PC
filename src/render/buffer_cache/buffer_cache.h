@@ -185,8 +185,7 @@ private:
         VAddr start{};
         VAddr end{};
         u64 tick{};
-        /// Nonzero for a copy made on the readback queue: the value of its semaphore it signals.
-        u64 async_tick{};
+
         /// Set by the GPU thread when it writes the memory again, so the copy is outdated.
         std::atomic<bool> stale{};
         std::atomic<bool> applied{};
@@ -273,18 +272,6 @@ private:
     /// none. GPU thread.
     std::shared_ptr<Readback> RecordReadback(const Buffer* arena, VAddr start, VAddr end);
 
-    /// Notes that GPU work recorded in the current command buffer writes a range. GPU thread.
-    void NoteGpuWrite(VAddr device_addr, u64 size);
-
-    /// The tick of the last command buffer recorded to write somewhere in a range.
-    u64 LastGpuWriteTick(VAddr start, VAddr end);
-
-    /// Waits for a copy back on the queue it was made on.
-    void WaitReadbackCopy(const Readback& readback);
-
-    /// Records a copy back in a command buffer of the readback queue, submitted at once and
-    /// waiting only for the command buffer that wrote the memory last. GPU thread.
-    void SubmitReadbackCopy(const Buffer* arena, Readback& readback, u64 wait_tick);
 
     /// Takes the GPU modified ranges in a range out of the tracked ones, adding copies of them.
     u64 CollectDownloads(const Buffer* arena, VAddr device_addr, u64 size, DownloadCopies& copies);
@@ -333,10 +320,7 @@ private:
         u64 in_flight{};
         /// Copies asked for of memory the command buffer being recorded hadn't touched.
         u64 untouched{};
-        /// Copies made on the readback queue, and how many command buffers older than the one
-        /// being recorded their memory's last writer was, summed.
-        u64 on_queue{};
-        u64 writer_age{};
+
         /// Reads of the exposure meter's output let through without waiting.
         u64 released{};
     } readback_stats;
@@ -367,26 +351,7 @@ public:
 
 private:
 
-    /// Copies back go on a queue of their own when there is one and INFAMOUS_ASYNC_READBACK=1
-    /// (off by default: the device was lost with it on). A copy in the game's command buffers waited for all the work
-    /// queued before it, 3-8 command buffers when game threads asked, though the memory was
-    /// mostly written further back, and ended the render pass being recorded.
-    struct ReadbackQueue {
-        vk::Queue queue;
-        vk::UniqueCommandPool pool;
-        std::unique_ptr<Render::Vk::Semaphore> semaphore;
-        /// Command buffers submitted, with the semaphore value each signals, oldest first.
-        std::deque<std::pair<vk::CommandBuffer, u64>> in_use;
-        std::vector<vk::CommandBuffer> free;
-    };
-    std::unique_ptr<ReadbackQueue> readback_queue;
-    /// The last command buffer to write each 256 KB of memory, by address >> WriteTickShift.
-    static constexpr u32 WriteTickShift = 18;
-    tsl::robin_map<u64, u64> write_ticks;
-    std::mutex write_ticks_mutex;
-    VAddr last_noted_write{};
-    u64 last_noted_size{};
-    u64 last_noted_tick{};
+
     std::chrono::steady_clock::time_point last_readback_report{};
 
     /// Buffers shaders bound for writing lately, and the game thread faults that read back

@@ -17,7 +17,7 @@
 #include "common/string_util.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
-#include "core/ipc/ipc.h"
+
 #include "common/elf_info.h"
 #include "common/memory_patcher.h"
 #include "common/ntapi.h"
@@ -733,14 +733,7 @@ void Emulator::Restart(std::filesystem::path eboot_path,
     LOG_INFO(Common, "Relaunching the game with args: {}", fmt::join(args, " "));
     Common::Log::Shutdown();
 
-    auto& ipc = IPC::Instance();
 
-    if (ipc.IsEnabled()) {
-        ipc.SendRestart(args);
-        while (true) {
-            std::this_thread::sleep_for(std::chrono::minutes(1));
-        }
-    }
     std::wstring cmdline;
     // Emulator executable
     const auto executable = Common::UTF8ToUTF16W(executableName);

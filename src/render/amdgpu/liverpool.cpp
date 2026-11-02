@@ -53,6 +53,10 @@ struct DrainStats {
     u32 memory_waits{};
     u64 label_wait_ns{};
     u64 memory_wait_ns{};
+    /// Label waits by what wrote the label (Liverpool::PendingKind), and whether its value was
+    /// known up front (and didn't meet the wait) or only learnt by the draw recording thread.
+    std::array<std::array<u32, 2>, 8> label_waits_by_kind{};
+    std::array<std::array<u64, 2>, 8> label_wait_ns_by_kind{};
     std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
 
     void Report() {
@@ -95,6 +99,23 @@ struct DrainStats {
                      "had yet to write ({:.1f} ms), {} on memory the game writes ({:.1f} ms)",
                      label_waits, static_cast<double>(label_wait_ns) / 1e6, memory_waits,
                      static_cast<double>(memory_wait_ns) / 1e6);
+        }
+        static constexpr std::array<std::string_view, 8> kind_names{
+            "end of pipe", "release mem", "eos fence", "eos gds", "write data", "dma data",
+            "?",           "?"};
+        std::string by_kind;
+        for (u32 kind = 0; kind < label_waits_by_kind.size(); ++kind) {
+            for (u32 known = 0; known < 2; ++known) {
+                if (const u32 n = label_waits_by_kind[kind][known]) {
+                    by_kind += fmt::format(
+                        "{}{} {} x{} ({:.1f} ms)", by_kind.empty() ? "" : ", ", kind_names[kind],
+                        known ? "known value" : "value unknown", n,
+                        static_cast<double>(label_wait_ns_by_kind[kind][known]) / 1e6);
+                }
+            }
+        }
+        if (!by_kind.empty()) {
+            LOG_INFO(Render, "Label waits over 10 s, by what writes the label: {}", by_kind);
         }
 
         *this = {};
@@ -177,28 +198,28 @@ void Liverpool::ProcessCommands(bool top_level) {
     }
 }
 
-void Liverpool::NotePendingWrite(VAddr addr, u32 value, bool known) {
+void Liverpool::NotePendingWrite(VAddr addr, u32 value, bool known, PendingKind kind) {
     std::erase_if(pending_writes, [&](const PendingWrite& write) {
         return write.addr == addr || rasterizer->DrawPipeReached(write.position);
     });
-    pending_writes.push_back({addr, value, known, rasterizer->DrawPipeHead()});
+    pending_writes.push_back({addr, value, known, kind, rasterizer->DrawPipeHead()});
 }
 
-void Liverpool::NotePendingFence(VAddr addr, DataSelect data_sel, u64 data) {
+void Liverpool::NotePendingFence(VAddr addr, DataSelect data_sel, u64 data, PendingKind kind) {
     switch (data_sel) {
     case DataSelect::None:
         break;
     case DataSelect::Data32Low:
-        NotePendingWrite(addr, static_cast<u32>(data));
+        NotePendingWrite(addr, static_cast<u32>(data), true, kind);
         break;
     case DataSelect::Data64:
-        NotePendingWrite(addr, static_cast<u32>(data));
-        NotePendingWrite(addr + sizeof(u32), static_cast<u32>(data >> 32));
+        NotePendingWrite(addr, static_cast<u32>(data), true, kind);
+        NotePendingWrite(addr + sizeof(u32), static_cast<u32>(data >> 32), true, kind);
         break;
     default:
         // Clocks and GDS contents: only the draw recording thread learns them.
-        NotePendingWrite(addr, 0, false);
-        NotePendingWrite(addr + sizeof(u32), 0, false);
+        NotePendingWrite(addr, 0, false, kind);
+        NotePendingWrite(addr + sizeof(u32), 0, false, kind);
         break;
     }
 }
@@ -218,8 +239,12 @@ void Liverpool::NotePendingDma(const PM4DmaData& dma_data) {
     }
     const auto addr = dma_data.DstAddress<VAddr>();
     const u32 num_dwords = std::min(dma_data.NumBytes() / u32{sizeof(u32)}, 2u);
+    // A fill with a value in the packet writes that value to every dword: known up front, so a
+    // wait on it is met without waiting for the draw recording thread to get there.
+    const bool immediate = dma_data.src_sel == DmaDataSrc::Data;
     for (u32 i = 0; i < num_dwords; ++i) {
-        NotePendingWrite(addr + i * sizeof(u32), 0, false);
+        NotePendingWrite(addr + i * sizeof(u32), immediate ? dma_data.data : 0, immediate,
+                         PendingKind::Dma);
     }
 }
 
@@ -1168,7 +1193,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         const bool fence =
                             event_eos->command == PM4CmdEventWriteEos::Command::SignalFence;
                         NotePendingWrite(event_eos->Address<VAddr>(), event_eos->DataDWord(),
-                                         fence);
+                                         fence,
+                                         fence ? PendingKind::EosFence : PendingKind::EosGds);
                     }
                 } else {
                     event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
@@ -1183,7 +1209,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (rasterizer) {
                     if (rasterizer->RunInOrder(&RunEventWriteEop, header, sizeof(*event_eop))) {
                         NotePendingFence(reinterpret_cast<VAddr>(event_eop->Address<u8>()),
-                                         event_eop->data_sel.Value(), event_eop->DataQWord());
+                                         event_eop->data_sel.Value(), event_eop->DataQWord(),
+                                         PendingKind::Eop);
                     }
                 } else {
                     event_eop->SignalFence(
@@ -1286,18 +1313,23 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
                     break;
                 }
-                const bool on_label =
-                    wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
-                    std::ranges::find(pending_writes, wait_reg_mem->Address<VAddr>(),
-                                      &PendingWrite::addr) != pending_writes.end();
+                const auto pending =
+                    wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory
+                        ? std::ranges::find(pending_writes, wait_reg_mem->Address<VAddr>(),
+                                            &PendingWrite::addr)
+                        : pending_writes.end();
+                const bool on_label = pending != pending_writes.end();
+                const u32 pending_kind = on_label ? static_cast<u32>(pending->kind) : 0;
+                const u32 pending_known = on_label && pending->known ? 1 : 0;
                 const auto wait_start = std::chrono::steady_clock::now();
                 // With 8 hardware threads or fewer this loop (12 waits, ~34 ms of a GTX 1650
                 // laptop's bridge frames, 11-02) shared a core with the thread it waited for and
-                // slowed it. Pauses between checks, growing to ~8 us, leave that core to it.
+                // slowed it. Pauses between checks leave that core to it; at most ~2 us, as the
+                // draw recording thread has nothing to make until this one sees the label.
                 const bool few_threads = Common::FewCpuThreads();
                 for (u32 round = 0; !TestWait(*wait_reg_mem); ++round) {
                     if (few_threads) {
-                        const u32 pauses = 16u << std::min(round, 4u);
+                        const u32 pauses = 16u << std::min(round, 2u);
                         for (u32 i = 0; i < pauses; ++i) {
                             _mm_pause();
                         }
@@ -1311,6 +1343,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (on_label) {
                     ++drain_stats.label_waits;
                     drain_stats.label_wait_ns += waited_ns;
+                    ++drain_stats.label_waits_by_kind[pending_kind][pending_known];
+                    drain_stats.label_wait_ns_by_kind[pending_kind][pending_known] += waited_ns;
                 } else {
                     ++drain_stats.memory_waits;
                     drain_stats.memory_wait_ns += waited_ns;
@@ -1643,7 +1677,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 if (rasterizer->RunInOrder(&RunReleaseMem, header, sizeof(*release_mem),
                                            static_cast<u32>(queue.pipe_id))) {
                     NotePendingFence(release_mem->Address<VAddr>(), release_mem->data_sel.Value(),
-                                     release_mem->DataQWord());
+                                     release_mem->DataQWord(), PendingKind::ReleaseMem);
                 }
             } else {
                 release_mem->SignalFence(

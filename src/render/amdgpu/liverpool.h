@@ -269,9 +269,12 @@ private:
     /// Notes a dword of a fence or label handed to the draw recording thread, which writes it
     /// later. GPU command thread only.
     /// `known` is false for values only the draw recording thread learns (GDS, DMA, clocks).
-    void NotePendingWrite(VAddr addr, u32 value, bool known = true);
+    /// What wrote a pending label, to tell which ones the GPU command thread waits on.
+    enum class PendingKind : u8 { Eop, ReleaseMem, EosFence, EosGds, WriteData, Dma, Count };
+    void NotePendingWrite(VAddr addr, u32 value, bool known = true,
+                          PendingKind kind = PendingKind::WriteData);
     /// Notes the dwords an end-of-pipe fence or memory release writes.
-    void NotePendingFence(VAddr addr, DataSelect data_sel, u64 data);
+    void NotePendingFence(VAddr addr, DataSelect data_sel, u64 data, PendingKind kind);
     void NotePendingWriteData(const PM4CmdWriteData& write_data);
     void NotePendingDma(const PM4DmaData& dma_data);
     /// Whether a wait on memory or a register is met, going by fences and labels handed to the
@@ -282,6 +285,7 @@ private:
         VAddr addr;
         u32 value;
         bool known;
+        PendingKind kind;
         u64 position; ///< In the draw pipeline, reached once written.
     };
     std::vector<PendingWrite> pending_writes;

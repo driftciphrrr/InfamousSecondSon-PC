@@ -32,8 +32,9 @@ namespace {
 /// Shaders the recompiler shades once a pixel (Shader::PerPixel) are kept apart from the
 /// game's per-sample ones, so switching smoke_shading needs no new translation of the rest.
 std::string ShaderBinaryKey(u64 pgm_hash, size_t perm_idx) {
-    return fmt::format("{:#018x}_{}{}", pgm_hash, perm_idx,
-                       Shader::PerPixel::Applies(pgm_hash) ? "_pp" : "");
+    return fmt::format("{:#018x}_{}{}{}", pgm_hash, perm_idx,
+                       Shader::PerPixel::Applies(pgm_hash) ? "_pp" : "",
+                       Shader::PositionGuard::Applies(pgm_hash) ? "_pg" : "");
 }
 
 // Cached shaders hold what the recompiler made of them, so a cache is only kept by builds whose

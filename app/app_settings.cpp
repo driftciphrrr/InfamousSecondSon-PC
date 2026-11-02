@@ -490,6 +490,9 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
           // multi_draw = false makes runs of draws that only differ in their index range one by
           // one again (for telling whether a rendering problem comes from batching them).
           std::tuple{"multi_draw", "INFAMOUS_MULTI_DRAW", true},
+          // position_guard = false leaves the character skinning shader's far-off vertices as
+          // they are (Shader::PositionGuard; the Betty fire scene hung a GTX 1650 without it).
+          std::tuple{"position_guard", "INFAMOUS_POSITION_GUARD", true},
           // profiler = true samples where the busiest threads spend their time, for the log.
           std::tuple{"profiler", "INFAMOUS_SAMPLER", false}}) {
         bool enabled = default_on;

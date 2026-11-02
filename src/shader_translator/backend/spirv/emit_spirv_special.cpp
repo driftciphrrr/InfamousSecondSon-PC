@@ -1,12 +1,32 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <limits>
+
 #include "shader_translator/backend/spirv/emit_spirv_instructions.h"
 #include "shader_translator/backend/spirv/spirv_emit_context.h"
 #include "shader_translator/ir/debug_print.h"
 #include "shader_translator/ir/microinstruction.h"
+#include "shader_translator/shader_fixes.h"
 
 namespace Shader::Backend::SPIRV {
+
+/// Shader::PositionGuard: a position not finite or past 1e6 becomes NaN, dropping its triangles.
+void GuardPosition(EmitContext& ctx) {
+    const Id position{ctx.OpLoad(ctx.F32[4], ctx.output_position)};
+    const Id bad_float{ctx.OpLogicalOr(ctx.U1[1], ctx.OpAny(ctx.U1[1], ctx.OpIsNan(ctx.U1[4], position)),
+                                       ctx.OpAny(ctx.U1[1], ctx.OpIsInf(ctx.U1[4], position)))};
+    const Id limit{ctx.Constant(ctx.F32[1], 1.0e6f)};
+    const Id limits{ctx.OpCompositeConstruct(ctx.F32[4], std::array<Id, 4>{limit, limit, limit, limit})};
+    const Id too_far{ctx.OpAny(ctx.U1[1], ctx.OpFOrdGreaterThan(
+                                               ctx.U1[4], ctx.OpFAbs(ctx.F32[4], position), limits))};
+    const Id bad{ctx.OpLogicalOr(ctx.U1[1], bad_float, too_far)};
+    const Id nan{ctx.Constant(ctx.F32[1], std::numeric_limits<float>::quiet_NaN())};
+    const Id nans{ctx.OpCompositeConstruct(ctx.F32[4], std::array<Id, 4>{nan, nan, nan, nan})};
+    const Id bads{ctx.OpCompositeConstruct(ctx.U1[4], std::array<Id, 4>{bad, bad, bad, bad})};
+    ctx.OpStore(ctx.output_position, ctx.OpSelect(ctx.F32[4], bads, nans, position));
+    ctx.Name(position, "infamous_position_guard");
+}
 
 void EmitPrologue(EmitContext& ctx) {
     if (ctx.hw_stage == HwStage::Fragment) {
@@ -87,6 +107,10 @@ void ApplyJitter(EmitContext& ctx) {
 }
 
 void EmitEpilogue(EmitContext& ctx) {
+    if (ctx.hw_stage == HwStage::Vertex && ctx.output_position.value != 0 &&
+        PositionGuard::Applies(ctx.info.pgm_hash)) {
+        GuardPosition(ctx);
+    }
     if (ctx.hw_stage == HwStage::Vertex &&
         ctx.runtime_info.hw.vs.emulate_depth_negative_one_to_one) {
         ConvertDepthMode(ctx);

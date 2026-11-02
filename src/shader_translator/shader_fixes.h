@@ -55,3 +55,26 @@ inline bool Applies(u64 pgm_hash) {
 }
 
 } // namespace Shader::PerPixel
+
+/// Vertices with a position no object can have (not finite, or a coordinate past 1e6) are made
+/// NaN, which drops their triangles. The character skinning shader (vs 0xdd6806a1, 4 bones a
+/// vertex) hung a GTX 1650 at the Betty fire scene (10-26, 11-02): the GPU stuck in that draw
+/// until Windows reset it. Skinning with bad bone matrices throws vertices far out, and the
+/// triangles then cover the screen many times over, which a slow GPU can't shade within the 2 s
+/// timeout. settings.ini position_guard = false (INFAMOUS_POSITION_GUARD=0) leaves it as
+/// translated. Cached apart (shader binary key "_pg").
+namespace Shader::PositionGuard {
+
+inline bool Enabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("INFAMOUS_POSITION_GUARD");
+        return !(value && value[0] == '0');
+    }();
+    return on;
+}
+
+inline bool Applies(u64 pgm_hash) {
+    return Enabled() && pgm_hash == 0xdd6806a1ull;
+}
+
+} // namespace Shader::PositionGuard

@@ -29,9 +29,9 @@ struct Band {
 };
 
 /// The skill tree (Layout::tree_selected, tree_nodes) from the gold and the panel grey of each
-/// 1080p pixel.
-template <typename IsGold, typename IsPanel>
-void FindTree(Layout& layout, IsGold is_gold, IsPanel is_panel) {
+/// 1080p pixel (`grey`: its green when it is grey, else -1).
+template <typename IsGold, typename Grey>
+void FindTree(Layout& layout, IsGold is_gold, Grey grey) {
     constexpr u32 W = TreeRight - TreeLeft;
     constexpr u32 H = TreeBottom - TreeTop;
     static std::vector<u8> gold;
@@ -118,6 +118,26 @@ void FindTree(Layout& layout, IsGold is_gold, IsPanel is_panel) {
             layout.tree_marks.emplace_back(cx, cy);
         }
     }
+
+    // The panel grey, from the selected node's panel (inside its brackets' margin): the
+    // presenter's copy needn't match the screenshot's values. Text (white) and the backdrop
+    // (darker) are outliers; the median is the panel.
+    std::vector<int> greys;
+    for (u32 y = best.y0 + 26; y + 26 < best.y1; y += 3) {
+        for (u32 x = best.x0 + 26; x + 26 < best.x1; x += 3) {
+            const int g = grey(x, y);
+            if (g >= 0x20 && g <= 0xa0) {
+                greys.push_back(g);
+            }
+        }
+    }
+    int panel = 0x54;
+    if (greys.size() >= 50) {
+        std::nth_element(greys.begin(), greys.begin() + greys.size() / 2, greys.end());
+        panel = greys[greys.size() / 2];
+    }
+    layout.tree_grey = panel;
+    const auto is_panel = [&](u32 x, u32 y) { return std::abs(grey(x, y) - panel) <= 0x1c; };
 
     // Panels: 8 px cells mostly of the panel grey, one-cell gaps (text) closed, joined.
     constexpr u32 C = 8, CW = W / C, CH = H / C;
@@ -348,8 +368,7 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
                  const int r = bgra ? p[2] : p[0];
                  const int g = p[1];
                  const int b = bgra ? p[0] : p[2];
-                 // The panels' grey (0x38-0x70), not the darker backdrop nor the lines.
-                 return g >= 0x38 && g <= 0x70 && std::max({r, g, b}) - std::min({r, g, b}) < 24;
+                 return std::max({r, g, b}) - std::min({r, g, b}) < 24 ? g : -1;
              });
     if (layout.tree_selected) {
         // The node labels aren't list rows.
@@ -408,9 +427,9 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
                 const Rect& r = layout.tree_nodes[i];
                 nodes += fmt::format(" [{},{} {}x{}]", r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
             }
-            LOG_INFO(Render_Vulkan, "Menu probe: tree selected {} [{},{} {}x{}], {} panels:{}",
+            LOG_INFO(Render_Vulkan, "Menu probe: tree selected {} [{},{} {}x{}], {} panels (grey {:#x}):{}",
                      layout.tree_selected.has_value(), sel.x0, sel.y0, sel.x1 - sel.x0,
-                     sel.y1 - sel.y0, layout.tree_nodes.size(), nodes);
+                     sel.y1 - sel.y0, layout.tree_nodes.size(), layout.tree_grey, nodes);
         }
     }
     if (layout.items.size() < 3) {

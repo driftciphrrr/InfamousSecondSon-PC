@@ -328,7 +328,7 @@ void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_
     static Switch s;
     // The hub: "Spc Details" bottom left and its prompt bar ("[G] Options and Saves" ...) bottom
     // right; the card pages have "[E] Back" where Details is and no bar.
-    const bool hub = ::Core::GameUi::OnPauseScreen() && !layout.tree_selected &&
+    const bool hub = ::Core::GameUi::OnPauseScreen() && !g_tree.load() &&
                      layout.zones[static_cast<int>(Probe::Zone::Details)] &&
                      !layout.bar_runs.empty() &&
                      !layout.zones[static_cast<int>(Probe::Zone::Back)];
@@ -419,15 +419,21 @@ void Tree(const Probe::Layout& layout) {
     static Clock::time_point tree_seen{}, probe_seen{};
     static int run = 0;
     const auto now = Clock::now();
+    // The pause screen's Powers card shows the tree with its brackets too (and card art can
+    // look like them): the page itself has at most "Spc Upgrade" in the right prompt bar, the
+    // pause screen its three prompts.
+    const bool page = layout.tree_selected && layout.bar_runs.size() <= 1;
     if (layout.taken != probe_seen) {
         probe_seen = layout.taken;
-        run = layout.tree_selected ? run + 1 : 0;
+        run = page ? run + 1 : 0;
     }
     const bool was = g_tree.load();
-    if (layout.tree_selected && (was || run >= 3)) {
+    if (page && (was || run >= 3)) {
         tree_seen = now;
     }
-    const bool tree = (was || run >= 3) && now - tree_seen < std::chrono::milliseconds{600};
+    // The pause screen's bar back: off at once (the pointer returns with the page).
+    const bool tree = (was || run >= 3) && layout.bar_runs.size() <= 1 &&
+                      now - tree_seen < std::chrono::milliseconds{600};
     if (tree != was) {
         LOG_INFO(Frontend, "Menu mouse: skill tree {} (mouse drives its cursor)",
                  tree ? "on" : "off");

@@ -288,7 +288,7 @@ void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_
         bool retried = false;
     };
     static Switch s;
-    const bool hub = ::Core::GameUi::OnPauseScreen() &&
+    const bool hub = ::Core::GameUi::OnPauseScreen() && !layout.tree_selected &&
                      layout.zones[static_cast<int>(Probe::Zone::Details)] &&
                      !layout.zones[static_cast<int>(Probe::Zone::Back)];
     int card = -1;
@@ -355,7 +355,167 @@ void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_
     s.slot = -1;
 }
 
+/// The POWERS page (skill tree): hovering a node frames it; a click walks the game's selection
+/// there; a click on the selected node is Space (Cross) and a long press holds it, to buy.
+/// The walk tilts the left stick toward the pointer, one step at a time, checking where the
+/// brackets went after each; if the stick never moves them, D-pad steps instead (logged, the
+/// game's input for the tree is unknown).
+std::atomic<bool> g_tree{false};
+std::atomic<bool> g_over_tree_selected{false};
+/// The pointer is on the tree page's "Spc Upgrade" prompt.
+std::atomic<bool> g_over_upgrade{false};
+/// The pointer over the tree (1080p; x < 0 when it isn't), and a click's target.
+std::atomic<float> g_tree_point_x{-1.0f};
+std::atomic<float> g_tree_point_y{0.0f};
+std::atomic<float> g_tree_click_x{-1.0f};
+std::atomic<float> g_tree_click_y{0.0f};
+constexpr u32 TreeTiltMs = 90;
+
+u32 CenterStickTimer(void*, SDL_TimerID, u32) {
+    CenterLeftStick();
+    return 0;
+}
+
+/// Overlay thread, each frame the pause menu shows.
+void Tree(const Probe::Layout& layout, const Frame& f, ImVec2 mouse) {
+    struct Walk {
+        bool active = false;
+        float tx = 0.0f, ty = 0.0f;
+        Probe::Rect last{};
+        int steps = 0, fails = 0;
+        bool perpendicular = false, by_dpad = false;
+        Clock::time_point due{};
+    };
+    static Walk w;
+    static Clock::time_point tree_seen{};
+    static bool stick_moved = false, dpad_moved = false, use_dpad = false;
+    const auto now = Clock::now();
+    if (layout.tree_selected) {
+        tree_seen = now;
+    }
+    const bool tree = now - tree_seen < std::chrono::milliseconds{600};
+    g_tree.store(tree);
+    const bool in_tree = tree && mouse.x >= Probe::TreeLeft && mouse.x < Probe::TreeRight &&
+                         mouse.y >= Probe::TreeTop && mouse.y < Probe::TreeBottom;
+    g_tree_point_x.store(in_tree ? mouse.x : -1.0f);
+    g_tree_point_y.store(mouse.y);
+    const bool over_selected =
+        in_tree && layout.tree_selected && layout.tree_selected->Contains(mouse.x, mouse.y);
+    g_over_tree_selected.store(over_selected);
+    if (!tree) {
+        w.active = false;
+        g_tree_click_x.store(-1.0f);
+        return;
+    }
+    // Hover: the panel under the pointer (or the selected node) framed.
+    if (in_tree) {
+        std::optional<Probe::Rect> hover;
+        for (const auto& r : layout.tree_nodes) {
+            if (r.Contains(mouse.x, mouse.y)) {
+                hover = r;
+            }
+        }
+        if (!hover && over_selected) {
+            hover = layout.tree_selected;
+        }
+        if (hover) {
+            ImDrawList* list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+            const float breathe =
+                0.6f + 0.4f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f);
+            list->AddRect(f(hover->x0, hover->y0), f(hover->x1, hover->y1),
+                          GameStyle::WithAlpha(GameStyle::Gold, breathe), 0.0f, 0,
+                          std::max(1.5f, 2.0f * f.scale));
+        }
+    }
+    if (const float cx = g_tree_click_x.exchange(-1.0f); cx >= 0.0f) {
+        w = Walk{};
+        w.active = true;
+        w.tx = cx;
+        w.ty = g_tree_click_y.load();
+        w.due = now;
+    }
+    if (!w.active || !layout.tree_selected || layout.taken < w.due) {
+        return;
+    }
+    const Probe::Rect sel = *layout.tree_selected;
+    const auto centre = [](const Probe::Rect& r) {
+        return ImVec2{(r.x0 + r.x1) * 0.5f, (r.y0 + r.y1) * 0.5f};
+    };
+    if (w.steps > 0) {
+        const ImVec2 a = centre(w.last), b = centre(sel);
+        const bool moved = std::abs(a.x - b.x) + std::abs(a.y - b.y) > 8.0f;
+        LOG_INFO(Frontend, "Menu mouse: tree step {} by {} {} - selection {},{} -> {},{}",
+                 w.steps, w.by_dpad ? "D-pad" : "stick", moved ? "moved" : "did not move", a.x,
+                 a.y, b.x, b.y);
+        if (moved) {
+            w.fails = 0;
+            (w.by_dpad ? dpad_moved : stick_moved) = true;
+        } else {
+            ++w.fails;
+        }
+    }
+    if (sel.Contains(w.tx, w.ty)) {
+        w.active = false;
+        return;
+    }
+    if (w.steps >= 14) {
+        LOG_INFO(Frontend, "Menu mouse: tree walk gave up after {} steps", w.steps);
+        w.active = false;
+        return;
+    }
+    if (w.fails >= 2) {
+        if (!use_dpad && !stick_moved) {
+            use_dpad = true;
+            LOG_INFO(Frontend, "Menu mouse: the stick doesn't move the tree's selection - D-pad");
+        } else if (!w.perpendicular) {
+            w.perpendicular = true;
+        } else {
+            LOG_INFO(Frontend, "Menu mouse: tree walk stuck (no node that way)");
+            w.active = false;
+            return;
+        }
+        w.fails = 0;
+    }
+    const ImVec2 c = centre(sel);
+    float dx = w.tx - c.x, dy = w.ty - c.y;
+    w.by_dpad = use_dpad;
+    if (w.by_dpad) {
+        bool horizontal = std::abs(dx) >= std::abs(dy);
+        if (w.perpendicular) {
+            horizontal = !horizontal;
+        }
+        TapAfter(horizontal ? (dx < 0 ? Button::Left : Button::Right)
+                            : (dy < 0 ? Button::Up : Button::Down),
+                 0);
+        w.due = now + std::chrono::milliseconds{HoldMs} + Settle + std::chrono::milliseconds{60};
+    } else {
+        if (w.perpendicular) {
+            // Past a node in the way: the other axis' part only.
+            if (std::abs(dx) >= std::abs(dy)) {
+                dx = 0.0f;
+            } else {
+                dy = 0.0f;
+            }
+        }
+        const float len = std::max(std::hypot(dx, dy), 1.0f);
+        const auto tilt = [&](float d) {
+            return std::clamp(static_cast<int>(d / len * 127.0f), -128, 127);
+        };
+        Pad()->Axis(Input::Axis::LeftX, Input::GetAxis(-0x80, 0x7f, tilt(dx)), false);
+        Pad()->Axis(Input::Axis::LeftY, Input::GetAxis(-0x80, 0x7f, tilt(dy)), false);
+        SDL_AddTimer(TreeTiltMs, CenterStickTimer, nullptr);
+        w.due = now + std::chrono::milliseconds{TreeTiltMs} + Settle +
+                std::chrono::milliseconds{60};
+    }
+    w.last = sel;
+    ++w.steps;
+}
+
 void Reset() {
+    g_tree.store(false);
+    g_over_tree_selected.store(false);
+    g_tree_point_x.store(-1.0f);
+    g_over_upgrade.store(false);
     g_card.store(-1);
     g_over_item.store(false);
     g_over_value.store(false);
@@ -443,12 +603,29 @@ public:
             }
         }
         g_over_pc_prompt.store(over_pc);
+        // The skill tree's prompts: "[E] Back" bottom left (where the hub has "Spc Details"),
+        // "Spc Upgrade" bottom right (a click or a hold of Space, as on the selected node); the
+        // SHARDS box sits where other pages have their Back.
+        int drawn_zone = zone;
+        bool over_upgrade = false;
+        if (layout->tree_selected || g_tree.load()) {
+            if (zone == static_cast<int>(Probe::Zone::Details)) {
+                zone = static_cast<int>(Probe::Zone::Back);
+            } else if (zone == static_cast<int>(Probe::Zone::Back)) {
+                zone = drawn_zone = -1;
+            } else if (zone == static_cast<int>(Probe::Zone::OptionsAndSaves)) {
+                zone = -1;
+                over_upgrade = true;
+            }
+        }
+        g_over_upgrade.store(over_upgrade);
         g_zone.store(zone);
         Cards(*layout, f, mouse, zone >= 0 || over_pc);
-        if (zone >= 0) {
+        Tree(*layout, f, mouse);
+        if (drawn_zone >= 0) {
             // A prompt box: a gold frame that breathes, as the PC settings prompt.
             ImDrawList* list = ImGui::GetForegroundDrawList(viewport);
-            const auto& r = Probe::ZoneRects[zone];
+            const auto& r = Probe::ZoneRects[drawn_zone];
             const float breathe = 0.6f + 0.4f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f);
             list->AddRectFilled(f(r.x0, r.y0), f(r.x1, r.y1),
                                 GameStyle::WithAlpha(GameStyle::Gold, 0.12f * breathe));
@@ -850,6 +1027,19 @@ bool OnLeftDown() {
         g_left_handled.store(true);
         return true;
     }
+    if (g_tree.load()) {
+        // The skill tree (Tree): on the selected node or "Spc Upgrade" a press is Space (held
+        // while held, to buy); elsewhere on the tree the selection walks to the pointer.
+        if (g_over_tree_selected.load() || g_over_upgrade.load()) {
+            return false;
+        }
+        if (const float x = g_tree_point_x.load(); x >= 0.0f) {
+            g_tree_click_y.store(g_tree_point_y.load());
+            g_tree_click_x.store(x);
+            g_left_handled.store(true);
+            return true;
+        }
+    }
     if (const int card = g_card.load(); card > 0) {
         // A stacked card of the pause screen: brought to the front (Cards).
         g_card_click.store(card);
@@ -985,6 +1175,9 @@ void PressUp() {
 
 void OnMotion(float dx, float dy) {
     Press press = g_press.load();
+    if (g_tree.load()) {
+        return; // no map to pan: the stick would move the tree's selection
+    }
     if (press == Press::Pending) {
         const float travel = g_press_travel.load() + std::hypot(dx, dy);
         g_press_travel.store(travel);

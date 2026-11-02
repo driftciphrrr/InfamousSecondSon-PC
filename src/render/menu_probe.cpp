@@ -28,6 +28,155 @@ struct Band {
     u32 bright = 0, gold = 0, value = 0;
 };
 
+/// The skill tree (Layout::tree_selected, tree_nodes) from the gold and the panel grey of each
+/// 1080p pixel.
+template <typename IsGold, typename IsPanel>
+void FindTree(Layout& layout, IsGold is_gold, IsPanel is_panel) {
+    constexpr u32 W = TreeRight - TreeLeft;
+    constexpr u32 H = TreeBottom - TreeTop;
+    static std::vector<u8> gold;
+    gold.assign(size_t{W} * H, 0);
+    for (u32 y = 0; y < H; ++y) {
+        for (u32 x = 0; x < W; ++x) {
+            gold[size_t{y} * W + x] = is_gold(TreeLeft + x, TreeTop + y) ? 1 : 0;
+        }
+    }
+    // Solid gold: 3x3 all gold. Lines and panel borders are thinner; the bracket triangles,
+    // the link squares and the emblem's bits are solid. Gathered into blobs.
+    std::vector<Rect> blobs;
+    u32 solid_count = 0;
+    for (u32 y = 0; y + 2 < H; ++y) {
+        for (u32 x = 0; x + 2 < W; ++x) {
+            bool solid = true;
+            for (u32 j = 0; j < 3 && solid; ++j) {
+                for (u32 i = 0; i < 3 && solid; ++i) {
+                    solid = gold[size_t{y + j} * W + x + i] != 0;
+                }
+            }
+            if (!solid) {
+                continue;
+            }
+            if (++solid_count > 20000) {
+                return; // a gold picture, not the tree
+            }
+            const u32 px = TreeLeft + x, py = TreeTop + y;
+            bool merged = false;
+            for (Rect& b : blobs) {
+                if (px + 8 >= b.x0 && px <= b.x1 + 8 && py + 8 >= b.y0 && py <= b.y1 + 8) {
+                    b.x0 = std::min(b.x0, px);
+                    b.y0 = std::min(b.y0, py);
+                    b.x1 = std::max(b.x1, px + 3);
+                    b.y1 = std::max(b.y1, py + 3);
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) {
+                if (blobs.size() >= 256) {
+                    return; // a gold picture, not the tree
+                }
+                blobs.push_back(Rect{px, py, px + 3, py + 3});
+            }
+        }
+    }
+    std::erase_if(blobs, [](const Rect& b) { return b.x1 - b.x0 > 16 || b.y1 - b.y0 > 16; });
+    // Four (or three) small blobs on the corners of a node-sized rectangle.
+    const auto near = [](u32 a, u32 b) { return (a > b ? a - b : b - a) <= 6; };
+    int best_corners = 0;
+    Rect best{};
+    for (const Rect& tl : blobs) {
+        for (const Rect& br : blobs) {
+            if (br.x0 < tl.x0 + 60 || br.x0 > tl.x0 + 700 || br.y0 < tl.y0 + 40 ||
+                br.y0 > tl.y0 + 320) {
+                continue;
+            }
+            int corners = 2;
+            for (const Rect& b : blobs) {
+                corners += (near(b.x0, br.x0) && near(b.y0, tl.y0)) ||
+                                   (near(b.x0, tl.x0) && near(b.y0, br.y0))
+                               ? 1
+                               : 0;
+            }
+            if (corners > best_corners) {
+                best_corners = corners;
+                best = Rect{tl.x0, tl.y0, br.x1, br.y1};
+            }
+        }
+    }
+    if (best_corners < 3) {
+        return;
+    }
+    // The brackets' arms reach ~6 px beyond their triangles.
+    best.x0 = best.x0 >= 6 ? best.x0 - 6 : 0;
+    best.y0 = best.y0 >= 6 ? best.y0 - 6 : 0;
+    best.x1 += 6;
+    best.y1 += 6;
+    layout.tree_selected = best;
+
+    // Panels: 8 px cells mostly of the panel grey, one-cell gaps (text) closed, joined.
+    constexpr u32 C = 8, CW = W / C, CH = H / C;
+    std::vector<u8> cells(size_t{CW} * CH, 0);
+    for (u32 cy = 0; cy < CH; ++cy) {
+        for (u32 cx = 0; cx < CW; ++cx) {
+            u32 n = 0;
+            for (u32 y = 0; y < C; y += 2) {
+                for (u32 x = 0; x < C; x += 2) {
+                    n += is_panel(TreeLeft + cx * C + x, TreeTop + cy * C + y) ? 1 : 0;
+                }
+            }
+            cells[size_t{cy} * CW + cx] = n >= 10 ? 1 : 0;
+        }
+    }
+    std::vector<u8> closed = cells;
+    for (u32 cy = 0; cy < CH; ++cy) {
+        for (u32 cx = 1; cx + 1 < CW; ++cx) {
+            const size_t i = size_t{cy} * CW + cx;
+            if (!cells[i] && cells[i - 1] && cells[i + 1]) {
+                closed[i] = 1;
+            }
+        }
+    }
+    for (u32 cy = 1; cy + 1 < CH; ++cy) {
+        for (u32 cx = 0; cx < CW; ++cx) {
+            const size_t i = size_t{cy} * CW + cx;
+            if (!cells[i] && cells[i - CW] && cells[i + CW]) {
+                closed[i] = 1;
+            }
+        }
+    }
+    std::vector<u32> stack;
+    for (u32 start = 0; start < CW * CH; ++start) {
+        if (closed[start] != 1) {
+            continue;
+        }
+        u32 x0 = CW, y0 = CH, x1 = 0, y1 = 0, n = 0;
+        closed[start] = 2;
+        stack.push_back(start);
+        while (!stack.empty()) {
+            const u32 i = stack.back();
+            stack.pop_back();
+            const u32 cx = i % CW, cy = i / CW;
+            x0 = std::min(x0, cx), x1 = std::max(x1, cx);
+            y0 = std::min(y0, cy), y1 = std::max(y1, cy);
+            ++n;
+            const u32 next[4] = {cx > 0 ? i - 1 : i, cx + 1 < CW ? i + 1 : i,
+                                 cy > 0 ? i - CW : i, cy + 1 < CH ? i + CW : i};
+            for (const u32 j : next) {
+                if (closed[j] == 1) {
+                    closed[j] = 2;
+                    stack.push_back(j);
+                }
+            }
+        }
+        const u32 w = x1 - x0 + 1, h = y1 - y0 + 1;
+        // Node panels are ~90-320 x 50-140 px; most of their box is grey.
+        if (w >= 10 && w <= 45 && h >= 5 && h <= 20 && n * 2 >= w * h) {
+            layout.tree_nodes.push_back(Rect{TreeLeft + x0 * C, TreeTop + y0 * C,
+                                             TreeLeft + (x1 + 1) * C, TreeTop + (y1 + 1) * C});
+        }
+    }
+}
+
 } // Anonymous namespace
 
 void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels, bool bgra,
@@ -184,6 +333,21 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
             layout.bar_runs.emplace_back(run_start, last_ink + 1);
         }
     }
+    FindTree(layout, [&](u32 x, u32 y) { return at(x, y) == Gold; },
+             [&](u32 x, u32 y) {
+                 const u32 px = std::min(width - 1, static_cast<u32>(x * scale_x));
+                 const u32 py = std::min(height - 1, static_cast<u32>(y * scale_y));
+                 const u8* p = pixels.data() + (size_t{py} * pitch_pixels + px) * 4;
+                 const int r = bgra ? p[2] : p[0];
+                 const int g = p[1];
+                 const int b = bgra ? p[0] : p[2];
+                 // The panels' grey (0x38-0x70), not the darker backdrop nor the lines.
+                 return g >= 0x38 && g <= 0x70 && std::max({r, g, b}) - std::min({r, g, b}) < 24;
+             });
+    if (layout.tree_selected) {
+        // The node labels aren't list rows.
+        bands.clear();
+    }
     for (const Band& band : bands) {
         // Items are indented under their headings (x 412 against 384).
         if (band.left < 400 || band.left > 445) {
@@ -220,6 +384,27 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
         LOG_INFO(Render_Vulkan, "Menu probe: prompt boxes L2 {} R2 {} details {} options {} back {}",
                  layout.zones[0], layout.zones[1], layout.zones[2], layout.zones[3],
                  layout.zones[4]);
+    }
+    {
+        // The skill tree, when its selection or panels change.
+        static Rect logged_sel{};
+        static size_t logged_nodes = ~size_t{0};
+        static u32 tree_lines = 0;
+        const Rect sel = layout.tree_selected.value_or(Rect{});
+        if (tree_lines < 300 && (sel.x0 != logged_sel.x0 || sel.y0 != logged_sel.y0 ||
+                                 sel.x1 != logged_sel.x1 || layout.tree_nodes.size() != logged_nodes)) {
+            ++tree_lines;
+            logged_sel = sel;
+            logged_nodes = layout.tree_nodes.size();
+            std::string nodes;
+            for (size_t i = 0; i < layout.tree_nodes.size() && i < 24; ++i) {
+                const Rect& r = layout.tree_nodes[i];
+                nodes += fmt::format(" [{},{} {}x{}]", r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+            }
+            LOG_INFO(Render_Vulkan, "Menu probe: tree selected {} [{},{} {}x{}], {} panels:{}",
+                     layout.tree_selected.has_value(), sel.x0, sel.y0, sel.x1 - sel.x0,
+                     sel.y1 - sel.y0, layout.tree_nodes.size(), nodes);
+        }
     }
     if (layout.items.size() < 3) {
         // No list on this page: the prompt boxes still count.

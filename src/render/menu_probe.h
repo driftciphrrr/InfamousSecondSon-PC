@@ -65,8 +65,27 @@ constexpr CardRect CardSamples[2] = {{1220, 250, 1550, 450}, {1265, 460, 1660, 6
 constexpr int CardCells = 32; ///< 8 x 4 cells
 using CardColours = std::array<std::array<float, 3>, CardCells>;
 
+/// The POWERS page (skill tree) left of its info panel. The selected node has four gold corner
+/// brackets around it, each with a small solid triangle in its inner corner (~10 px); the nodes
+/// are grey panels (measured on one screenshot, 2026-11-02).
+constexpr u32 TreeLeft = 40;
+constexpr u32 TreeTop = 120;
+constexpr u32 TreeRight = 1270;
+constexpr u32 TreeBottom = 1010;
+struct Rect {
+    u32 x0, y0, x1, y1;
+    bool Contains(float x, float y, float margin = 0.0f) const {
+        return x >= static_cast<float>(x0) - margin && x < static_cast<float>(x1) + margin &&
+               y >= static_cast<float>(y0) - margin && y < static_cast<float>(y1) + margin;
+    }
+};
+
 struct Layout {
     std::vector<Item> items;
+    /// The skill tree's selected node (its brackets' outer corners), when the page shows.
+    std::optional<Rect> tree_selected;
+    /// The skill tree's node panels (grey; locked or coloured ones may be missing).
+    std::vector<Rect> tree_nodes;
     /// Mean colour of each cell of CardSamples (0-255).
     CardColours cards[2] = {};
     int selected = -1; ///< The gold item, -1 when none is.

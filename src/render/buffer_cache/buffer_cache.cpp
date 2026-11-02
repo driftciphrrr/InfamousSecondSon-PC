@@ -33,6 +33,29 @@ static BufferCache* g_discard_cache = nullptr;
 static u64 g_arena_discards = 0;
 static u64 g_arena_discard_bytes = 0;
 
+/// The particle arena half being refilled (ParticleArenaDiscardHook) until the GPU thread has
+/// dropped its GPU data, 0 for none: the game's main thread doesn't wait for that (it did, a
+/// fifth of its time, 2026-11-02 log). Meanwhile touching it needs no copy back (its GPU data is
+/// dead) and copies back made earlier mustn't be written over what the game writes there.
+static constexpr u64 ArenaHalf = 0x1E00000ULL;
+static std::atomic<VAddr> g_dead_half{0};
+/// Copies back being written to memory (FinishReadback): the hook waits for these before the
+/// game writes, each having seen the half or finished before it was set.
+static std::atomic<u32> g_writing_back{0};
+
+static bool AsyncArenaDiscard() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("INFAMOUS_ASYNC_ARENA_DISCARD");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
+static bool InDeadHalf(VAddr start, u64 size) {
+    const VAddr half = g_dead_half.load();
+    return half != 0 && start >= half && start + size <= half + ArenaHalf;
+}
+
 static constexpr size_t GDS_BUFFER_SIZE = 64_KB;
 static constexpr size_t STREAM_BUFFER_SIZE = 128_MB;
 // Memory is made resident in aligned granules of this size. Sparse binds get slower the more is
@@ -240,6 +263,11 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         SettleReadbacks(window_start, window_end);
         DownloadMemory(arena, window_start, window_end - window_start);
     };
+    if (!assume_locks && InDeadHalf(device_addr, size)) {
+        // The particle arena half being refilled: its GPU data is dead, nothing to copy back.
+        memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, is_write);
+        return;
+    }
     if (assume_locks) {
         // The GPU thread touched the memory itself, so it has to wait for the GPU.
         download();
@@ -765,7 +793,7 @@ void BufferCache::ReadbackThread(std::stop_token token) {
 }
 
 void BufferCache::DiscardDeadGpuData(VAddr device_addr, u64 size) {
-    liverpool->SendOrderedCommand([this, device_addr, size] {
+    const auto discard = [this, device_addr, size] {
         const VAddr end = device_addr + size;
         // Copies back still in flight over the range won't be written back: their ranges are
         // put back first and then dropped with the rest.
@@ -787,7 +815,21 @@ void BufferCache::DiscardDeadGpuData(VAddr device_addr, u64 size) {
                      static_cast<double>(g_arena_discard_bytes) / 1800.0 / 1048576.0);
             g_arena_discard_bytes = 0;
         }
-    });
+        // Done: copies back may be written there again (a newer half set meanwhile stays).
+        VAddr expected = device_addr;
+        g_dead_half.compare_exchange_strong(expected, 0);
+    };
+    if (!AsyncArenaDiscard()) {
+        liverpool->SendOrderedCommand(discard);
+        return;
+    }
+    // The GPU thread runs it before the next packet it reads (it serves commands between
+    // packets), so before any of the frame refilling the half; the game goes on meanwhile.
+    g_dead_half.store(device_addr);
+    while (g_writing_back.load() != 0) {
+        std::this_thread::yield();
+    }
+    liverpool->SendCommand(discard);
 }
 
 // inFAMOUS Second Son's particle arena is two 30 MB halves at [eboot+0x7d3eb10], alternating by
@@ -825,11 +867,27 @@ bool BufferCache::FinishReadback(Readback& readback, bool ahead) {
         return false;
     }
     readback.staging.Invalidate();
-    for (const auto& copy : readback.copies) {
-        auto* dst_addr = std::bit_cast<u8*>(readback.arena_base + copy.srcOffset);
-        memory->TryWriteBacking(
-            dst_addr, readback.staging.mapped + (copy.dstOffset - readback.staging.offset),
-            copy.size);
+    {
+        // Not over the particle arena half the game is refilling (g_dead_half).
+        g_writing_back.fetch_add(1);
+        const VAddr dead = g_dead_half.load();
+        for (const auto& copy : readback.copies) {
+            const VAddr dst = readback.arena_base + copy.srcOffset;
+            const u8* src = readback.staging.mapped + (copy.dstOffset - readback.staging.offset);
+            const auto write = [&](VAddr begin, VAddr end) {
+                if (begin < end) {
+                    memory->TryWriteBacking(std::bit_cast<u8*>(begin), src + (begin - dst),
+                                            end - begin);
+                }
+            };
+            if (dead == 0) {
+                write(dst, dst + copy.size);
+            } else {
+                write(dst, std::min<VAddr>(dst + copy.size, dead));
+                write(std::max<VAddr>(dst, dead + ArenaHalf), dst + copy.size);
+            }
+        }
+        g_writing_back.fetch_sub(1);
     }
     // The GPU thread marks a readback stale before it marks the memory GPU modified again,
     // which takes the region locks held while checking here, so a newer write keeps its mark.

@@ -492,6 +492,23 @@ private:
         log_top("own", thread.own, NumTopOwn);
         log_top("total", thread.inclusive, light ? 30 : NumTopInclusive);
         log_top("at", thread.own_at, light ? 0 : NumTopAt);
+        if (!light) {
+            // The same by source line: the costs inside the big functions.
+            std::unordered_map<std::string, u64> by_line;
+            for (const auto& [address, samples] : thread.own_at) {
+                by_line[LineOf(address)] += samples;
+            }
+            std::vector<std::pair<std::string, u64>> lines(by_line.begin(), by_line.end());
+            const size_t num = std::min<size_t>(60, lines.size());
+            std::partial_sort(lines.begin(), lines.begin() + num, lines.end(),
+                              [](const auto& a, const auto& b) { return a.second > b.second; });
+            for (size_t i = 0; i < num; ++i) {
+                LOG_INFO(Common, "Sampler: {} line {:5.1f}% {}", thread.name,
+                         static_cast<double>(lines[i].second) * 100.0 /
+                             static_cast<double>(thread.samples),
+                         lines[i].first);
+            }
+        }
 
         struct Call {
             u64 caller;
@@ -560,13 +577,29 @@ private:
         return fmt::format("{}+{:#x}", ModuleName(module), offset);
     }
 
+    /// The source file and line of an address of the exe ("?" without them).
+    std::string LineOf(u64 address) {
+        SymbolName(address); // loads the symbols
+        IMAGEHLP_LINE64 line{};
+        line.SizeOfStruct = sizeof(line);
+        DWORD displacement{};
+        if (symbols_ready && SymGetLineFromAddr64(GetCurrentProcess(), address, &displacement, &line)) {
+            std::string_view file{line.FileName};
+            if (const auto slash = file.find_last_of("\/"); slash != std::string_view::npos) {
+                file = file.substr(slash + 1);
+            }
+            return fmt::format("{}:{}", file, line.LineNumber);
+        }
+        return "?";
+    }
+
     /// The function at an address of the exe, from InfamousSecondSon.pdb beside it; empty
     /// without the PDB. Only the sampler thread uses DbgHelp.
     std::string SymbolName(u64 address) {
         if (!symbols_tried) {
             symbols_tried = true;
             SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS |
-                          SYMOPT_NO_PROMPTS);
+                          SYMOPT_NO_PROMPTS | SYMOPT_LOAD_LINES);
             std::array<char, MAX_PATH> path{};
             const DWORD length = GetModuleFileNameA(nullptr, path.data(), MAX_PATH);
             std::string dir{path.data(), length};

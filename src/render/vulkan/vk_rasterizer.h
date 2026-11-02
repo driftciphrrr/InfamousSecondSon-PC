@@ -556,6 +556,12 @@ private:
         return !(env && env[0] == '0');
     }();
     bool repeat_lookup_off{};
+    /// INFAMOUS_CEILING_SKIP_BIND=1 (measurement only, wrong visuals): repeats of the same
+    /// pipeline keep the draw before's descriptors, nothing bound or synchronised for them.
+    const bool ceiling_skip_bind = [] {
+        const char* env = std::getenv("INFAMOUS_CEILING_SKIP_BIND");
+        return env && env[0] == '1';
+    }();
     /// Whether RebindRepeatAll bound any stage anew.
     bool repeat_stages_rebound{};
     u32 repeat_lookup_check{};

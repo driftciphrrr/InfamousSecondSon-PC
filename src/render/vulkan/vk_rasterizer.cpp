@@ -987,13 +987,21 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
             }
         }
     }
-    if (rebind_all && !RebindRepeatAll(pipeline, is_indexed, index_offset, changed_hw_stages)) {
+    // Measurement: what all the per-draw binding of repeats costs (same pipeline only, so the
+    // draw before's descriptors match the layout).
+    const bool skip_bind = ceiling_skip_bind && !new_pipeline;
+    if (skip_bind) {
+        changed_hw_stages = 0;
+    }
+    if (rebind_all && !skip_bind &&
+        !RebindRepeatAll(pipeline, is_indexed, index_offset, changed_hw_stages)) {
         ++repeat_reasons[TargetSampled];
         LogRepeatReasons();
         last.valid = false;
         return false;
     }
-    if (rebind_buffers && !RebindRepeatBuffers(last.pipeline, is_indexed, index_offset)) {
+    if (rebind_buffers && !skip_bind &&
+        !RebindRepeatBuffers(last.pipeline, is_indexed, index_offset)) {
         ++repeat_reasons[BeforeHugeBinding];
         LogRepeatReasons();
         last.valid = false;
@@ -1026,7 +1034,9 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
     // draw before still hold in this render pass.
     const bool all_kept = rebind_all && !repeat_stages_rebound &&
                           std::memcmp(&push_data, &last.push_data, sizeof(push_data)) == 0;
-    if (all_kept) {
+    if (skip_bind) {
+        last.cpu_generation = Render::cpu_modified_generation.load(std::memory_order_acquire);
+    } else if (all_kept) {
         last.cpu_generation = Render::cpu_modified_generation.load(std::memory_order_acquire);
         Common::Perf::Count(Common::Perf::Counter::RepeatDescriptorsKept);
         Common::Perf::Count(Common::Perf::Counter::RepeatFullRebinds);
@@ -2084,7 +2094,7 @@ void Rasterizer::DrawIndirectNow(bool is_indexed, const IndirectDraw& indirect) 
     // It binds its own pipeline, descriptors and push constants within the same render pass,
     // which a repeat of the direct draw before would otherwise draw with.
     repeat_draw.valid = false;
-    if (!draw_pipe && MergeCensus::Active()) {
+    if (MergeCensus::Active()) {
         merge_census.Interrupt();
     }
     scheduler.ResumeRecordingThread();
@@ -2566,7 +2576,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
 }
 
 void Rasterizer::CensusDraw(const GraphicsPipeline* pipeline, bool is_indexed) {
-    if (draw_pipe || !MergeCensus::Active()) {
+    if (!MergeCensus::Active()) {
         return;
     }
     auto draw = census_bindings;
@@ -2581,6 +2591,7 @@ void Rasterizer::CensusDraw(const GraphicsPipeline* pipeline, bool is_indexed) {
     };
     u64 handles = 0xCBF29CE484222325ULL;
     u64 offsets = handles;
+    u64 textures = handles;
     for (const auto& write : set_writes) {
         mix(handles, write.dstBinding | (u64(write.descriptorType) << 32));
         mix(handles, write.descriptorCount);
@@ -2592,17 +2603,19 @@ void Rasterizer::CensusDraw(const GraphicsPipeline* pipeline, bool is_indexed) {
                 mix(offsets, info.range);
             } else if (write.pImageInfo) {
                 const auto& info = write.pImageInfo[i];
-                mix(handles, reinterpret_cast<u64>(static_cast<VkImageView>(info.imageView)));
-                mix(handles, reinterpret_cast<u64>(static_cast<VkSampler>(info.sampler)));
-                mix(handles, static_cast<u64>(info.imageLayout));
+                mix(textures, reinterpret_cast<u64>(static_cast<VkImageView>(info.imageView)));
+                mix(textures, reinterpret_cast<u64>(static_cast<VkSampler>(info.sampler)));
+                mix(textures, static_cast<u64>(info.imageLayout));
             } else if (write.pTexelBufferView) {
                 mix(handles,
                     reinterpret_cast<u64>(static_cast<VkBufferView>(write.pTexelBufferView[i])));
             }
         }
     }
-    draw.handles = handles;
-    draw.offsets = offsets;
+    // Nothing written: the draw before's descriptors were kept (Record carries them on).
+    draw.handles = set_writes.empty() ? 0 : handles;
+    draw.offsets = set_writes.empty() ? 0 : offsets;
+    draw.textures = set_writes.empty() ? 0 : textures;
     u64 push_fixed = 0xCBF29CE484222325ULL;
     for (const float value : {push_data.xoffset, push_data.yoffset, push_data.xscale,
                               push_data.yscale}) {

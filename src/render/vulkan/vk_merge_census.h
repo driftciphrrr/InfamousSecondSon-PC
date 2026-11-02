@@ -40,6 +40,8 @@ public:
         u64 handles{};
         /// Descriptor buffer offsets and ranges.
         u64 offsets{};
+        /// Image views, samplers and layouts.
+        u64 textures{};
         /// Push constants other than the buffer offsets, and those.
         u64 push_fixed{};
         u64 push_offsets{};
@@ -73,6 +75,7 @@ public:
         Pass,
         State,
         Handles,
+        Textures,
         IndexBuffer,
         VertexBuffers,
         Push,
@@ -95,7 +98,12 @@ public:
         EndRuns();
     }
 
-    void Record(const DrawState& draw) {
+    void Record(DrawState draw) {
+        if (draw.handles == 0 && have_last && draw.pipeline == last.pipeline) {
+            draw.handles = last.handles;
+            draw.offsets = last.offsets;
+            draw.textures = last.textures;
+        }
         const u64 frame = Common::Perf::FrameNumber();
         if (frame != last_frame) {
             last_frame = frame;
@@ -145,6 +153,9 @@ private:
         }
         if (draw.state_serial != last.state_serial) {
             return {false, SameBuffers, State};
+        }
+        if (draw.textures != last.textures) {
+            return {false, SameBuffers, Textures};
         }
         if (draw.handles != last.handles) {
             return {false, SameBuffers, Handles};
@@ -235,13 +246,13 @@ private:
                  "before: {:.0f} with the same buffers, {:.0f} with vertex buffers shifted by "
                  "whole vertices, {:.0f} with other vertex buffer offsets, {:.0f} with other "
                  "descriptor buffer offsets; not mergeable as first in the frame {:.0f}, other "
-                 "pipeline {:.0f}, render pass {:.0f}, state registers {:.0f}, buffers or "
+                 "pipeline {:.0f}, render pass {:.0f}, state registers {:.0f}, buffers {:.0f}, "
                  "textures {:.0f}, index buffer {:.0f}, vertex buffers {:.0f}, push constants "
                  "{:.0f}",
                  frames, per(draws), per(classes[SameBuffers]), per(classes[VertexShift]),
                  per(classes[VertexOffsets]), per(classes[BufferOffsets]), per(breaks[First]),
                  per(breaks[Pipeline]), per(breaks[Pass]), per(breaks[State]),
-                 per(breaks[Handles]), per(breaks[IndexBuffer]), per(breaks[VertexBuffers]),
+                 per(breaks[Handles]), per(breaks[Textures]), per(breaks[IndexBuffer]), per(breaks[VertexBuffers]),
                  per(breaks[Push]));
         LOG_INFO(Render_Vulkan,
                  "Merge census: draws in runs by run length, without other descriptor offsets: "

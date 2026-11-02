@@ -265,7 +265,12 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
     };
     if (!assume_locks && InDeadHalf(device_addr, size)) {
         // The particle arena half being refilled: its GPU data is dead, nothing to copy back.
-        memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, is_write);
+        // As a copy back would end: unmarked under the region locks (the GPU thread's discard
+        // may unmark it at the same time), then written by the CPU.
+        memory_tracker->UnmarkRegionAsGpuModifiedIf(device_addr, size, [] { return true; });
+        if (is_write) {
+            memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+        }
         return;
     }
     if (assume_locks) {
@@ -804,11 +809,12 @@ void BufferCache::DiscardDeadGpuData(VAddr device_addr, u64 size) {
             }
         }
         u64 bytes = 0;
-        memory_tracker->ForEachDownloadRange<false>(device_addr, size, [&](u64 addr, u64 range) {
-            gpu_modified_ranges.Subtract(addr, range);
+        memory_tracker->ForEachDownloadRange<false>(device_addr, size, [&](u64, u64 range) {
             bytes += range;
         });
-        memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
+        // All of it: pages the game wrote meanwhile were unmarked in the tracker already.
+        gpu_modified_ranges.Subtract(device_addr, size);
+        memory_tracker->UnmarkRegionAsGpuModifiedIf(device_addr, size, [] { return true; });
         g_arena_discard_bytes += bytes;
         if (++g_arena_discards % 1800 == 0) {
             LOG_INFO(Render, "Particle arena: {:.2f} MB of dead GPU data dropped a frame",

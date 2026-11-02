@@ -324,6 +324,7 @@ private:
         u8 skip{};
     };
     std::vector<HotWindow> hot_windows;
+    void BenchHostVisibleVram(u32 arena_type_bits);
     struct ReadbackStats {
         u64 on_fault{};
         u64 joined{};

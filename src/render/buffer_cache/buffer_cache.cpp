@@ -51,6 +51,13 @@ static bool AsyncArenaDiscard() {
     return enabled;
 }
 
+/// What a game thread's wait for a copy back is made of, summed over the report period: the GPU
+/// command thread taking it up (pickup_ns), then the GPU getting to the copy, and the bytes.
+static std::atomic<u64> g_fault_gpu_wait_ns{0};
+static std::atomic<u64> g_fault_waits{0};
+static std::atomic<u64> g_fault_bytes{0};
+static std::atomic<u64> g_fault_total_ns{0};
+
 static bool InDeadHalf(VAddr start, u64 size) {
     const VAddr half = g_dead_half.load();
     return half != 0 && start >= half && start + size <= half + ArenaHalf;
@@ -151,6 +158,8 @@ BufferCache::BufferCache(const Render::Vk::Instance& instance_, Render::Vk::Sche
                        reqs.memoryTypeBits)
             .value();
 
+    BenchHostVisibleVram(reqs.memoryTypeBits);
+
     const u64 bda_pagetable_size =
         (blocks_per_arena_page * NUM_ARENA_PAGES) * sizeof(vk::DeviceAddress);
     fault_manager = std::make_unique<FaultManager>(instance, scheduler, *this, block_shift,
@@ -227,6 +236,58 @@ BufferCache::BufferCache(const Render::Vk::Instance& instance_, Render::Vk::Sche
 
 BufferCache::~BufferCache() = default;
 
+void BufferCache::BenchHostVisibleVram(u32 arena_type_bits) {
+    // INFAMOUS_BAR_BENCH=1: how fast the CPU reads video memory it can map (resizable BAR), to
+    // tell whether game threads could read GPU output there instead of waiting for copies back.
+    const char* env = std::getenv("INFAMOUS_BAR_BENCH");
+    if (!env || env[0] != '1') {
+        return;
+    }
+    const auto& props = instance.GetMemoryProperties();
+    const auto wanted =
+        vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible;
+    for (u32 i = 0; i < props.memoryTypeCount; ++i) {
+        const auto& type = props.memoryTypes[i];
+        if ((type.propertyFlags & wanted) != wanted) {
+            continue;
+        }
+        const u64 heap = props.memoryHeaps[type.heapIndex].size;
+        constexpr u64 Size = 32_MB;
+        const auto device = instance.GetDevice();
+        const vk::MemoryAllocateInfo alloc_info = {.allocationSize = Size, .memoryTypeIndex = i};
+        vk::DeviceMemory memory{};
+        if (device.allocateMemory(&alloc_info, nullptr, &memory) != vk::Result::eSuccess) {
+            LOG_INFO(Render, "BAR bench: type {} (heap {} MB) can't be allocated", i, heap >> 20);
+            continue;
+        }
+        void* mapped = nullptr;
+        if (device.mapMemory(memory, 0, Size, {}, &mapped) != vk::Result::eSuccess) {
+            device.freeMemory(memory);
+            continue;
+        }
+        std::vector<u8> out(Size);
+        std::memset(mapped, 1, Size);
+        const auto time = [&](u64 chunk) {
+            const auto start = std::chrono::steady_clock::now();
+            for (u64 offset = 0; offset < Size; offset += chunk) {
+                std::memcpy(out.data() + offset, static_cast<u8*>(mapped) + offset, chunk);
+            }
+            const double secs =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            return static_cast<double>(Size) / secs / 1e9;
+        };
+        const double big = time(Size);
+        const double small = time(4_KB);
+        LOG_INFO(Render,
+                 "BAR bench: type {} flags {} heap {} MB (resizable BAR: {}), sparse arena may "
+                 "use it: {}; CPU reads {:.2f} GB/s in one copy, {:.2f} GB/s in 4 KB copies",
+                 i, vk::to_string(type.propertyFlags), heap >> 20, heap > 256_MB ? "yes" : "no",
+                 (arena_type_bits >> i & 1) != 0, big, small);
+        device.unmapMemory(memory);
+        device.freeMemory(memory);
+    }
+}
+
 void BufferCache::TickFrame() {
     if (std::exchange(fault_process_pending, false)) {
         fault_manager->ProcessFaultBuffer();
@@ -295,7 +356,26 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
                 readback = nullptr;
             }
         });
-        if (readback && !FinishReadback(*readback)) {
+        const auto picked = std::chrono::steady_clock::now();
+        if (readback) {
+            u64 bytes = 0;
+            for (const auto& copy : readback->copies) {
+                bytes += copy.size;
+            }
+            g_fault_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        }
+        const bool finished = !readback || FinishReadback(*readback);
+        if (readback) {
+            const auto done = std::chrono::steady_clock::now();
+            g_fault_gpu_wait_ns.fetch_add(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(done - picked).count(),
+                std::memory_order_relaxed);
+            g_fault_total_ns.fetch_add(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(done - asked).count(),
+                std::memory_order_relaxed);
+            g_fault_waits.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!finished) {
             // The GPU wrote the memory again after the copy was recorded.
             liverpool->SendOrderedCommand(download);
         }
@@ -741,6 +821,17 @@ void BufferCache::PrefetchReadbacks() {
                  static_cast<double>(readback_stats.writer_age) /
                      static_cast<double>(std::max<u64>(readback_stats.on_queue, 1)),
                  readback_stats.released);
+        {
+            const double waits =
+                static_cast<double>(std::max<u64>(g_fault_waits.exchange(0), 1));
+            LOG_INFO(Render,
+                     "Readbacks: game thread waits for their own copies: {:.0f}, {:.2f} ms each "
+                     "in all, of it {:.2f} ms after the GPU thread took them up (the GPU getting "
+                     "to the copy), {:.0f} KB each",
+                     waits, static_cast<double>(g_fault_total_ns.exchange(0)) / waits / 1e6,
+                     static_cast<double>(g_fault_gpu_wait_ns.exchange(0)) / waits / 1e6,
+                     static_cast<double>(g_fault_bytes.exchange(0)) / waits / 1024.0);
+        }
         LOG_INFO(Render, "Readbacks: game thread faults by buffer bound for writing: {}",
                  WrittenBindingReport());
         readback_stats = {};

@@ -26,6 +26,7 @@
 #include "shader_translator/runtime_info.h"
 #include "render/amdgpu/liverpool.h"
 #include "render/buffer_cache/buffer.h"
+#include "render/host_shaders/debris_light_walk_vert.h"
 #include "render/host_shaders/particle_light_walk_vert.h"
 #include "render/buffer_cache/region_manager.h"
 #include "render/cache_storage.h"
@@ -2013,6 +2014,8 @@ std::optional<std::vector<u32>> PipelineCache::GetGameShader(u64 hash, Shader::H
     static const std::array shaders{
         GameShader{0xbbd2d927, Shader::HwStage::Vertex, 0xf10abf464edb4b75ull,
                    std::span<const u32>{PARTICLE_LIGHT_WALK_VERT}},
+        GameShader{0x3ab1ca58, Shader::HwStage::Vertex, 0x1ceba1f3fa112a9dull,
+                   std::span<const u32>{DEBRIS_LIGHT_WALK_VERT}},
     };
     if (!enabled) {
         return std::nullopt;

@@ -116,6 +116,9 @@ struct Image : public Common::LRUNode<> {
     }
 
     ImageView& FindView(const ImageViewInfo& view_info, bool ensure_guest_samples = true);
+    /// The view made already for this view info, if any and the samples need no change; makes
+    /// nothing (for draw workers).
+    const ImageView* PeekView(const ImageViewInfo& view_info) const;
 
     using Barriers = SmallVector<vk::ImageMemoryBarrier2, 32>;
     void GetBarriers(Barriers& out_barriers, vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,

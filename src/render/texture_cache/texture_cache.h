@@ -152,6 +152,29 @@ public:
         return image_id;
     }
 
+    /// For draw workers, while nothing changes the cache: what a binding's key found, if it
+    /// still holds as FindImageCached would take it, without marking anything used.
+    [[nodiscard]] std::optional<std::pair<ImageId, ImageDesc>> PeekBindingLookup(
+        std::span<const u32> key) {
+        const auto& lookup = binding_lookups[HashBindingKey(key) % binding_lookups.size()];
+        if (lookup.generation == 0 || lookup.key_size != key.size() ||
+            !std::equal(key.begin(), key.end(), lookup.key.begin())) {
+            return std::nullopt;
+        }
+        if (lookup.generation != image_generation) {
+            // As UseBindingLookup checks it: no image added or removed over its memory since.
+            bool changed = false;
+            ForEachPage(lookup.address, lookup.size, [&](u64 page) {
+                const u64* stamp = page_stamps.find(page);
+                changed |= stamp && *stamp > lookup.generation;
+            });
+            if (changed) {
+                return std::nullopt;
+            }
+        }
+        return std::pair{lookup.image_id, lookup.desc};
+    }
+
     /// Retrieves image whose address matches provided
     [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
 
@@ -470,7 +493,7 @@ private:
     void GarbageCollectImages();
 
     static constexpr size_t MaxBindingKeyDwords = 24;
-    static constexpr size_t NumBindingLookups = 2048;
+    static constexpr size_t NumBindingLookups = 16384;
 
     /// What a binding's key found, see FindImageCached.
     struct BindingLookup {

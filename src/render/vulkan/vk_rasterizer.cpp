@@ -80,6 +80,10 @@ struct Rasterizer::DrawWorker {
     std::vector<BoundBuffer> accesses;
     std::vector<Render::ImageId> images;
     u32 draws{};
+    /// The pipeline the part's draws bind now.
+    const GraphicsPipeline* pipeline{};
+    /// Stages whose textures were found one by one (WorkerResolveTextures).
+    u32 textures_resolved{};
 
     std::jthread thread;
 
@@ -4740,7 +4744,7 @@ constexpr u32 MinStretchDraws = 48;
 constexpr u32 MinPartDraws = 16;
 constexpr u32 MaxStretchDraws = 4096;
 /// Each part's share of the stream buffer, for the memory its draws copy.
-constexpr u64 WorkerStreamBytes = 1ULL << 20;
+constexpr u64 WorkerStreamBytes = 4ULL << 20;
 
 /// Why a worker left a draw to stage B.
 enum WorkerStop : u32 {
@@ -4755,6 +4759,7 @@ enum WorkerStop : u32 {
     StopBufferUpload,
     StopBufferHazard,
     StopTextureMemo,
+    StopTextureLookup,
     StopSampler,
     StopVertexBuffer,
     StopIndexBuffer,
@@ -4765,7 +4770,8 @@ enum WorkerStop : u32 {
 constexpr std::array<std::string_view, NumWorkerStops> WorkerStopNames = {
     "bad record",       "not drawn by pipeline", "state",         "memory written",
     "DMA",              "special buffer",        "written buffer", "huge buffer",
-    "buffer upload",    "buffer barrier",        "texture set",   "new sampler",
+    "buffer upload",    "buffer barrier",        "texture set",   "texture lookup",
+    "new sampler",
     "vertex buffer",    "index buffer",          "signature size", "no room",
 };
 
@@ -4777,6 +4783,9 @@ constexpr std::array<std::string_view, NumWorkerStops> WorkerStopNames = {
     } while (false)
 
 } // Anonymous namespace
+
+/// Why WorkerResolveTextures gave up: no lookup, the image's state, no view, its layout.
+static std::array<std::atomic<u64>, 4> g_texture_peek_fails{};
 
 void Rasterizer::StartDrawWorkers(u32 count) {
     count = std::min(count, Shader::MaxDrawWorkers);
@@ -4882,6 +4891,7 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
     w.dynamic_state = {};
     w.dynamic_state.Invalidate();
     w.have_last = false;
+    w.pipeline = nullptr;
     w.accesses.clear();
     w.images.clear();
     w.draws = 0;
@@ -4928,9 +4938,16 @@ bool Rasterizer::RunRepeatStretch() {
         }
         PipePacket packet;
         std::memcpy(&packet, data, sizeof(packet));
+        // Draws of the same render state, with any pipeline drawing into the same targets:
+        // a part binds anew where the pipeline changes.
+        const auto* packet_pipeline = static_cast<const GraphicsPipeline*>(packet.pipeline);
         if (static_cast<PipeKind>(packet.kind) != PipeKind::Draw || !packet.front ||
-            packet.pipeline != last.pipeline || (packet.is_indexed != 0) != last.indexed ||
-            packet.nondynamic_serial != last.nondynamic_serial) {
+            packet.nondynamic_serial != last.nondynamic_serial || !packet_pipeline ||
+            packet_pipeline->IsCompute() ||
+            (packet_pipeline != last.pipeline &&
+             (!stretch_any_pipeline || !packet_pipeline->UsesPushDescriptors() ||
+              !RenderCompatible(packet_pipeline->GetGraphicsKey(),
+                                last.pipeline->GetGraphicsKey())))) {
             break;
         }
         stretch_packets.push_back(data);
@@ -5109,6 +5126,11 @@ void Rasterizer::LogDrawWorkers() {
         }
     }
     LOG_INFO(Render_Vulkan,
+             "Draw workers: texture lookups given up as no lookup {}, image state {}, no view {}, "
+             "layout {} (over the period)",
+             g_texture_peek_fails[0].exchange(0), g_texture_peek_fails[1].exchange(0),
+             g_texture_peek_fails[2].exchange(0), g_texture_peek_fails[3].exchange(0));
+    LOG_INFO(Render_Vulkan,
              "Draw workers: {:.1f} runs a frame in {:.1f} parts each, {:.0f} draws a frame made "
              "by the workers and stage B's part, {:.0f} left to stage B after a part stopped "
              "({:.1f} stops a frame, {:.1f} at a part's first draw, {:.1f} parts dropped); stops "
@@ -5175,8 +5197,7 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
         Common::Perf::Count(Common::Perf::Counter::ReflectionDrawsCulled);
         return true;
     }
-    if (static_cast<u32>(regs.index_buffer_type.index_type) != stretch.index_type ||
-        ((std::bit_cast<u32>(regs.depth_control) ^ stretch.depth_control) & 0x7) != 0 ||
+    if (((std::bit_cast<u32>(regs.depth_control) ^ stretch.depth_control) & 0x7) != 0 ||
         // Clears of shadow cascades and other targets: stage B keeps count of those.
         regs.depth_control.depth_func == AmdGpu::CompareFunc::Always) {
         WORKER_STOP(StopState);
@@ -5218,6 +5239,17 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
         }
     }
     const auto stages = pipeline->GetStages();
+    if (pipeline != w.pipeline) {
+        // Another pipeline: its stages are bound in full, as at the part's first draw.
+        w.have_last = false;
+        w.pipeline = pipeline;
+    }
+    // Draws after the first add their infos after the kept ones; when half the room is taken
+    // everything is bound anew, as B's full binds do, rather than the part stopping.
+    if (w.buffer_infos.size() * 2 > w.buffer_infos.capacity() ||
+        w.image_infos.size() * 2 > w.image_infos.capacity()) {
+        w.have_last = false;
+    }
     if (!w.have_last) {
         // The first draw of the part binds everything.
         w.set_writes.clear();
@@ -5302,7 +5334,7 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
 
     const auto cmdbuf = scheduler.Cmd();
     if (!w.have_last) {
-        w.dynamic_state.BindGraphicsPipeline(cmdbuf, stretch.handle);
+        w.dynamic_state.BindGraphicsPipeline(cmdbuf, pipeline->Handle());
     }
     if (!w.have_last || packet.state_serial != w.state_serial) {
         WorkerDynamicState(w, pipeline, is_indexed);
@@ -5425,6 +5457,73 @@ bool Rasterizer::WorkerBindBuffer(DrawWorker& w, const Shader::Info& stage,
     return true;
 }
 
+bool Rasterizer::WorkerResolveTextures(DrawWorker& w, const Shader::Info& stage,
+                                       boost::container::small_vector<u32, 16>& array_sizes) {
+    // A set not remembered as one (stage B remembers few, and draws made here are never
+    // remembered, so the next frame missed them again): each texture as BindTextures finds it,
+    // read only, as nothing changes the texture cache while parts are made. Whatever would make
+    // or change something (a lookup to redo, a view to make, a layout to change) is left to B.
+    boost::container::small_vector<std::pair<Render::ImageId, vk::DescriptorImageInfo>, 16>
+        resolved;
+    for (const auto& image_desc : stage.images) {
+        const auto tsharp = image_desc.GetSharp(stage);
+        const auto data_fmt = tsharp.GetDataFmt();
+        if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
+            resolved.push_back({{}, {VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral}});
+            continue;
+        }
+        if (image_desc.is_written || image_desc.NumBindings(stage) != 1 ||
+            image_desc.mip_fallback_mode != Shader::MipStorageFallbackMode::None) {
+            WORKER_STOP(StopTextureMemo);
+        }
+        const u32 flags = u32{image_desc.is_depth} << 1 | u32{image_desc.is_array} << 2;
+        const auto key = MakeKey(Render::TextureCache::BindingType::Texture, flags,
+                                 std::bit_cast<std::array<u32, sizeof(tsharp) / 4>>(tsharp),
+                                 std::array<u32, 1>{0u});
+        const auto peeked = texture_cache.PeekBindingLookup(key);
+        if (!peeked) {
+            g_texture_peek_fails[0].fetch_add(1, std::memory_order_relaxed);
+            WORKER_STOP(StopTextureLookup);
+        }
+        auto [image_id, desc] = *peeked;
+        auto* image = &texture_cache.GetImage(image_id);
+        if (const auto depth_id = texture_cache.GetAssociatedDepth(*image)) {
+            image_id = depth_id;
+            image = &texture_cache.GetImage(image_id);
+        }
+        if (desc.type != Render::TextureCache::BindingType::Texture ||
+            image->binding.needs_rebind || image->binding.is_target ||
+            image->binding.force_general || True(image->flags & Render::ImageFlagBits::Dirty) ||
+            std::ranges::find(stretch.targets, image_id) != stretch.targets.end()) {
+            g_texture_peek_fails[1].fetch_add(1, std::memory_order_relaxed);
+            WORKER_STOP(StopTextureLookup);
+        }
+        const auto* view = image->PeekView(desc.view_info);
+        const auto layout = !image->info.props.is_depth ? vk::ImageLayout::eShaderReadOnlyOptimal
+                            : image->info.props.has_stencil
+                                ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                : vk::ImageLayout::eDepthReadOnlyOptimal;
+        if (!view || image->backing->state.layout != layout) {
+            g_texture_peek_fails[view ? 3 : 2].fetch_add(1, std::memory_order_relaxed);
+            WORKER_STOP(StopTextureLookup);
+        }
+        resolved.push_back({image_id, {VK_NULL_HANDLE, *view->image_view, layout}});
+    }
+    if (w.image_infos.size() + resolved.size() + stage.samplers.size() >
+        w.image_infos.capacity()) {
+        WORKER_STOP(StopRoom);
+    }
+    for (const auto& [image_id, info] : resolved) {
+        if (image_id) {
+            w.images.push_back(image_id);
+        }
+        w.image_infos.push_back(info);
+        array_sizes.push_back(1);
+    }
+    ++w.textures_resolved;
+    return true;
+}
+
 bool Rasterizer::WorkerBindTextures(DrawWorker& w, const Shader::Info& stage,
                                     Shader::Backend::Bindings& binding, u32& write_index) {
     const u32 first_image_idx = static_cast<u32>(w.image_infos.size());
@@ -5479,17 +5578,21 @@ bool Rasterizer::WorkerBindTextures(DrawWorker& w, const Shader::Info& stage,
                 found = &entry;
             }
         }
-        if (!found || w.image_infos.size() + found->infos.size() + stage.samplers.size() >
-                          w.image_infos.capacity()) {
-            WORKER_STOP(StopTextureMemo);
-        }
-        for (size_t i = 0; i < found->ids.size(); ++i) {
-            if (const auto image_id = found->ids[i]) {
-                w.images.push_back(image_id);
+        if (found) {
+            if (w.image_infos.size() + found->infos.size() + stage.samplers.size() >
+                w.image_infos.capacity()) {
+                WORKER_STOP(StopRoom);
             }
-            w.image_infos.push_back(found->infos[i]);
+            for (size_t i = 0; i < found->ids.size(); ++i) {
+                if (const auto image_id = found->ids[i]) {
+                    w.images.push_back(image_id);
+                }
+                w.image_infos.push_back(found->infos[i]);
+            }
+            array_sizes.assign(found->array_sizes.begin(), found->array_sizes.end());
+        } else if (!WorkerResolveTextures(w, stage, array_sizes)) {
+            return false;
         }
-        array_sizes.assign(found->array_sizes.begin(), found->array_sizes.end());
     } else if (w.image_infos.size() + stage.samplers.size() > w.image_infos.capacity()) {
         WORKER_STOP(StopRoom);
     }

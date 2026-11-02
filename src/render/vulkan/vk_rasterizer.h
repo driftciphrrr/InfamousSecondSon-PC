@@ -362,7 +362,7 @@ private:
     /// Recent texture sets of each stage, found by a hash of the shader and its T#s in two slots
     /// (two-way): four kept round robin hit only ~50% in city views, which draw hundreds of
     /// materials a frame in turn.
-    static constexpr size_t TextureMemosPerStage = 64;
+    static constexpr size_t TextureMemosPerStage = 1024;
     struct StageTextureMemos {
         std::array<TextureSetMemo, TextureMemosPerStage> entries;
         /// Per pair of slots, which one to replace next.
@@ -810,6 +810,11 @@ private:
     /// order. A part that meets anything else stops there: stage B replays the parts before,
     /// drops those after and makes the rest of the run itself. See RunRepeatStretch.
     struct DrawWorker;
+    /// INFAMOUS_STRETCH_ANY_PIPELINE=0: runs given to draw workers keep to one pipeline.
+    const bool stretch_any_pipeline = [] {
+        const char* env = std::getenv("INFAMOUS_STRETCH_ANY_PIPELINE");
+        return !(env && env[0] == '0');
+    }();
     struct StretchBase {
         const GraphicsPipeline* pipeline{};
         vk::Pipeline handle{};
@@ -857,6 +862,8 @@ private:
     bool WorkerBindBuffer(DrawWorker& w, const Shader::Info& stage,
                           const Shader::BufferResource& desc, u32 write_index,
                           u32 unified_binding, u32 buffer_binding);
+    bool WorkerResolveTextures(DrawWorker& w, const Shader::Info& stage,
+                               boost::container::small_vector<u32, 16>& array_sizes);
     bool WorkerBindTextures(DrawWorker& w, const Shader::Info& stage,
                             Shader::Backend::Bindings& binding, u32& write_index);
     bool WorkerBindVertexBuffers(DrawWorker& w, const GraphicsPipeline* pipeline);

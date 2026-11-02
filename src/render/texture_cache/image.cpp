@@ -208,6 +208,18 @@ Image::Image(const Render::Vk::Instance& instance, Render::Vk::Runtime& runtime_
 
 Image::~Image() = default;
 
+const ImageView* Image::PeekView(const ImageViewInfo& view_info) const {
+    if (backing->num_samples > 1 != info.num_samples > 1) {
+        return nullptr;
+    }
+    const auto& view_infos = backing->image_view_infos;
+    const auto it = std::ranges::find(view_infos, view_info);
+    if (it == view_infos.end()) {
+        return nullptr;
+    }
+    return &(*slot_image_views)[backing->image_view_ids[std::distance(view_infos.begin(), it)]];
+}
+
 ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_samples) {
     if (ensure_guest_samples && backing->num_samples > 1 != info.num_samples > 1) {
         runtime->SetBackingSamples(this, info.num_samples);

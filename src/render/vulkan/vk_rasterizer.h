@@ -617,6 +617,19 @@ private:
     std::array<u64, 24> repeat_reasons{};
     std::array<std::array<u32, sizeof(AmdGpu::ShaderProgram) / 4>, 6> repeat_sh_diffs{};
     u64 repeat_log_frame{};
+    /// Draws in spans of draws one after another in one render pass (pipelines may switch),
+    /// by span length: <8, 8-31, 32-63, 64-255, 256+ (with INFAMOUS_REPEAT_TIMING=1).
+    std::array<u64, 5> draw_spans{};
+    u64 span_pass{};
+    u64 span_length{};
+    void EndDrawSpan() {
+        if (span_length != 0) {
+            const u32 bucket = span_length < 8 ? 0 : span_length < 32 ? 1 : span_length < 64 ? 2
+                               : span_length < 256 ? 3 : 4;
+            draw_spans[bucket] += span_length;
+        }
+        span_length = 0;
+    }
     /// INFAMOUS_REPEAT_TIMING=1: TSC ticks spent per part of DrawNow / TryRepeatDraw, logged
     /// with the repeat reasons (measurement).
     enum RepeatPart : u32 {

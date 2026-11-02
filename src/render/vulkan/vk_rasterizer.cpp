@@ -823,11 +823,17 @@ void Rasterizer::LogRepeatReasons() {
                                          : 0.0);
             }
             LOG_INFO(Render_Vulkan, "Repeat timing per frame: {}", parts);
+            LOG_INFO(Render_Vulkan,
+                     "Draw spans in one render pass per frame, draws by span length: <8: {:.0f}, "
+                     "8-31: {:.0f}, 32-63: {:.0f}, 64-255: {:.0f}, 256+: {:.0f}",
+                     draw_spans[0] / 600.0, draw_spans[1] / 600.0, draw_spans[2] / 600.0,
+                     draw_spans[3] / 600.0, draw_spans[4] / 600.0);
         }
         repeat_timing_tsc = tsc;
         repeat_timing_time = now;
         repeat_ticks = {};
         repeat_part_counts = {};
+        draw_spans = {};
     }
     repeat_reasons = {};
     repeat_sh_diffs = {};
@@ -1969,13 +1975,23 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
                                 packet.pipeline_serial, packet.last_bump_word};
     if (kind == PipeKind::Draw) {
         rasterizer->DrawNow(packet.is_indexed != 0, packet.index_offset);
+        if (rasterizer->repeat_timing) [[unlikely]] {
+            const u64 pass = rasterizer->scheduler.OpenRenderPass();
+            if (pass == 0 || pass != rasterizer->span_pass) {
+                rasterizer->EndDrawSpan();
+                rasterizer->span_pass = pass;
+            }
+            rasterizer->span_length += pass != 0;
+        }
         if (!rasterizer->draw_workers.empty() && !rasterizer->in_stretch) {
             rasterizer->front_packet = false;
             rasterizer->RunRepeatStretch();
         }
     } else if (kind == PipeKind::DrawIndirect) {
+        rasterizer->EndDrawSpan();
         rasterizer->DrawIndirectNow(packet.is_indexed != 0, indirect);
     } else {
+        rasterizer->EndDrawSpan();
         rasterizer->DispatchDirectNow();
     }
     rasterizer->front_packet = false;

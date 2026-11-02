@@ -413,6 +413,28 @@ void WindowSDL::WaitEvent() {
             ImGui::GameMenuMouse::Cancel();
         }
     };
+    // The skill tree: the mouse drives the game's own cursor (game_menu_mouse.h), so the pointer
+    // hides and the mouse is captured while it shows; back in the middle when it goes.
+    static bool tree_capture = false;
+    if (event.type == SDL_EVENT_TREE_CAPTURE) {
+        const bool tree = menu_cursor && ImGui::GameMenuMouse::CapturesMouse();
+        if (tree != tree_capture && menu_cursor) {
+            SDL_SetWindowRelativeMouseMode(window, tree);
+            if (tree) {
+                SDL_HideCursor();
+            } else {
+                int w = 0, h = 0;
+                SDL_GetWindowSize(window, &w, &h);
+                SDL_WarpMouseInWindow(window, w / 2.0f, h / 2.0f);
+                SDL_ShowCursor();
+            }
+        }
+        tree_capture = tree;
+        return;
+    }
+    if (!menu_cursor) {
+        tree_capture = false; // menu mode's end set gameplay's capture
+    }
     if (event.type == SDL_EVENT_MENU_MODE_OFF || event.type == SDL_EVENT_MENU_MODE_ON) {
         const bool on = event.type == SDL_EVENT_MENU_MODE_ON;
         if (menu_cursor != on && !ImGui::PcSettings::IsOpen() && !dialog_cursor) {
@@ -595,20 +617,6 @@ void WindowSDL::WaitEvent() {
     }
     // In the menu the mouse works it the way the game allows, with buttons: the wheel moves the
     // selection up and down and left click confirms. The game has no pointer to click items with.
-    // The skill tree: the mouse drives the game's own cursor (game_menu_mouse.h), so the pointer
-    // hides and the mouse is captured while it shows.
-    static bool tree_capture = false;
-    if (!menu_cursor) {
-        tree_capture = false; // menu mode's end set gameplay's capture
-    } else if (const bool tree = ImGui::GameMenuMouse::CapturesMouse(); tree != tree_capture) {
-        tree_capture = tree;
-        SDL_SetWindowRelativeMouseMode(window, tree);
-        if (tree) {
-            SDL_HideCursor();
-        } else {
-            SDL_ShowCursor();
-        }
-    }
     if (menu_cursor && !release_to_game) {
         using Button = Libraries::Pad::OrbisPadButtonDataOffset;
         if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&

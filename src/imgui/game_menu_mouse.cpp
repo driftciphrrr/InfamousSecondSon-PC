@@ -326,8 +326,11 @@ void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_
         bool retried = false;
     };
     static Switch s;
+    // The hub: "Spc Details" bottom left and "[G] Options and Saves" bottom right; the card pages
+    // have "[E] Back" where Details is and nothing bottom right.
     const bool hub = ::Core::GameUi::OnPauseScreen() && !layout.tree_selected &&
                      layout.zones[static_cast<int>(Probe::Zone::Details)] &&
+                     layout.zones[static_cast<int>(Probe::Zone::OptionsAndSaves)] &&
                      !layout.zones[static_cast<int>(Probe::Zone::Back)];
     int card = -1;
     if (hub && !over_prompt) {
@@ -400,6 +403,16 @@ void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_
 /// the stick by its speed (TickPress), the brackets are the cursor; a left click is Space (held
 /// while held, to buy), a right click goes back.
 
+/// Not on the tree any more (the menu or the probe gone): the window gets its pointer back.
+void EndTree() {
+    if (g_tree.exchange(false)) {
+        LOG_INFO(Frontend, "Menu mouse: skill tree off (menu left)");
+        SDL_Event event{};
+        event.type = SDL_EVENT_TREE_CAPTURE;
+        SDL_PushEvent(&event);
+    }
+}
+
 /// Overlay thread, each frame the pause menu shows: the page is the tree once its brackets were
 /// in three probes running, until they are gone for 600 ms (they blink while gliding).
 void Tree(const Probe::Layout& layout) {
@@ -419,11 +432,14 @@ void Tree(const Probe::Layout& layout) {
         LOG_INFO(Frontend, "Menu mouse: skill tree {} (mouse drives its cursor)",
                  tree ? "on" : "off");
         g_tree.store(tree);
+        SDL_Event event{};
+        event.type = SDL_EVENT_TREE_CAPTURE;
+        SDL_PushEvent(&event);
     }
 }
 
 void Reset() {
-    g_tree.store(false);
+    EndTree();
     g_card.store(-1);
     g_over_item.store(false);
     g_over_value.store(false);
@@ -514,6 +530,11 @@ public:
         // The skill tree: the pointer is hidden (the mouse drives the game's cursor), so no
         // prompt box is under it.
         int drawn_zone = zone;
+        if (zone == static_cast<int>(Probe::Zone::Details) &&
+            !layout->zones[static_cast<int>(Probe::Zone::OptionsAndSaves)]) {
+            // A card page: its bottom-left box is "[E] Back", not "Spc Details".
+            zone = static_cast<int>(Probe::Zone::Back);
+        }
         if (g_tree.load()) {
             zone = drawn_zone = -1;
             over_pc = false;
@@ -1040,7 +1061,7 @@ void CancelFollow() {
 }
 
 void Cancel() {
-    g_tree.store(false);
+    EndTree();
     g_follow.store(false);
     g_pending_step.store(Button::None);
     g_press.store(Press::None);

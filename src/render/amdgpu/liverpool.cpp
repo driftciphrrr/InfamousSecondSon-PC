@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <immintrin.h>
+
 #include <boost/preprocessor/stringize.hpp>
 
 #include "common/assert.h"
@@ -45,6 +47,12 @@ struct DrainStats {
     std::array<u32, 256> compute{};
     u32 commands{};
     u32 submit_done{};
+    /// WaitRegMem waits that weren't met at once: on a label or fence the draw recording thread
+    /// had yet to write, or on memory the game writes.
+    u32 label_waits{};
+    u32 memory_waits{};
+    u64 label_wait_ns{};
+    u64 memory_wait_ns{};
     std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
 
     void Report() {
@@ -80,6 +88,13 @@ struct DrainStats {
         }
         if (!text.empty()) {
             LOG_INFO(Render, "Draw pipe waits over 10 s, by what came next: {}", text);
+        }
+        if (label_waits != 0 || memory_waits != 0) {
+            LOG_INFO(Render,
+                     "Wait-for-memory commands over 10 s: {} on labels the draw recording thread "
+                     "had yet to write ({:.1f} ms), {} on memory the game writes ({:.1f} ms)",
+                     label_waits, static_cast<double>(label_wait_ns) / 1e6, memory_waits,
+                     static_cast<double>(memory_wait_ns) / 1e6);
         }
 
         *this = {};
@@ -1271,8 +1286,34 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
                     break;
                 }
-                while (!TestWait(*wait_reg_mem)) {
+                const bool on_label =
+                    wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
+                    std::ranges::find(pending_writes, wait_reg_mem->Address<VAddr>(),
+                                      &PendingWrite::addr) != pending_writes.end();
+                const auto wait_start = std::chrono::steady_clock::now();
+                // With 8 hardware threads or fewer this loop (12 waits, ~34 ms of a GTX 1650
+                // laptop's bridge frames, 11-02) shared a core with the thread it waited for and
+                // slowed it. Pauses between checks, growing to ~8 us, leave that core to it.
+                const bool few_threads = Common::FewCpuThreads();
+                for (u32 round = 0; !TestWait(*wait_reg_mem); ++round) {
+                    if (few_threads) {
+                        const u32 pauses = 16u << std::min(round, 4u);
+                        for (u32 i = 0; i < pauses; ++i) {
+                            _mm_pause();
+                        }
+                    }
                     YIELD_GFX();
+                }
+                const u64 waited_ns = static_cast<u64>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - wait_start)
+                        .count());
+                if (on_label) {
+                    ++drain_stats.label_waits;
+                    drain_stats.label_wait_ns += waited_ns;
+                } else {
+                    ++drain_stats.memory_waits;
+                    drain_stats.memory_wait_ns += waited_ns;
                 }
                 break;
             }

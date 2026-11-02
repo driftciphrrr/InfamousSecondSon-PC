@@ -129,6 +129,17 @@ bool OnPerformanceCore() {
     return index < classes.fast.size() && classes.fast[index];
 }
 
+bool FewCpuThreads() {
+    static const bool few = [] {
+        if (const char* env = std::getenv("INFAMOUS_FEW_CORES"); env && env[0]) {
+            return env[0] != '0';
+        }
+        const unsigned threads = std::thread::hardware_concurrency();
+        return threads != 0 && threads <= 8;
+    }();
+    return few;
+}
+
 void SetCurrentThreadPriority(ThreadPriority new_priority) {
     auto handle = GetCurrentThread();
     int windows_priority = 0;

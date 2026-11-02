@@ -431,6 +431,13 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
                                                         gpu_diagnostics) {
         _putenv_s("INFAMOUS_GPU_DIAG", "1");
     }
+    // skip_vertex_shaders = 0xdd6806a1, ... leaves out every draw with one of these vertex
+    // shaders: for telling whether a GPU hang comes from that draw (GTX 1650 device lost at the
+    // Betty fire scene, 2026-10-26, hung in VS 0xdd6806a1). Only read if added.
+    if (const auto it = values.find("skip_vertex_shaders");
+        it != values.end() && !it->second.empty()) {
+        _putenv_s("INFAMOUS_SKIP_VS", it->second.c_str());
+    }
     // gpu_profile = true times every draw and dispatch on the GPU and logs the costliest shaders
     // every 10 s. Slows the GPU while on, so like gpu_diagnostics it is only read if added.
     // gpu_profile = sampled times one frame in 500 only (a slightly slower frame every few

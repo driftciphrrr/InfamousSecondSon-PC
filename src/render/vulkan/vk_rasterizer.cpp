@@ -702,6 +702,13 @@ void Rasterizer::CollectStageSharps(const GraphicsPipeline* pipeline,
 }
 
 namespace {
+/// A draw's checkpoint detail: its vertex shader, and its pixel shader in the high half.
+u64 DrawCheckpointDetail(const GraphicsPipeline* pipeline) {
+    const auto* ps = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
+    return (pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash & 0xffffffff) |
+           (ps ? u64{ps->pgm_hash} << 32 : 0);
+}
+
 /// Why a draw wasn't made as a repeat; the first ones say why the draw before couldn't be one.
 enum RepeatReason : u32 {
     BeforeWrites,
@@ -1140,8 +1147,8 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
         cmdbuf.draw(regs.num_indices, instances, last.vertex_offset, last.instance_offset);
     }
     scheduler.ProfileWorkEnd(static_cast<u8>(CheckpointKind::Draw), DrawProfileHash(pipeline));
-    scheduler.Checkpoint(static_cast<u8>(CheckpointKind::Draw),
-                         pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);
+    scheduler.Checkpoint(static_cast<u8>(CheckpointKind::Draw), DrawCheckpointDetail(pipeline),
+                         u64{regs.num_indices} << 32 | instances);
     Render::GameMenu::OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);
     DebugState.IncDrawCall();
     Common::Perf::Count(Common::Perf::Counter::Draws);
@@ -1984,6 +1991,41 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
     rasterizer->front_packet = false;
 }
 
+namespace {
+/// settings.ini skip_vertex_shaders (INFAMOUS_SKIP_VS=<hash>,<hash>): draws with these vertex
+/// shaders are left out, to tell whether a GPU hang comes from them.
+bool IsSkippedVertexShader(const GraphicsPipeline* pipeline) {
+    static const std::vector<u64> hashes = [] {
+        std::vector<u64> list;
+        const char* env = std::getenv("INFAMOUS_SKIP_VS");
+        for (const char* p = env; p && *p;) {
+            char* end = nullptr;
+            const u64 hash = std::strtoull(p, &end, 16);
+            if (end == p) {
+                ++p;
+                continue;
+            }
+            list.push_back(hash);
+            LOG_WARNING(Render_Vulkan, "Draws with vertex shader {:#x} are left out", hash);
+            p = end;
+        }
+        return list;
+    }();
+    if (hashes.empty()) [[likely]] {
+        return false;
+    }
+    const u64 vs = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
+    if (std::find(hashes.begin(), hashes.end(), vs) == hashes.end()) {
+        return false;
+    }
+    static std::atomic<u32> skipped{};
+    if (const u32 n = ++skipped; n <= 4 || std::has_single_bit(n)) {
+        LOG_INFO(Render_Vulkan, "Left out draw {} with vertex shader {:#x}", n, vs);
+    }
+    return true;
+}
+} // Anonymous namespace
+
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     if (draw_pipe && !DrawPipe::OnStageB()) {
         if (front_lookup) {
@@ -2075,6 +2117,11 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
                                                       : pipeline_cache.GetGraphicsPipeline();
     if (!pipeline) {
         TraceSkip("D", "no pipeline (shader translating or not drawable)");
+        return;
+    }
+    if (IsSkippedVertexShader(pipeline)) [[unlikely]] {
+        repeat_draw.valid = false;
+        TraceSkip("D", "vertex shader in skip_vertex_shaders");
         return;
     }
     if (Dlss::Enabled()) [[unlikely]] {
@@ -2177,7 +2224,8 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
                     instance_offset);
     }
     scheduler.ProfileWorkEnd(static_cast<u8>(CheckpointKind::Draw), DrawProfileHash(pipeline));
-    scheduler.Checkpoint(static_cast<u8>(CheckpointKind::Draw), vs_info.pgm_hash);
+    scheduler.Checkpoint(static_cast<u8>(CheckpointKind::Draw), DrawCheckpointDetail(pipeline),
+                         u64{regs.num_indices} << 32 | regs.num_instances.NumInstances());
     Render::GameMenu::OnDraw(vs_info.pgm_hash);
     DebugState.IncDrawCall();
     Common::Perf::Count(Common::Perf::Counter::Draws);
@@ -2251,6 +2299,10 @@ void Rasterizer::DrawIndirectNow(bool is_indexed, const IndirectDraw& indirect) 
         front_packet ? front_graphics : pipeline_cache.GetGraphicsPipeline(params);
     if (!pipeline) {
         TraceSkip("DI", "no pipeline (shader translating or not drawable)");
+        return;
+    }
+    if (IsSkippedVertexShader(pipeline)) [[unlikely]] {
+        TraceSkip("DI", "vertex shader in skip_vertex_shaders");
         return;
     }
 

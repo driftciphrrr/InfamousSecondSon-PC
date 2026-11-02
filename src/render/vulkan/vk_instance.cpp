@@ -43,6 +43,7 @@ struct NotedCheckpoint {
     std::atomic<u64> marker;
     std::atomic<u64> session;
     std::atomic<u64> detail;
+    std::atomic<u64> extra;
 };
 constexpr u64 NumNotedCheckpoints = 1u << 14;
 std::array<NotedCheckpoint, NumNotedCheckpoints> noted_checkpoints{};
@@ -93,8 +94,15 @@ std::string DescribeCheckpoint(u64 marker) {
     std::string text = fmt::format("#{} {} on {}", number, CheckpointKindName(marker),
                                    CheckpointThreadName(marker));
     if (noted.marker.load(std::memory_order_relaxed) == marker) {
+        const u64 detail = noted.detail.load();
         text += fmt::format(", command buffer {}, {:#x}", noted.session.load(),
-                            noted.detail.load());
+                            detail & 0xffffffff);
+        if (detail >> 32) {
+            text += fmt::format(" ps {:#x}", detail >> 32);
+        }
+        if (const u64 extra = noted.extra.load()) {
+            text += fmt::format(", {} vertices x {} instances", extra >> 32, extra & 0xffffffff);
+        }
     }
     return text;
 }
@@ -113,7 +121,7 @@ void SetCheckpointThread(CheckpointThread thread) {
     checkpoint_thread = thread;
 }
 
-u64 NoteCheckpoint(CheckpointKind kind, u64 session, u64 detail) {
+u64 NoteCheckpoint(CheckpointKind kind, u64 session, u64 detail, u64 extra) {
     const u64 number = next_checkpoint.fetch_add(1, std::memory_order_relaxed) &
                        CheckpointNumberMask;
     const u64 marker = (u64{static_cast<u8>(kind)} << 56) |
@@ -121,6 +129,7 @@ u64 NoteCheckpoint(CheckpointKind kind, u64 session, u64 detail) {
     auto& noted = noted_checkpoints[number % NumNotedCheckpoints];
     noted.session.store(session, std::memory_order_relaxed);
     noted.detail.store(detail, std::memory_order_relaxed);
+    noted.extra.store(extra, std::memory_order_relaxed);
     noted.marker.store(marker, std::memory_order_release);
     return marker;
 }

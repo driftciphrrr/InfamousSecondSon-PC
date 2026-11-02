@@ -617,9 +617,9 @@ public:
 
     /// Marks how far the GPU got in the current command buffer, told after a device lost. Only
     /// with GPU checkpoints on (INFAMOUS_GPU_DIAG=1). kind is a CheckpointKind.
-    void Checkpoint(u8 kind, u64 detail = 0) {
+    void Checkpoint(u8 kind, u64 detail = 0, u64 extra = 0) {
         if (checkpoints) [[unlikely]] {
-            RecordCheckpoint(kind, detail);
+            RecordCheckpoint(kind, detail, extra);
         }
     }
 
@@ -714,7 +714,7 @@ public:
     static std::mutex& PresentQueueMutex(const Instance& instance);
 
 private:
-    void RecordCheckpoint(u8 kind, u64 detail);
+    void RecordCheckpoint(u8 kind, u64 detail, u64 extra);
 
     void EndSession();
 

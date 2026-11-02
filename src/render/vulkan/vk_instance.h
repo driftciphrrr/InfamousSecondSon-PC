@@ -604,7 +604,8 @@ enum class CheckpointThread : u8 {
 void SetCheckpointThread(CheckpointThread thread);
 
 /// Returns a new marker, noting what it marks (the command buffer and a detail such as a
-/// pipeline hash) to name it in the report.
-u64 NoteCheckpoint(CheckpointKind kind, u64 session, u64 detail);
+/// pipeline hash; a draw's pixel shader in the high half) to name it in the report. extra is a
+/// draw's vertex count << 32 | instance count.
+u64 NoteCheckpoint(CheckpointKind kind, u64 session, u64 detail, u64 extra = 0);
 
 } // namespace Render::Vk

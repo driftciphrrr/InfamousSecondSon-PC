@@ -34,6 +34,11 @@ bool PinCurrentThreadToPerformanceCores();
 /// CPUs whose cores are alike.
 bool OnPerformanceCore();
 
+/// Whether the CPU has 8 hardware threads or fewer (a 4-core laptop with hyper-threading). The
+/// renderer's threads then share cores with each other, and a thread spinning while it waits
+/// takes time from the one it waits for. INFAMOUS_FEW_CORES=0/1 overrides it.
+bool FewCpuThreads();
+
 void SetCurrentThreadName(const char* name);
 
 void SetThreadName(void* thread, const char* name);

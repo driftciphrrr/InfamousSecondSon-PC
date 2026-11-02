@@ -990,8 +990,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     PopPendingOperations();
 }
 
-void Scheduler::RecordCheckpoint(u8 kind, u64 detail) {
-    const u64 marker = NoteCheckpoint(static_cast<CheckpointKind>(kind), session_id, detail);
+void Scheduler::RecordCheckpoint(u8 kind, u64 detail, u64 extra) {
+    const u64 marker =
+        NoteCheckpoint(static_cast<CheckpointKind>(kind), session_id, detail, extra);
     CommandBuffer().setCheckpointNV(reinterpret_cast<const void*>(marker));
 }
 

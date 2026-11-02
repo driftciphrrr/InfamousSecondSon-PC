@@ -597,6 +597,7 @@ private:
     struct PipelineBindLayout {
         std::array<StageBindStart, 8> starts{};
         size_t writes{};
+        bool uses_dma{};
     };
     std::unordered_map<const Pipeline*, PipelineBindLayout> bind_layouts;
     /// INFAMOUS_REPEAT_SWITCH_PARTIAL=0: repeats with another pipeline bind all stages again.
@@ -607,6 +608,12 @@ private:
     /// Stages of a repeat with another pipeline bound again (hardware stage bits), ~0u for all.
     u32 SwitchChangedStages(const AmdGpu::Regs& regs, const GraphicsPipeline* from,
                             const GraphicsPipeline* to);
+    /// Whether the n-th check of a fast path against the full way is made: every 64th for
+    /// the first 256 checks, every 1024th after (each costs a full bind).
+    static bool CheckDue(u32& counter) {
+        ++counter;
+        return counter <= 256 * 64 ? counter % 64 == 0 : counter % 1024 == 0;
+    }
     /// Per pipeline, how often draws with other user data turned out repeats: collecting what a
     /// draw bound costs every draw, so pipelines whose draws each bind other buffers (most
     /// objects have their own constants) collect it only now and then. Collected while >= 0.
@@ -631,7 +638,7 @@ private:
     enum RepeatPart : u32 {
         RtLookup, RtCull, RtRebind, RtGeometry, RtDynamic, RtPush, RtRecord, RtTryFailed,
         RtRepeatDraw, RtFullDraw, RtRbSignature, RtRbBuffers, RtRbTextures, RtRbFull,
-        RtRbChecks, RtIndex, NumRepeatParts,
+        RtRbChecks, RtIndex, RtOffsets, RtRbPrologue, NumRepeatParts,
     };
     const bool repeat_timing = [] {
         const char* env = std::getenv("INFAMOUS_REPEAT_TIMING");

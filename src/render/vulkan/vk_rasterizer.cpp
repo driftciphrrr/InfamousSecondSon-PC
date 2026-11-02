@@ -807,7 +807,7 @@ void Rasterizer::LogRepeatReasons() {
                 "lookup", "cull+sharps", "rebind", "vertex+index", "dynamic state", "push",
                 "record", "failed tries", "repeat draws", "full draws", "rebind: signatures",
                 "rebind: buffers", "rebind: textures", "rebind: all stages", "rebind: checks",
-                "index buffer"};
+                "index buffer", "offsets+stages", "rebind: prologue"};
             std::string parts;
             for (u32 i = 0; i < NumRepeatParts; ++i) {
                 parts += fmt::format("{}{} {:.3f} ms ({:.0f}, {:.2f} us each)", i ? ", " : "",
@@ -995,7 +995,7 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
     }
     rebind_buffers = !rebind_all && (rebind_buffers || last.has_huge_binding);
     RepeatTick(RtCull);
-    if (++repeat_draw_check % 64 == 0) {
+    if (CheckDue(repeat_draw_check)) {
         repeat_draw_verify = true;
         // Rebound buffers sit elsewhere, so the push constants' offsets may differ.
         repeat_draw_verify_push = !rebind_buffers && !rebind_all;
@@ -1003,6 +1003,7 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
         return false;
     }
 
+    const u64 offsets_start = RepeatNow();
     // The base vertex (VGT_INDX_OFFSET) may differ: it doesn't count as state.
     const auto [vertex_offset, instance_offset] = GetDrawOffsets(
         regs, pipeline->GetStage(Shader::SwStage::Vertex), pipeline->GetFetchShader());
@@ -1030,6 +1031,7 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
                                        : ~0u;
         }
     }
+    RepeatSpan(RtOffsets, offsets_start);
     // Measurement: what all the per-draw binding of repeats costs (same pipeline only, so the
     // draw before's descriptors match the layout).
     const bool skip_bind = ceiling_skip_bind && !new_pipeline;
@@ -1145,12 +1147,15 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
 u32 Rasterizer::SwitchChangedStages(const AmdGpu::Regs& regs, const GraphicsPipeline* from,
                                     const GraphicsPipeline* to) {
     // The descriptor writes of the draw before are laid out as from's; a stage of to is kept
-    // when it is the same shader, with the same registers, starting at the same write and
-    // bindings in both, and both make as many writes in all.
+    // when it is the same shader, with the same registers and no textures (their layouts follow
+    // the pipeline's targets), starting at the same write and bindings in both, and both make
+    // as many writes in all. Shaders reading memory by address are bound the full way, which
+    // brings that memory up to date.
     const auto old_it = bind_layouts.find(from);
     const auto new_it = bind_layouts.find(to);
     if (old_it == bind_layouts.end() || new_it == bind_layouts.end() ||
-        old_it->second.writes != new_it->second.writes) {
+        old_it->second.writes != new_it->second.writes || old_it->second.uses_dma ||
+        new_it->second.uses_dma) {
         return ~0u;
     }
     const auto& old_layout = old_it->second;
@@ -1159,6 +1164,7 @@ u32 Rasterizer::SwitchChangedStages(const AmdGpu::Regs& regs, const GraphicsPipe
     const auto new_stages = to->GetStages();
     auto& last = repeat_draw;
     u32 changed = 0;
+    u32 stale_sigs = 0;
     for (u32 i = 0; i < new_stages.size(); ++i) {
         const auto* old_stage = old_stages[i];
         const auto* new_stage = new_stages[i];
@@ -1169,8 +1175,11 @@ u32 Rasterizer::SwitchChangedStages(const AmdGpu::Regs& regs, const GraphicsPipe
             continue;
         }
         const u32 hw = static_cast<u32>(new_stage->hw_stage);
+        if (hw >= last.programs.size()) {
+            return ~0u;
+        }
         const bool kept =
-            old_stage == new_stage && hw < last.programs.size() &&
+            old_stage == new_stage && new_stage->images.empty() &&
             old_layout.starts[i].set_write == new_layout.starts[i].set_write &&
             old_layout.starts[i].binding == new_layout.starts[i].binding &&
             std::memcmp(regs.ProgramForStage(hw), &last.programs[hw],
@@ -1178,9 +1187,10 @@ u32 Rasterizer::SwitchChangedStages(const AmdGpu::Regs& regs, const GraphicsPipe
         if (!kept) {
             changed |= 1u << hw;
             // Another shader's signature from the draw before mustn't match by chance.
-            last.stage_sigs_valid &= ~(1u << i);
+            stale_sigs |= 1u << i;
         }
     }
+    last.stage_sigs_valid &= ~stale_sigs;
     // Bound where the new pipeline binds them (the same as the old for kept stages).
     stage_bind_starts = new_layout.starts;
     return changed;
@@ -1353,6 +1363,7 @@ bool Rasterizer::SameDescriptors(const std::vector<DescriptorEntry>& a,
 
 bool Rasterizer::RebindRepeatAll(const GraphicsPipeline* pipeline, bool is_indexed,
                                  u32 index_offset, u32 changed_hw_stages) {
+    const u64 prologue_start = RepeatNow();
     const auto& last = repeat_draw;
     const u64 generation = texture_cache.ImageGeneration();
     const u64 meta_generation = texture_cache.MetaClearGeneration();
@@ -1383,12 +1394,13 @@ bool Rasterizer::RebindRepeatAll(const GraphicsPipeline* pipeline, bool is_index
         }
         partial = buffers <= buffer_infos.capacity() && images <= image_infos.capacity();
     }
+    RepeatSpan(RtRbPrologue, prologue_start);
     bool bound = true;
     repeat_stages_rebound = !partial;
     auto& sigs = repeat_draw.stage_sigs;
     u32& sigs_valid = repeat_draw.stage_sigs_valid;
     // Every 64th partial rebind is made in full as well, and must have come out the same.
-    const bool verify = partial && ++repeat_partial_check % 64 == 0;
+    const bool verify = partial && CheckDue(repeat_partial_check);
     if (partial) {
         push_data = last.push_data;
         boost::container::small_vector<u32, 320> sig;
@@ -1416,6 +1428,9 @@ bool Rasterizer::RebindRepeatAll(const GraphicsPipeline* pipeline, bool is_index
                         const u32 end = ends[b];
                         if (!std::equal(sig.begin() + begin, sig.begin() + end,
                                         old.begin() + begin)) {
+                            if (binding.buffer < push_data.buf_offsets.size()) {
+                                push_data.buf_offsets[binding.buffer] = 0;
+                            }
                             BindBuffer(*stage, stage->buffers[b], write, binding.unified,
                                        binding.buffer, push_data);
                         } else {
@@ -1437,6 +1452,13 @@ bool Rasterizer::RebindRepeatAll(const GraphicsPipeline* pipeline, bool is_index
                 } else {
                     set_write_index = stage_bind_starts[index].set_write;
                     auto binding = stage_bind_starts[index].binding;
+                    // A binding left null adds no offset: none must be left from the draw
+                    // before, which had a buffer there.
+                    const size_t end = std::min<size_t>(binding.buffer + stage->buffers.size(),
+                                                        push_data.buf_offsets.size());
+                    for (size_t b = binding.buffer; b < end; ++b) {
+                        push_data.buf_offsets[b] = 0;
+                    }
                     const u64 buffers_start = RepeatNow();
                     BindBuffers(*stage, binding, push_data);
                     RepeatSpan(RtRbBuffers, buffers_start);
@@ -1461,10 +1483,31 @@ bool Rasterizer::RebindRepeatAll(const GraphicsPipeline* pipeline, bool is_index
             std::vector<DescriptorEntry> full;
             SnapshotDescriptors(full);
             if (bound && !SameDescriptors(kept, full)) {
+                std::string diff = fmt::format("{} vs {} entries", kept.size(), full.size());
+                for (size_t i = 0; i < std::min(kept.size(), full.size()); ++i) {
+                    const auto& x = kept[i];
+                    const auto& y = full[i];
+                    if (x.type != y.type || x.binding != y.binding || x.handle != y.handle ||
+                        x.offset != y.offset || x.range != y.range || x.extra != y.extra) {
+                        diff += fmt::format(
+                            "; first at {}: type {}/{} binding {}/{} handle {:#x}/{:#x} offset "
+                            "{}/{} range {}/{} extra {}/{}",
+                            i, x.type, y.type, x.binding, y.binding, x.handle, y.handle,
+                            x.offset, y.offset, x.range, y.range, x.extra, y.extra);
+                        break;
+                    }
+                }
+                std::string starts;
+                for (u32 s = 0; s < stage_bind_starts.size(); ++s) {
+                    starts += fmt::format(" {}:{}", s, stage_bind_starts[s].set_write);
+                }
                 LOG_ERROR(Render_Vulkan,
-                          "A repeat draw's partly bound descriptors (vs {:#x}) differed from "
-                          "the ones bound in full; partial rebinding is off for the session",
-                          pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);
+                          "A repeat draw's partly bound descriptors (vs {:#x}, ps {:#x}, stages "
+                          "{:#x} bound again, pipeline switch {}) differed from the ones bound "
+                          "in full ({}; starts{}); partial rebinding is off for the session",
+                          pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
+                          pipeline->GetStages()[0] ? pipeline->GetStages()[0]->pgm_hash : 0,
+                          changed_hw_stages, pipeline != repeat_draw.pipeline, diff, starts);
                 repeat_partial_off = true;
             }
         }
@@ -2587,6 +2630,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     auto& layout = bind_layouts[pipeline];
     layout.starts = stage_bind_starts;
     layout.writes = set_writes.size();
+    layout.uses_dma = uses_dma;
 
     if (uses_dma) {
         buffer_cache.SynchronizeDmaBuffers();
@@ -2625,6 +2669,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
         census_bindings.num_vb = 0;
         return;
     }
+
 
     struct BufferRange {
         VAddr base_address;

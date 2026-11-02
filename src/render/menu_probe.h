@@ -84,6 +84,9 @@ struct Layout {
     std::vector<Item> items;
     /// The skill tree's selected node (its brackets' outer corners), when the page shows.
     std::optional<Rect> tree_selected;
+    /// Small solid gold marks of the tree outside the selection (link squares, the emblem):
+    /// they move with the tree when it scrolls.
+    std::vector<std::pair<float, float>> tree_marks;
     /// The skill tree's node panels (grey; locked or coloured ones may be missing).
     std::vector<Rect> tree_nodes;
     /// Mean colour of each cell of CardSamples (0-255).

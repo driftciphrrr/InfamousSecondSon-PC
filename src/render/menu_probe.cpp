@@ -112,6 +112,12 @@ void FindTree(Layout& layout, IsGold is_gold, IsPanel is_panel) {
     best.x1 += 6;
     best.y1 += 6;
     layout.tree_selected = best;
+    for (const Rect& b : blobs) {
+        const float cx = (b.x0 + b.x1) * 0.5f, cy = (b.y0 + b.y1) * 0.5f;
+        if (!best.Contains(cx, cy)) {
+            layout.tree_marks.emplace_back(cx, cy);
+        }
+    }
 
     // Panels: 8 px cells mostly of the panel grey, one-cell gaps (text) closed, joined.
     constexpr u32 C = 8, CW = W / C, CH = H / C;
@@ -170,7 +176,8 @@ void FindTree(Layout& layout, IsGold is_gold, IsPanel is_panel) {
         }
         const u32 w = x1 - x0 + 1, h = y1 - y0 + 1;
         // Node panels are ~90-320 x 50-140 px; most of their box is grey.
-        if (w >= 10 && w <= 45 && h >= 5 && h <= 20 && n * 2 >= w * h) {
+        // Not the page title's band at the top.
+        if (w >= 10 && w <= 45 && h >= 5 && h <= 20 && n * 2 >= w * h && y0 >= 6) {
             layout.tree_nodes.push_back(Rect{TreeLeft + x0 * C, TreeTop + y0 * C,
                                              TreeLeft + (x1 + 1) * C, TreeTop + (y1 + 1) * C});
         }

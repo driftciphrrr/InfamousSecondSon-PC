@@ -492,6 +492,18 @@ std::shared_ptr<BufferCache::Readback> BufferCache::StartReadback(VAddr device_a
         hot_windows.push_back({window_start, window_end, now});
     }
 
+    // A copy made ahead by the draw recording thread can still be in the command buffer being
+    // recorded. Waiting for it below (joined, or settled first) waits on the semaphore directly,
+    // which never signals a tick not submitted: the GPU thread and the faulting game thread hung
+    // with the draw threads idle (11-02, 4-core mode). This runs after the draw pipe drained.
+    const u64 open_tick = scheduler.CurrentTick();
+    if (std::ranges::any_of(readbacks, [&](const auto& readback) {
+            return !readback->Done() && readback->tick >= open_tick &&
+                   readback->end > window_start && window_end > readback->start;
+        })) {
+        scheduler.Flush();
+    }
+
     for (const auto& readback : readbacks) {
         if (readback->Done() || readback->end <= window_start || window_end <= readback->start) {
             continue;

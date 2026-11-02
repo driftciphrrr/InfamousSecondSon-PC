@@ -140,6 +140,7 @@ void CommandRecorder::Run(std::stop_token token) {
     Common::Perf::SampleCurrentThread("recorder");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     Common::PinCurrentThreadToPerformanceCores();
+    Common::PreferOwnPhysicalCore(2);
     // On 8 hardware threads or fewer a batch came about as often as the spin lasted, so this
     // thread never slept and spun ~58% of a GTX 1650 laptop's bridge frames (11-02), next to the
     // draw recording thread that is the limit there. It sleeps after a short spin instead.

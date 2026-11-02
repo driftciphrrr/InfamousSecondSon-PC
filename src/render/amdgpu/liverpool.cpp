@@ -59,7 +59,7 @@ struct DrainStats {
     std::array<std::array<u64, 2>, 8> label_wait_ns_by_kind{};
     std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
 
-    void Report() {
+    void Report(Render::Vk::Rasterizer* rasterizer) {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_report < std::chrono::seconds{10}) {
             return;
@@ -92,6 +92,11 @@ struct DrainStats {
         }
         if (!text.empty()) {
             LOG_INFO(Render, "Draw pipe waits over 10 s, by what came next: {}", text);
+        }
+        if (rasterizer) {
+            if (const auto traffic = rasterizer->DrawPipeTraffic(); !traffic.empty()) {
+                LOG_INFO(Render, "Draw pipe: {}", traffic);
+            }
         }
         if (label_waits != 0 || memory_waits != 0) {
             LOG_INFO(Render,
@@ -275,6 +280,7 @@ void Liverpool::Process(std::stop_token stoken) {
         !(pin_env && pin_env[0] == '0') && Common::PinCurrentThreadToPerformanceCores();
     LOG_INFO(Render, "GPU command thread {}", pinned ? "kept on the performance cores"
                                                      : "left to Windows to place");
+    Common::PreferOwnPhysicalCore(1);
     u64 core_checks = 0, fast_core_checks = 0;
     auto core_report = std::chrono::steady_clock::now();
     // This thread limits the frame rate in heavy scenes, so log where its time goes.
@@ -336,7 +342,7 @@ void Liverpool::Process(std::stop_token stoken) {
                 if (rasterizer && num_submits == 1 && rasterizer->DrainDrawPipe()) {
                     ++drain_stats.submit_done;
                 }
-                drain_stats.Report();
+                drain_stats.Report(rasterizer);
 
                 std::scoped_lock lock{queue.m_access};
                 queue.submits.pop();

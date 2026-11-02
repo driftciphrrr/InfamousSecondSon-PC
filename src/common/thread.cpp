@@ -140,6 +140,43 @@ bool FewCpuThreads() {
     return few;
 }
 
+void PreferOwnPhysicalCore(u32 slot) {
+    if (const char* env = std::getenv("INFAMOUS_SPREAD_CORES"); env && env[0] == '0') {
+        return;
+    }
+    if (!FewCpuThreads() || GetCoreClasses().hybrid) {
+        return;
+    }
+    // The first logical processor of each physical core that runs two threads.
+    static const std::vector<PROCESSOR_NUMBER> cores = [] {
+        std::vector<PROCESSOR_NUMBER> firsts;
+        DWORD length = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
+        std::vector<u8> buffer(length);
+        auto* const base = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data());
+        if (length == 0 || !GetLogicalProcessorInformationEx(RelationProcessorCore, base, &length)) {
+            return firsts;
+        }
+        for (DWORD offset = 0; offset < length;) {
+            const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(
+                buffer.data() + offset);
+            const auto& mask = info->Processor.GroupMask[0];
+            if ((info->Processor.Flags & LTP_PC_SMT) != 0 && mask.Mask != 0) {
+                unsigned long bit = 0;
+                _BitScanForward64(&bit, mask.Mask);
+                firsts.push_back({mask.Group, static_cast<BYTE>(bit), 0});
+            }
+            offset += info->Size;
+        }
+        return firsts;
+    }();
+    if (cores.size() < 2) {
+        return;
+    }
+    PROCESSOR_NUMBER ideal = cores[1 + slot % (cores.size() - 1)];
+    SetThreadIdealProcessorEx(GetCurrentThread(), &ideal, nullptr);
+}
+
 void SetCurrentThreadPriority(ThreadPriority new_priority) {
     auto handle = GetCurrentThread();
     int windows_priority = 0;

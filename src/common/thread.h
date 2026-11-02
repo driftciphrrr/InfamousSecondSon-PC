@@ -39,6 +39,11 @@ bool OnPerformanceCore();
 /// takes time from the one it waits for. INFAMOUS_FEW_CORES=0/1 overrides it.
 bool FewCpuThreads();
 
+/// On few hardware threads with hyper-threading (FewCpuThreads), asks Windows to run the calling
+/// thread on its own physical core: `slot` 0, 1, 2... take cores 1, 2, 3... (core 0 gets the
+/// most interrupts). A preference, not a pin. INFAMOUS_SPREAD_CORES=0 leaves it to Windows.
+void PreferOwnPhysicalCore(u32 slot);
+
 void SetCurrentThreadName(const char* name);
 
 void SetThreadName(void* thread, const char* name);

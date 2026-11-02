@@ -88,6 +88,37 @@ public:
         return false;
     }
 
+    /// GPU command thread, every 10 s: packet bytes a frame, and how far the draw recording
+    /// thread was behind when waited for. Empty without the draw pipeline.
+    std::string DrawPipeTraffic() {
+        if (!draw_pipe) {
+            return {};
+        }
+        const u64 bytes = draw_pipe->PublishedBytes();
+        const u64 frame = Common::Perf::FrameNumber();
+        const u64 drains = draw_pipe->drains.load(std::memory_order_relaxed);
+        const u64 lead_sum = draw_pipe->drain_lead_sum.exchange(0, std::memory_order_relaxed);
+        const u64 lead_max = draw_pipe->drain_lead_max.exchange(0, std::memory_order_relaxed);
+        const double frames = static_cast<double>(std::max<u64>(frame - traffic_frame, 1));
+        const u64 waited = std::max<u64>(drains - traffic_drains, 1);
+        const auto kb = [&](u64 part) { return static_cast<double>(part) / 1024.0 / frames; };
+        std::string text = fmt::format(
+            "{:.0f} KB of packets a frame ({:.0f} draws and dispatches: {:.0f} KB registers, "
+            "{:.0f} KB shader user data looked up ahead, {:.0f} KB headers and state; {:.0f} KB "
+            "tasks); {:.1f} waits a frame, {:.0f} KB behind on average, {:.0f} KB at most",
+            kb(bytes - traffic_bytes), static_cast<double>(traffic_packets) / frames,
+            kb(traffic_parts[0]), kb(traffic_parts[1]), kb(traffic_parts[2]), kb(traffic_parts[3]),
+            static_cast<double>(drains - traffic_drains) / frames,
+            static_cast<double>(lead_sum) / 1024.0 / static_cast<double>(waited),
+            static_cast<double>(lead_max) / 1024.0);
+        traffic_parts = {};
+        traffic_packets = 0;
+        traffic_bytes = bytes;
+        traffic_frame = frame;
+        traffic_drains = drains;
+        return text;
+    }
+
     /// Work of the guest's command stream that is neither a draw nor a dispatch: fences, labels,
     /// DMA. Gets a copy of the bytes handed to RunInOrder and the extra value.
     using OrderedTask = void (*)(Rasterizer& rasterizer, const u8* data, u32 extra);
@@ -856,6 +887,12 @@ private:
 
     /// Declared last: its thread is stopped before the state above goes.
     std::unique_ptr<DrawPipe> draw_pipe;
+    u64 traffic_bytes = 0;  ///< DrawPipeTraffic's totals at its last report.
+    u64 traffic_frame = 0;
+    u64 traffic_drains = 0;
+    /// Stage A, packet bytes since then: registers, stage records, headers and state, tasks.
+    std::array<u64, 4> traffic_parts{};
+    u64 traffic_packets = 0;
 };
 
 } // namespace Render::Vk

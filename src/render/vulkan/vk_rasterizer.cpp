@@ -1787,6 +1787,10 @@ void Rasterizer::HandOver(PipeKind kind, bool is_indexed, u32 index_offset,
     }
     const u32 size =
         sizeof(PipePacket) + state_bytes + ids_bytes + num_blocks * BlockBytes + stage_bytes;
+    traffic_parts[0] += num_blocks * BlockBytes + ids_bytes;
+    traffic_parts[1] += stage_bytes;
+    traffic_parts[2] += sizeof(PipePacket) + state_bytes;
+    ++traffic_packets;
 
     u8* out = draw_pipe->Begin(size);
     const PipePacket packet{
@@ -1857,6 +1861,7 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u32 ex
     }
     // Registers written since the last draw stay marked and go along with the next one.
     const u32 total = sizeof(PipePacket) + sizeof(TaskPacket) + size;
+    traffic_parts[3] += total;
     u8* out = draw_pipe->Begin(total);
     const PipePacket packet{.kind = static_cast<u32>(PipeKind::Task)};
     const TaskPacket task_packet{.task = task, .extra = extra, .size = size};

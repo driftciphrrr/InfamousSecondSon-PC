@@ -135,16 +135,24 @@ public:
             return false;
         }
         drains.fetch_add(1, std::memory_order_relaxed);
-        Common::Perf::ScopedStall stall{Common::Perf::Stall::PipeDrain};
-        for (u32 spins = 0; consumed.load(std::memory_order_acquire) < target; ++spins) {
-            if (spins < 4096) {
-                _mm_pause();
-            } else {
-                std::this_thread::yield();
-            }
+        const u64 lead = target - consumed.load(std::memory_order_relaxed);
+        drain_lead_sum.fetch_add(lead, std::memory_order_relaxed);
+        if (lead > drain_lead_max.load(std::memory_order_relaxed)) {
+            drain_lead_max.store(lead, std::memory_order_relaxed);
         }
+        Common::Perf::ScopedStall stall{Common::Perf::Stall::PipeDrain};
+        WaitConsumed(target);
         return true;
     }
+
+    /// Bytes of packets handed over so far.
+    [[nodiscard]] u64 PublishedBytes() const noexcept {
+        return published.load(std::memory_order_relaxed);
+    }
+
+    /// Statistics: how far stage B was behind when drains that had to wait began, in bytes.
+    std::atomic<u64> drain_lead_sum = 0;
+    std::atomic<u64> drain_lead_max = 0;
 
     [[nodiscard]] bool Idle() const noexcept {
         return consumed.load(std::memory_order_acquire) == head;
@@ -176,8 +184,45 @@ private:
     }
 
     void WaitForSpace(u64 at, u64 size) {
-        while (at + size - consumed.load(std::memory_order_acquire) > Capacity) {
+        if (at + size - consumed.load(std::memory_order_acquire) > Capacity) {
+            WaitConsumed(at + size - Capacity);
+        }
+    }
+
+    /// Waits until stage B is at `target` or past it: spins briefly, then sleeps until stage B
+    /// gets there. The yield loop this replaced kept the GPU command thread busy through the
+    /// ~20 ms a frame it waited on a 4-core GTX 1650 laptop (11-02), on cores stage B shares
+    /// by hyperthreading.
+    void WaitConsumed(u64 target) {
+        const u32 max_spins = Common::FewCpuThreads() ? 256 : 4096;
+        for (u32 spins = 0; spins < max_spins; ++spins) {
+            if (consumed.load(std::memory_order_acquire) >= target) {
+                return;
+            }
             _mm_pause();
+        }
+        while (true) {
+            // wake_at is the lowest target of any waiter: stage B wakes them all on reaching it,
+            // clears it and moves wake_seq on. Read before registering, wake_seq tells a waiter
+            // whose target was cleared (or never written, as another's was lower) to look again.
+            const u32 seq = wake_seq.load(std::memory_order_seq_cst);
+            u64 lowest = wake_at.load(std::memory_order_seq_cst);
+            while (target < lowest &&
+                   !wake_at.compare_exchange_weak(lowest, target, std::memory_order_seq_cst)) {
+            }
+            if (consumed.load(std::memory_order_seq_cst) >= target) {
+                return;
+            }
+            wake_seq.wait(seq, std::memory_order_seq_cst);
+        }
+    }
+
+    /// Stage B, after moving `consumed` on to `at`: wakes the waiters if the first reached it.
+    void WakeWaiters(u64 at) {
+        if (wake_at.load(std::memory_order_seq_cst) <= at) {
+            wake_at.store(NoWaiter, std::memory_order_seq_cst);
+            wake_seq.fetch_add(1, std::memory_order_seq_cst);
+            wake_seq.notify_all();
         }
     }
 
@@ -186,6 +231,7 @@ private:
         // Every draw of the frame goes through here.
         Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
         Common::PinCurrentThreadToPerformanceCores();
+        Common::PreferOwnPhysicalCore(0);
         Common::Perf::SampleCurrentThread("draw");
         SetCheckpointThread(CheckpointThread::DrawRecorder);
         on_stage_b = true;
@@ -220,14 +266,16 @@ private:
             const auto* header = reinterpret_cast<const Header*>(ring.get() + at % Capacity);
             if (header->size == 0) {
                 at += Capacity - at % Capacity;
-                consumed.store(at, std::memory_order_release);
+                consumed.store(at, std::memory_order_seq_cst);
+                WakeWaiters(at);
                 continue;
             }
             next_position = at + header->size;
             resume_position = 0;
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
             at = resume_position != 0 ? resume_position : next_position;
-            consumed.store(at, std::memory_order_release);
+            consumed.store(at, std::memory_order_seq_cst);
+            WakeWaiters(at);
         }
     }
 
@@ -243,6 +291,10 @@ private:
     u64 resume_position = 0;
     alignas(64) std::atomic<u64> published{0};
     alignas(64) std::atomic<u64> consumed{0};
+    static constexpr u64 NoWaiter = ~u64{0};
+    /// The lowest position a Drain or WaitForSpace sleeps for, NoWaiter if none.
+    std::atomic<u64> wake_at{NoWaiter};
+    std::atomic<u32> wake_seq{0};
     alignas(64) std::atomic<u32> wake{0};
     std::atomic<bool> sleeping{false};
     std::jthread thread;

@@ -28,10 +28,9 @@ struct Band {
     u32 bright = 0, gold = 0, value = 0;
 };
 
-/// The skill tree (Layout::tree_selected, tree_nodes) from the gold and the panel grey of each
-/// 1080p pixel (`grey`: its green when it is grey, else -1).
-template <typename IsGold, typename Grey>
-void FindTree(Layout& layout, IsGold is_gold, Grey grey) {
+/// The skill tree's selected node (Layout::tree_selected) from the gold of each 1080p pixel.
+template <typename IsGold>
+void FindTree(Layout& layout, IsGold is_gold) {
     constexpr u32 W = TreeRight - TreeLeft;
     constexpr u32 H = TreeBottom - TreeTop;
     static std::vector<u8> gold;
@@ -112,96 +111,6 @@ void FindTree(Layout& layout, IsGold is_gold, Grey grey) {
     best.x1 += 6;
     best.y1 += 6;
     layout.tree_selected = best;
-    for (const Rect& b : blobs) {
-        const float cx = (b.x0 + b.x1) * 0.5f, cy = (b.y0 + b.y1) * 0.5f;
-        if (!best.Contains(cx, cy)) {
-            layout.tree_marks.emplace_back(cx, cy);
-        }
-    }
-
-    // The panel grey, from the selected node's panel (inside its brackets' margin): the
-    // presenter's copy needn't match the screenshot's values. Text (white) and the backdrop
-    // (darker) are outliers; the median is the panel.
-    std::vector<int> greys;
-    for (u32 y = best.y0 + 26; y + 26 < best.y1; y += 3) {
-        for (u32 x = best.x0 + 26; x + 26 < best.x1; x += 3) {
-            const int g = grey(x, y);
-            if (g >= 0x20 && g <= 0xa0) {
-                greys.push_back(g);
-            }
-        }
-    }
-    int panel = 0x54;
-    if (greys.size() >= 50) {
-        std::nth_element(greys.begin(), greys.begin() + greys.size() / 2, greys.end());
-        panel = greys[greys.size() / 2];
-    }
-    layout.tree_grey = panel;
-    const auto is_panel = [&](u32 x, u32 y) { return std::abs(grey(x, y) - panel) <= 0x1c; };
-
-    // Panels: 8 px cells mostly of the panel grey, one-cell gaps (text) closed, joined.
-    constexpr u32 C = 8, CW = W / C, CH = H / C;
-    std::vector<u8> cells(size_t{CW} * CH, 0);
-    for (u32 cy = 0; cy < CH; ++cy) {
-        for (u32 cx = 0; cx < CW; ++cx) {
-            u32 n = 0;
-            for (u32 y = 0; y < C; y += 2) {
-                for (u32 x = 0; x < C; x += 2) {
-                    n += is_panel(TreeLeft + cx * C + x, TreeTop + cy * C + y) ? 1 : 0;
-                }
-            }
-            cells[size_t{cy} * CW + cx] = n >= 10 ? 1 : 0;
-        }
-    }
-    std::vector<u8> closed = cells;
-    for (u32 cy = 0; cy < CH; ++cy) {
-        for (u32 cx = 1; cx + 1 < CW; ++cx) {
-            const size_t i = size_t{cy} * CW + cx;
-            if (!cells[i] && cells[i - 1] && cells[i + 1]) {
-                closed[i] = 1;
-            }
-        }
-    }
-    for (u32 cy = 1; cy + 1 < CH; ++cy) {
-        for (u32 cx = 0; cx < CW; ++cx) {
-            const size_t i = size_t{cy} * CW + cx;
-            if (!cells[i] && cells[i - CW] && cells[i + CW]) {
-                closed[i] = 1;
-            }
-        }
-    }
-    std::vector<u32> stack;
-    for (u32 start = 0; start < CW * CH; ++start) {
-        if (closed[start] != 1) {
-            continue;
-        }
-        u32 x0 = CW, y0 = CH, x1 = 0, y1 = 0, n = 0;
-        closed[start] = 2;
-        stack.push_back(start);
-        while (!stack.empty()) {
-            const u32 i = stack.back();
-            stack.pop_back();
-            const u32 cx = i % CW, cy = i / CW;
-            x0 = std::min(x0, cx), x1 = std::max(x1, cx);
-            y0 = std::min(y0, cy), y1 = std::max(y1, cy);
-            ++n;
-            const u32 next[4] = {cx > 0 ? i - 1 : i, cx + 1 < CW ? i + 1 : i,
-                                 cy > 0 ? i - CW : i, cy + 1 < CH ? i + CW : i};
-            for (const u32 j : next) {
-                if (closed[j] == 1) {
-                    closed[j] = 2;
-                    stack.push_back(j);
-                }
-            }
-        }
-        const u32 w = x1 - x0 + 1, h = y1 - y0 + 1;
-        // Node panels are ~90-320 x 50-140 px; most of their box is grey.
-        // Not the page title's band at the top.
-        if (w >= 10 && w <= 45 && h >= 5 && h <= 20 && n * 2 >= w * h && y0 >= 6) {
-            layout.tree_nodes.push_back(Rect{TreeLeft + x0 * C, TreeTop + y0 * C,
-                                             TreeLeft + (x1 + 1) * C, TreeTop + (y1 + 1) * C});
-        }
-    }
 }
 
 } // Anonymous namespace
@@ -360,16 +269,7 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
             layout.bar_runs.emplace_back(run_start, last_ink + 1);
         }
     }
-    FindTree(layout, [&](u32 x, u32 y) { return at(x, y) == Gold; },
-             [&](u32 x, u32 y) {
-                 const u32 px = std::min(width - 1, static_cast<u32>(x * scale_x));
-                 const u32 py = std::min(height - 1, static_cast<u32>(y * scale_y));
-                 const u8* p = pixels.data() + (size_t{py} * pitch_pixels + px) * 4;
-                 const int r = bgra ? p[2] : p[0];
-                 const int g = p[1];
-                 const int b = bgra ? p[0] : p[2];
-                 return std::max({r, g, b}) - std::min({r, g, b}) < 24 ? g : -1;
-             });
+    FindTree(layout, [&](u32 x, u32 y) { return at(x, y) == Gold; });
     if (layout.tree_selected) {
         // The node labels aren't list rows.
         bands.clear();
@@ -412,24 +312,15 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
                  layout.zones[4]);
     }
     {
-        // The skill tree, when its selection or panels change.
-        static Rect logged_sel{};
-        static size_t logged_nodes = ~size_t{0};
+        // The skill tree, when it comes or goes.
+        static bool logged_tree = false;
         static u32 tree_lines = 0;
-        const Rect sel = layout.tree_selected.value_or(Rect{});
-        if (tree_lines < 300 && (sel.x0 != logged_sel.x0 || sel.y0 != logged_sel.y0 ||
-                                 sel.x1 != logged_sel.x1 || layout.tree_nodes.size() != logged_nodes)) {
+        if (tree_lines < 100 && layout.tree_selected.has_value() != logged_tree) {
             ++tree_lines;
-            logged_sel = sel;
-            logged_nodes = layout.tree_nodes.size();
-            std::string nodes;
-            for (size_t i = 0; i < layout.tree_nodes.size() && i < 24; ++i) {
-                const Rect& r = layout.tree_nodes[i];
-                nodes += fmt::format(" [{},{} {}x{}]", r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
-            }
-            LOG_INFO(Render_Vulkan, "Menu probe: tree selected {} [{},{} {}x{}], {} panels (grey {:#x}):{}",
-                     layout.tree_selected.has_value(), sel.x0, sel.y0, sel.x1 - sel.x0,
-                     sel.y1 - sel.y0, layout.tree_nodes.size(), layout.tree_grey, nodes);
+            logged_tree = layout.tree_selected.has_value();
+            const Rect sel = layout.tree_selected.value_or(Rect{});
+            LOG_INFO(Render_Vulkan, "Menu probe: tree selected {} [{},{} {}x{}]", logged_tree, sel.x0,
+                     sel.y0, sel.x1 - sel.x0, sel.y1 - sel.y0);
         }
     }
     if (layout.items.size() < 3) {

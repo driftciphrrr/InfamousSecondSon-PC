@@ -326,11 +326,11 @@ void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_
         bool retried = false;
     };
     static Switch s;
-    // The hub: "Spc Details" bottom left and "[G] Options and Saves" bottom right; the card pages
-    // have "[E] Back" where Details is and nothing bottom right.
+    // The hub: "Spc Details" bottom left and its prompt bar ("[G] Options and Saves" ...) bottom
+    // right; the card pages have "[E] Back" where Details is and no bar.
     const bool hub = ::Core::GameUi::OnPauseScreen() && !layout.tree_selected &&
                      layout.zones[static_cast<int>(Probe::Zone::Details)] &&
-                     layout.zones[static_cast<int>(Probe::Zone::OptionsAndSaves)] &&
+                     !layout.bar_runs.empty() &&
                      !layout.zones[static_cast<int>(Probe::Zone::Back)];
     int card = -1;
     if (hub && !over_prompt) {
@@ -530,8 +530,7 @@ public:
         // The skill tree: the pointer is hidden (the mouse drives the game's cursor), so no
         // prompt box is under it.
         int drawn_zone = zone;
-        if (zone == static_cast<int>(Probe::Zone::Details) &&
-            !layout->zones[static_cast<int>(Probe::Zone::OptionsAndSaves)]) {
+        if (zone == static_cast<int>(Probe::Zone::Details) && layout->bar_runs.empty()) {
             // A card page: its bottom-left box is "[E] Back", not "Spc Details".
             zone = static_cast<int>(Probe::Zone::Back);
         }

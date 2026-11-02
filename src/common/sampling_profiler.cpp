@@ -34,7 +34,8 @@ namespace {
 constexpr auto SampleInterval = std::chrono::milliseconds{4};
 constexpr auto ReportInterval = std::chrono::seconds{30};
 /// Light mode, on unless INFAMOUS_SAMPLER=0 (=1 for the full one): only the draw, recording and
-/// GPU command threads, the ones that set the frame rate, every 20 ms (~150 samples a second in
+/// GPU command threads and the game's main thread (its first 8 minutes), the ones that set the
+/// frame rate, every 20 ms (~150 samples a second in
 /// all), reported each minute with function names from the PDB next to the exe. Every play
 /// session then tells where these threads spend their time.
 constexpr auto LightSampleInterval = std::chrono::milliseconds{20};
@@ -273,6 +274,11 @@ private:
             const auto now = std::chrono::steady_clock::now();
             aggregate = now - start < SamplingTime;
             for (auto& thread : threads) {
+                // The light mode samples the game's main thread only while it reports: each
+                // sample stops it for its stack copy.
+                if (light && !aggregate && thread->guest_chains_on) {
+                    continue;
+                }
                 SampleThread(*thread, now);
             }
             if (aggregate && now - last_report >= report_interval) {
@@ -629,7 +635,8 @@ void SampleCurrentThread(std::string_view name) {
     // light mode (SamplerMode).
     const Mode mode = SamplerMode();
     if (mode == Mode::Off ||
-        (mode == Mode::Light && name != "draw" && name != "recorder" && name != "gpu")) {
+        (mode == Mode::Light && name != "draw" && name != "recorder" && name != "gpu" &&
+         name != "game")) {
         return;
     }
     Sampler::Instance().Add(name);

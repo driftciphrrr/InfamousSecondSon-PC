@@ -797,6 +797,34 @@ void Rasterizer::LogRepeatReasons() {
     LOG_INFO(Render_Vulkan, "Repeat draws: not made over 600 frames as: {}; shader registers "
                             "that changed: {}; state registers written: {}",
              out.empty() ? "-" : out, sh.empty() ? "-" : sh, regs_out.empty() ? "-" : regs_out);
+    if (repeat_timing) {
+        const auto now = std::chrono::steady_clock::now();
+        const u64 tsc = __rdtsc();
+        if (repeat_timing_tsc != 0) {
+            const double secs = std::chrono::duration<double>(now - repeat_timing_time).count();
+            const double ticks_per_ms = double(tsc - repeat_timing_tsc) / (secs * 1000.0);
+            static constexpr std::array<std::string_view, NumRepeatParts> Names = {
+                "lookup", "cull+sharps", "rebind", "vertex+index", "dynamic state", "push",
+                "record", "failed tries", "repeat draws", "full draws", "rebind: signatures",
+                "rebind: buffers", "rebind: textures", "rebind: all stages", "rebind: checks",
+                "index buffer"};
+            std::string parts;
+            for (u32 i = 0; i < NumRepeatParts; ++i) {
+                parts += fmt::format("{}{} {:.3f} ms ({:.0f}, {:.2f} us each)", i ? ", " : "",
+                                     Names[i], repeat_ticks[i] / ticks_per_ms / 600.0,
+                                     repeat_part_counts[i] / 600.0,
+                                     repeat_part_counts[i]
+                                         ? repeat_ticks[i] / ticks_per_ms * 1000.0 /
+                                               repeat_part_counts[i]
+                                         : 0.0);
+            }
+            LOG_INFO(Render_Vulkan, "Repeat timing per frame: {}", parts);
+        }
+        repeat_timing_tsc = tsc;
+        repeat_timing_time = now;
+        repeat_ticks = {};
+        repeat_part_counts = {};
+    }
     repeat_reasons = {};
     repeat_sh_diffs = {};
     repeat_reg_words.clear();
@@ -810,6 +838,9 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
                                std::optional<int>& early_cull,
                                const GraphicsPipeline*& looked_up) {
     auto& last = repeat_draw;
+    if (repeat_timing) [[unlikely]] {
+        repeat_mark = __rdtsc();
+    }
     bool vs_differs = false;
     bool dynamic_differs = false;
     // Registers the pipeline is made from changed (not just stencil references/depth tests).
@@ -905,6 +936,7 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
         }
         return -1;
     }();
+    RepeatTick(RtLookup);
     if (reason >= 0) {
         ++repeat_reasons[reason];
         LogRepeatReasons();
@@ -962,6 +994,7 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
         }
     }
     rebind_buffers = !rebind_all && (rebind_buffers || last.has_huge_binding);
+    RepeatTick(RtCull);
     if (++repeat_draw_check % 64 == 0) {
         repeat_draw_verify = true;
         // Rebound buffers sit elsewhere, so the push constants' offsets may differ.
@@ -977,14 +1010,24 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
     last.instance_offset = instance_offset;
     // With the same pipeline, the stages whose registers changed; a huge binding's window
     // follows the index range, so those draws bind all of them.
+    // Only the vertex stage's window of a huge binding follows the draw (BufferWindow), so with
+    // one that stage is bound again too and the others are kept as with none.
     u32 changed_hw_stages = ~0u;
-    if (rebind_all && !new_pipeline && !last.has_huge_binding) {
+    if (new_pipeline && repeat_switch_partial && !last.has_huge_binding) {
+        changed_hw_stages = SwitchChangedStages(regs, last.pipeline, new_pipeline);
+    } else if (rebind_all && !new_pipeline &&
+               (!last.has_huge_binding || repeat_huge_partial)) {
         changed_hw_stages = 0;
         for (u32 i = 0; i < last.programs.size(); ++i) {
             if (std::memcmp(regs.ProgramForStage(i), &last.programs[i],
                             sizeof(AmdGpu::ShaderProgram)) != 0) {
                 changed_hw_stages |= 1u << i;
             }
+        }
+        if (last.has_huge_binding) {
+            const auto* vertex = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Vertex)];
+            changed_hw_stages = vertex ? changed_hw_stages | 1u << static_cast<u32>(vertex->hw_stage)
+                                       : ~0u;
         }
     }
     // Measurement: what all the per-draw binding of repeats costs (same pipeline only, so the
@@ -993,27 +1036,37 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
     if (skip_bind) {
         changed_hw_stages = 0;
     }
-    if (rebind_all && !skip_bind &&
-        !RebindRepeatAll(pipeline, is_indexed, index_offset, changed_hw_stages)) {
+    buffer_cache.snapshot_small_reads = split_mode == 2;
+    const bool rebound = !rebind_all || skip_bind ||
+                         RebindRepeatAll(pipeline, is_indexed, index_offset, changed_hw_stages);
+    buffer_cache.snapshot_small_reads = false;
+    if (!rebound) {
         ++repeat_reasons[TargetSampled];
         LogRepeatReasons();
         last.valid = false;
         return false;
     }
-    if (rebind_buffers && !skip_bind &&
-        !RebindRepeatBuffers(last.pipeline, is_indexed, index_offset)) {
+    buffer_cache.snapshot_small_reads = split_mode == 2;
+    const bool buffers_rebound =
+        !rebind_buffers || skip_bind || RebindRepeatBuffers(last.pipeline, is_indexed, index_offset);
+    buffer_cache.snapshot_small_reads = false;
+    if (!buffers_rebound) {
         ++repeat_reasons[BeforeHugeBinding];
         LogRepeatReasons();
         last.valid = false;
         return false;
     }
+    RepeatTick(RtRebind);
     const u32 instances = regs.num_instances.NumInstances();
     if (vs_differs || new_pipeline || instances != last.num_instances) {
         BindVertexBuffers(pipeline);
     }
     if (is_indexed) {
+        const u64 index_start = RepeatNow();
         BindIndexBuffer(index_offset);
+        RepeatSpan(RtIndex, index_start);
     }
+    RepeatTick(RtGeometry);
     if (needs_barrier || scheduler.OpenRenderPass() != last.pass) {
         // A buffer was written by the GPU since, or an upload ended the render pass: the full
         // way flushes and begins it again.
@@ -1032,7 +1085,8 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
     }
     // Every stage kept as it was (impostors): the descriptors and push constants recorded for the
     // draw before still hold in this render pass.
-    const bool all_kept = rebind_all && !repeat_stages_rebound &&
+    RepeatTick(RtDynamic);
+    const bool all_kept = rebind_all && !new_pipeline && !repeat_stages_rebound &&
                           std::memcmp(&push_data, &last.push_data, sizeof(push_data)) == 0;
     if (skip_bind) {
         last.cpu_generation = Render::cpu_modified_generation.load(std::memory_order_acquire);
@@ -1041,13 +1095,16 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
         Common::Perf::Count(Common::Perf::Counter::RepeatDescriptorsKept);
         Common::Perf::Count(Common::Perf::Counter::RepeatFullRebinds);
     } else if (rebind_buffers || rebind_all) {
-        pipeline->BindResources(set_writes, push_data);
+        if (split_mode != 1) {
+            pipeline->BindResources(set_writes, push_data);
+        }
         last.push_data = push_data;
         // Its own uploads can mark pages (hot pages left writable), which isn't a change since.
         last.cpu_generation = Render::cpu_modified_generation.load(std::memory_order_acquire);
         Common::Perf::Count(rebind_all ? Common::Perf::Counter::RepeatFullRebinds
                                        : Common::Perf::Counter::RepeatBufferRebinds);
     }
+    RepeatTick(RtPush);
     scheduler.CountWork();
     const auto cmdbuf = scheduler.Cmd();
     if (new_pipeline) {
@@ -1081,7 +1138,52 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
     Common::Perf::Count(Common::Perf::Counter::Draws);
     Common::Perf::Count(Common::Perf::Counter::RepeatDraws);
     ResetBindings(false);
+    RepeatTick(RtRecord);
     return true;
+}
+
+u32 Rasterizer::SwitchChangedStages(const AmdGpu::Regs& regs, const GraphicsPipeline* from,
+                                    const GraphicsPipeline* to) {
+    // The descriptor writes of the draw before are laid out as from's; a stage of to is kept
+    // when it is the same shader, with the same registers, starting at the same write and
+    // bindings in both, and both make as many writes in all.
+    const auto old_it = bind_layouts.find(from);
+    const auto new_it = bind_layouts.find(to);
+    if (old_it == bind_layouts.end() || new_it == bind_layouts.end() ||
+        old_it->second.writes != new_it->second.writes) {
+        return ~0u;
+    }
+    const auto& old_layout = old_it->second;
+    const auto& new_layout = new_it->second;
+    const auto old_stages = from->GetStages();
+    const auto new_stages = to->GetStages();
+    auto& last = repeat_draw;
+    u32 changed = 0;
+    for (u32 i = 0; i < new_stages.size(); ++i) {
+        const auto* old_stage = old_stages[i];
+        const auto* new_stage = new_stages[i];
+        if (!old_stage != !new_stage) {
+            return ~0u;
+        }
+        if (!new_stage) {
+            continue;
+        }
+        const u32 hw = static_cast<u32>(new_stage->hw_stage);
+        const bool kept =
+            old_stage == new_stage && hw < last.programs.size() &&
+            old_layout.starts[i].set_write == new_layout.starts[i].set_write &&
+            old_layout.starts[i].binding == new_layout.starts[i].binding &&
+            std::memcmp(regs.ProgramForStage(hw), &last.programs[hw],
+                        sizeof(AmdGpu::ShaderProgram)) == 0;
+        if (!kept) {
+            changed |= 1u << hw;
+            // Another shader's signature from the draw before mustn't match by chance.
+            last.stage_sigs_valid &= ~(1u << i);
+        }
+    }
+    // Bound where the new pipeline binds them (the same as the old for kept stages).
+    stage_bind_starts = new_layout.starts;
+    return changed;
 }
 
 void Rasterizer::RememberRepeatDraw(const GraphicsPipeline* pipeline, bool is_indexed,
@@ -1295,7 +1397,9 @@ bool Rasterizer::RebindRepeatAll(const GraphicsPipeline* pipeline, bool is_index
         for (const auto* stage : stages) {
             if (stage && (changed_hw_stages >> static_cast<u32>(stage->hw_stage) & 1)) {
                 // Other registers, but maybe the same descriptors: then bound as it was.
+                const u64 sig_start = RepeatNow();
                 StageSignature(*stage, sig, &ends);
+                RepeatSpan(RtRbSignature, sig_start);
                 const bool known = (sigs_valid >> index & 1) && sigs[index].size() == sig.size();
                 if (known && sig == sigs[index]) {
                     Common::Perf::Count(Common::Perf::Counter::RepeatStagesKept);
@@ -1333,8 +1437,12 @@ bool Rasterizer::RebindRepeatAll(const GraphicsPipeline* pipeline, bool is_index
                 } else {
                     set_write_index = stage_bind_starts[index].set_write;
                     auto binding = stage_bind_starts[index].binding;
+                    const u64 buffers_start = RepeatNow();
                     BindBuffers(*stage, binding, push_data);
+                    RepeatSpan(RtRbBuffers, buffers_start);
+                    const u64 textures_start = RepeatNow();
                     BindTextures(*stage, binding);
+                    RepeatSpan(RtRbTextures, textures_start);
                     repeat_stages_rebound = true;
                     sigs[index] = sig;
                     sigs_valid |= 1u << index;
@@ -1361,18 +1469,23 @@ bool Rasterizer::RebindRepeatAll(const GraphicsPipeline* pipeline, bool is_index
             }
         }
     } else {
+        const u64 full_start = RepeatNow();
         bound = BindResources(pipeline);
+        RepeatSpan(RtRbFull, full_start);
         sigs_valid = 0;
     }
+    const u64 checks_start = RepeatNow();
     current_draw.valid = false;
     if (!bound || texture_cache.ImageGeneration() != generation ||
         texture_cache.MetaClearGeneration() != meta_generation) {
         return false;
     }
     // A target sampled is a feedback loop, which BeginRendering sets up.
-    return std::ranges::none_of(last.targets, [&](Render::ImageId image_id) {
+    const bool no_loop = std::ranges::none_of(last.targets, [&](Render::ImageId image_id) {
         return texture_cache.GetImage(image_id).binding.is_bound != 0;
     });
+    RepeatSpan(RtRbChecks, checks_start);
+    return no_loop;
 }
 
 bool Rasterizer::RebindRepeatBuffers(const GraphicsPipeline* pipeline, bool is_indexed,
@@ -1925,10 +2038,30 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
     }
     std::optional<int> early_cull;
     const GraphicsPipeline* looked_up = nullptr;
+    const u64 draw_start = repeat_timing ? __rdtsc() : 0;
     if (repeat_draw.valid &&
         TryRepeatDraw(regs, is_indexed, index_offset, early_cull, looked_up)) {
+        if (repeat_timing) [[unlikely]] {
+            repeat_ticks[RtRepeatDraw] += __rdtsc() - draw_start;
+            ++repeat_part_counts[RtRepeatDraw];
+        }
         return;
     }
+    if (repeat_timing && repeat_draw.valid) [[unlikely]] {
+        repeat_ticks[RtTryFailed] += __rdtsc() - draw_start;
+        ++repeat_part_counts[RtTryFailed];
+    }
+    // Times the full way to its end, whichever return it takes.
+    struct FullTimer {
+        Rasterizer* r;
+        u64 start;
+        ~FullTimer() {
+            if (r->repeat_timing) [[unlikely]] {
+                r->repeat_ticks[RtFullDraw] += __rdtsc() - start;
+                ++r->repeat_part_counts[RtFullDraw];
+            }
+        }
+    } full_timer{this, draw_start};
     const GraphicsPipeline* pipeline = looked_up      ? looked_up
                                        : front_packet ? front_graphics
                                                       : pipeline_cache.GetGraphicsPipeline();
@@ -2451,6 +2584,9 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         BindTextures(*stage, binding);
         uses_dma |= stage->uses_dma;
     }
+    auto& layout = bind_layouts[pipeline];
+    layout.starts = stage_bind_starts;
+    layout.writes = set_writes.size();
 
     if (uses_dma) {
         buffer_cache.SynchronizeDmaBuffers();
@@ -2958,7 +3094,7 @@ void Rasterizer::BindBuffer(const Shader::Info& stage, const Shader::BufferResou
                 const u64 used_offset =
                     windowed ? (windows.empty() ? offset : offset + windows.front().first)
                              : offset;
-                const u64 used_size =
+                u64 used_size =
                     windowed ? (windows.empty() ? 0 : windows.back().second - windows.front().first)
                              : size;
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
@@ -2969,6 +3105,12 @@ void Rasterizer::BindBuffer(const Shader::Info& stage, const Shader::BufferResou
                 }
                 push_data.AddOffset(buffer_binding, adjust);
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
+                // (Measurement: a snapshot copy for a repeat isn't tracked.)
+                const bool snapshot = buffer_cache.snapshot_small_reads &&
+                                      buffer == &buffer_cache.GetStreamBuffer();
+                if (snapshot) {
+                    used_size = 0;
+                }
                 if (used_size != 0) {
                     bound_buffers.emplace_back(buffer, used_offset, used_size, desc.is_written);
                 }

@@ -1039,6 +1039,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                                                         bool is_read_tracked) {
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
+        if (snapshot_small_reads && !is_texel_buffer && size != 0) [[unlikely]] {
+            const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
+            memory->CopySparseMemory(device_addr, data, size);
+            stream_buffer.Commit();
+            return {&stream_buffer, offset};
+        }
         // Memory the GPU has an up to date copy of is bound from that copy rather than copied
         // again on every use. Only when the read is reported to the runtime, so an upload over
         // it later waits for it, and no write to it is pending, as waiting for that would end

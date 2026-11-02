@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <chrono>
+#include <intrin.h>
+
 #include <array>
 #include <cstdlib>
 #include <mutex>
@@ -562,12 +565,23 @@ private:
         const char* env = std::getenv("INFAMOUS_CEILING_SKIP_BIND");
         return env && env[0] == '1';
     }();
+    /// INFAMOUS_SPLIT=push|copy (measurement only): repeats skip pushing their descriptors, or
+    /// copy their small read-only buffers with no tracking.
+    const int split_mode = [] {
+        const char* env = std::getenv("INFAMOUS_SPLIT");
+        return !env ? 0 : env[0] == 'p' ? 1 : env[0] == 'c' ? 2 : 0;
+    }();
     /// Whether RebindRepeatAll bound any stage anew.
     bool repeat_stages_rebound{};
     u32 repeat_lookup_check{};
     /// INFAMOUS_REPEAT_PARTIAL=0: repeats bind all stages again.
     const bool repeat_partial_rebind = [] {
         const char* env = std::getenv("INFAMOUS_REPEAT_PARTIAL");
+        return !(env && env[0] == '0');
+    }();
+    /// INFAMOUS_REPEAT_HUGE_PARTIAL=0: repeats of draws with a huge binding bind all stages.
+    const bool repeat_huge_partial = [] {
+        const char* env = std::getenv("INFAMOUS_REPEAT_HUGE_PARTIAL");
         return !(env && env[0] == '0');
     }();
     /// The pipeline a repeat checked by a full draw must have come out with.
@@ -578,6 +592,21 @@ private:
         Shader::Backend::Bindings binding{};
     };
     std::array<StageBindStart, 8> stage_bind_starts{};
+    /// Per pipeline, where its stages' descriptor writes start and how many it makes (from its
+    /// last BindResources): a repeat switching pipelines keeps the stages both share in place.
+    struct PipelineBindLayout {
+        std::array<StageBindStart, 8> starts{};
+        size_t writes{};
+    };
+    std::unordered_map<const Pipeline*, PipelineBindLayout> bind_layouts;
+    /// INFAMOUS_REPEAT_SWITCH_PARTIAL=0: repeats with another pipeline bind all stages again.
+    const bool repeat_switch_partial = [] {
+        const char* env = std::getenv("INFAMOUS_REPEAT_SWITCH_PARTIAL");
+        return !(env && env[0] == '0');
+    }();
+    /// Stages of a repeat with another pipeline bound again (hardware stage bits), ~0u for all.
+    u32 SwitchChangedStages(const AmdGpu::Regs& regs, const GraphicsPipeline* from,
+                            const GraphicsPipeline* to);
     /// Per pipeline, how often draws with other user data turned out repeats: collecting what a
     /// draw bound costs every draw, so pipelines whose draws each bind other buffers (most
     /// objects have their own constants) collect it only now and then. Collected while >= 0.
@@ -597,6 +626,40 @@ private:
     std::array<u64, 24> repeat_reasons{};
     std::array<std::array<u32, sizeof(AmdGpu::ShaderProgram) / 4>, 6> repeat_sh_diffs{};
     u64 repeat_log_frame{};
+    /// INFAMOUS_REPEAT_TIMING=1: TSC ticks spent per part of DrawNow / TryRepeatDraw, logged
+    /// with the repeat reasons (measurement).
+    enum RepeatPart : u32 {
+        RtLookup, RtCull, RtRebind, RtGeometry, RtDynamic, RtPush, RtRecord, RtTryFailed,
+        RtRepeatDraw, RtFullDraw, RtRbSignature, RtRbBuffers, RtRbTextures, RtRbFull,
+        RtRbChecks, RtIndex, NumRepeatParts,
+    };
+    const bool repeat_timing = [] {
+        const char* env = std::getenv("INFAMOUS_REPEAT_TIMING");
+        return env && env[0] == '1';
+    }();
+    std::array<u64, NumRepeatParts> repeat_ticks{};
+    std::array<u64, NumRepeatParts> repeat_part_counts{};
+    u64 repeat_mark{};
+    u64 repeat_timing_tsc{};
+    std::chrono::steady_clock::time_point repeat_timing_time{};
+    /// Adds the ticks since start to part, the mark left as it is.
+    void RepeatSpan(RepeatPart part, u64 start) {
+        if (repeat_timing) [[unlikely]] {
+            repeat_ticks[part] += __rdtsc() - start;
+            ++repeat_part_counts[part];
+        }
+    }
+    u64 RepeatNow() const {
+        return repeat_timing ? __rdtsc() : 0;
+    }
+    void RepeatTick(RepeatPart part) {
+        if (repeat_timing) [[unlikely]] {
+            const u64 now = __rdtsc();
+            repeat_ticks[part] += now - repeat_mark;
+            ++repeat_part_counts[part];
+            repeat_mark = now;
+        }
+    }
     /// First register of the write that last changed the state, when that stopped a repeat.
     std::unordered_map<u32, u32> repeat_reg_words;
     void LogRepeatReasons();

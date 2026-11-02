@@ -364,6 +364,9 @@ private:
 public:
     /// Set by the rasterizer while it binds the exposure meter's compute shader.
     bool tolerant_writer = false;
+    /// Measurement (INFAMOUS_SPLIT=copy): set by the rasterizer while it binds a repeat draw;
+    /// small read-only buffers are then copied for the draw with no tracking at all.
+    bool snapshot_small_reads = false;
 
     /// After the exposure meter's dispatch: copies its output back and lets the game read the
     /// memory at once (the last value until the copy is done), so its read doesn't fault.

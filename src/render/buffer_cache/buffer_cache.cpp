@@ -1860,12 +1860,14 @@ namespace Render {
 // one for each draw: ~11k copies a frame in city views, a tenth of the draw recording thread.
 // Their page is copied whole once instead, and the others in it that draws of the same copy epoch
 // read are bound from that copy. Within an epoch (one submission, up to a packet that drains the
-// draw pipe) the memory the game handed to the GPU doesn't change. INFAMOUS_PAGE_COPY=0 off.
+// draw pipe) the memory the game handed to the GPU was taken not to change, but the game does
+// write parts of a page after the copy (a rooftop smoke vent drew without its chimney, 11-02):
+// off unless INFAMOUS_PAGE_COPY=1.
 std::optional<std::pair<const Buffer*, u64>> BufferCache::CopySmallFromPage(VAddr device_addr,
                                                                            u64 size) {
     static const bool enabled = [] {
         const char* env = std::getenv("INFAMOUS_PAGE_COPY");
-        return !(env && env[0] == '0');
+        return env && env[0] == '1';
     }();
     constexpr u64 page_size = 4_KB;
     const u64 page = device_addr / page_size;

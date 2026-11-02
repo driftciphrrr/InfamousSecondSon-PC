@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -143,6 +148,44 @@ struct DumpJob {
     std::unique_ptr<Buffer> dds_buffer;
     std::unique_ptr<Buffer> png_buffer;
     std::unique_ptr<UniqueImage> png_image;
+};
+
+/// Writes dumps on a thread of its own: encoding hundreds of .png files of a frame dump on the
+/// scheduler's priority thread held up the game's frame labels behind it (froze the game).
+class DumpWriter {
+public:
+    static void Push(std::function<void()> work) {
+        static DumpWriter writer;
+        {
+            std::scoped_lock lock{writer.mutex};
+            writer.queue.push_back(std::move(work));
+        }
+        writer.cv.notify_one();
+    }
+
+private:
+    DumpWriter() : thread{[this](std::stop_token stop) { Run(stop); }} {}
+
+    void Run(std::stop_token stop) {
+        while (true) {
+            std::function<void()> work;
+            {
+                std::unique_lock lock{mutex};
+                cv.wait(lock, stop, [this] { return !queue.empty(); });
+                if (queue.empty()) {
+                    return;
+                }
+                work = std::move(queue.front());
+                queue.pop_front();
+            }
+            work();
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable_any cv;
+    std::deque<std::function<void()>> queue;
+    std::jthread thread;
 };
 
 void SaveDump(DumpJob& job) {
@@ -555,9 +598,11 @@ bool TextureReplacer::WriteDump(Image& image, u64 hash, const std::filesystem::p
     });
     scheduler.DeferPriorityOperation(
         [job = std::move(job), pending = pending_bytes, job_bytes]() mutable {
-            SaveDump(*job);
-            job.reset();
-            pending->fetch_sub(job_bytes, std::memory_order_relaxed);
+            DumpWriter::Push([job = std::move(job), pending, job_bytes]() mutable {
+                SaveDump(*job);
+                job.reset();
+                pending->fetch_sub(job_bytes, std::memory_order_relaxed);
+            });
         });
     return true;
 }

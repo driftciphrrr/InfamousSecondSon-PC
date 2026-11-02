@@ -807,7 +807,11 @@ void Rasterizer::LogRepeatReasons() {
                 "lookup", "cull+sharps", "rebind", "vertex+index", "dynamic state", "push",
                 "record", "failed tries", "repeat draws", "full draws", "rebind: signatures",
                 "rebind: buffers", "rebind: textures", "rebind: all stages", "rebind: checks",
-                "index buffer", "offsets+stages", "rebind: prologue"};
+                "index buffer", "offsets+stages", "rebind: prologue", "rebind: changed resources",
+                "dispatch: lookup", "dispatch: bind", "dispatch: barriers", "dispatch: push",
+                "dispatch: record", "dispatch: reset", "dispatches", "switch: same vs",
+                "switch: same ps", "switch: both differ", "switch: other", "buffer: written",
+                "buffer: read", "buffer: image invalidate"};
             std::string parts;
             for (u32 i = 0; i < NumRepeatParts; ++i) {
                 parts += fmt::format("{}{} {:.3f} ms ({:.0f}, {:.2f} us each)", i ? ", " : "",
@@ -944,6 +948,17 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
         return false;
     }
     const GraphicsPipeline* pipeline = new_pipeline ? new_pipeline : last.pipeline;
+    if (repeat_timing && new_pipeline) [[unlikely]] {
+        const auto* vs_old = last.pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Vertex)];
+        const auto* vs_new = new_pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Vertex)];
+        const auto* ps_old = last.pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
+        const auto* ps_new = new_pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
+        const RepeatPart kind = last.has_huge_binding ? SwOther
+                                : vs_old == vs_new    ? SwSameVs
+                                : ps_old == ps_new    ? SwSamePs
+                                                      : SwBothDiffer;
+        ++repeat_part_counts[kind];
+    }
     if (ShadowCullLevel() != 0) {
         const ShadowCull cull = CheckShadowDraw(regs, pipeline, false);
         early_cull = static_cast<int>(cull);
@@ -1362,6 +1377,7 @@ bool Rasterizer::RebindRepeatAll(const GraphicsPipeline* pipeline, bool is_index
                     Common::Perf::Count(Common::Perf::Counter::RepeatStagesKept);
                     Common::Perf::Count(Common::Perf::Counter::RepeatStagesSameDescriptors);
                 } else if (known && repeat_resource_rebind && AB_TEST_ON("resource_rebind")) {
+                    const u64 resource_start = RepeatNow();
                     // Only the buffers and textures made from what changed (an object's own
                     // constants, mostly) are bound again, in their own descriptor writes; the
                     // others are kept as the draw before bound them.
@@ -1394,6 +1410,7 @@ bool Rasterizer::RebindRepeatAll(const GraphicsPipeline* pipeline, bool is_index
                     }
                     repeat_stages_rebound = true;
                     sigs[index] = sig;
+                    RepeatSpan(RtRbResource, resource_start);
                 } else {
                     set_write_index = stage_bind_starts[index].set_write;
                     auto binding = stage_bind_starts[index].binding;
@@ -2381,6 +2398,8 @@ void Rasterizer::DispatchDirectNow() {
     RENDERER_TRACE;
     // Its binding overwrites the descriptor writes and push constants repeats bind from.
     repeat_draw.valid = false;
+    const u64 dispatch_start = RepeatNow();
+    repeat_mark = dispatch_start;
 
     scheduler.ResumeRecordingThread();
     scheduler.PopPendingOperations();
@@ -2399,10 +2418,12 @@ void Rasterizer::DispatchDirectNow() {
         return;
     }
 
+    RepeatTick(DsLookup);
     unordered_dispatch = IsUnorderedDispatch(cs_program.NumWorkgroups());
     // The game's exposure meter: its output may be read back stale (BufferCache).
     buffer_cache.tolerant_writer = cs.pgm_hash == 0xa8b68717;
     const bool bound = BindResources(pipeline);
+    RepeatTick(DsBind);
     buffer_cache.tolerant_writer = false;
     unordered_dispatch = false;
     if (!bound) {
@@ -2425,7 +2446,9 @@ void Rasterizer::DispatchDirectNow() {
     }
 
     scheduler.EndRendering();
+    RepeatTick(DsBarrier);
     pipeline->BindResources(set_writes, push_data);
+    RepeatTick(DsPush);
 
     const auto cmdbuf = scheduler.Cmd();
     scheduler.GetDynamicState().BindComputePipeline(cmdbuf, pipeline->Handle());
@@ -2442,8 +2465,11 @@ void Rasterizer::DispatchDirectNow() {
     if (cs.pgm_hash == 0xa8b68717) {
         buffer_cache.ReleaseTolerantAhead();
     }
+    RepeatTick(DsRecord);
 
     ResetBindings(true);
+    RepeatTick(DsReset);
+    RepeatSpan(DsTotal, dispatch_start);
 }
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
@@ -3071,11 +3097,13 @@ void Rasterizer::BindBuffer(const Shader::Info& stage, const Shader::BufferResou
                     !desc.is_written && size >= HugeBindingBytes &&
                     BufferWindow(stage, static_cast<u32>(&desc - &stage.buffers[0]), size,
                                  windows);
+                const u64 obtain_start = RepeatNow();
                 // Accesses are reported to the runtime with the bound buffers after the draw.
                 const auto [buffer, offset] =
                     windowed ? buffer_cache.ObtainBufferWindow(vsharp.base_address, size, windows)
                              : buffer_cache.ObtainBuffer(vsharp.base_address, size,
                                                          desc.is_written, desc.is_formatted, true);
+                RepeatSpan(desc.is_written ? BufWritten : BufRead, obtain_start);
                 // Hazards are tracked over what the windows span.
                 const u64 used_offset =
                     windowed ? (windows.empty() ? offset : offset + windows.front().first)
@@ -3112,7 +3140,9 @@ void Rasterizer::BindBuffer(const Shader::Info& stage, const Shader::BufferResou
                 }
                 if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
+                    const u64 invalidate_start = RepeatNow();
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
+                    RepeatSpan(BufInvalidate, invalidate_start);
                 }
                 if (used_size != 0) {
                     needs_barrier |= NeedsBufferBarrier(runtime.IsBufferAccessed(

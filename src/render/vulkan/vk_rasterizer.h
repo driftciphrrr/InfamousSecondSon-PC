@@ -622,7 +622,7 @@ private:
     enum RepeatPart : u32 {
         RtLookup, RtCull, RtRebind, RtGeometry, RtDynamic, RtPush, RtRecord, RtTryFailed,
         RtRepeatDraw, RtFullDraw, RtRbSignature, RtRbBuffers, RtRbTextures, RtRbFull,
-        RtRbChecks, RtIndex, RtOffsets, RtRbPrologue, NumRepeatParts,
+        RtRbChecks, RtIndex, RtOffsets, RtRbPrologue, RtRbResource, DsLookup, DsBind, DsBarrier, DsPush, DsRecord, DsReset, DsTotal, SwSameVs, SwSamePs, SwBothDiffer, SwOther, BufWritten, BufRead, BufInvalidate, NumRepeatParts,
     };
     const bool repeat_timing = [] {
         const char* env = std::getenv("INFAMOUS_REPEAT_TIMING");

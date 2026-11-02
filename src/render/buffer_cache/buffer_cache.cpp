@@ -70,8 +70,18 @@ static constexpr u64 RESIDENCY_CHUNK_SIZE = 256_MB;
 // faulted on it, for at most this many windows of it.
 static constexpr auto HotWindowLife = std::chrono::seconds{5};
 static constexpr size_t MaxHotWindows = 64;
-// A window whose copies ahead go stale is skipped for up to this many chances to copy it.
-static constexpr u8 MaxPrefetchBackoff = 7;
+// A window whose copies ahead go stale is skipped for up to this many chances to copy it. There
+// are dozens of chances a frame (every fence), so 7 let a window that went stale every time be
+// copied again within the frame: in the prologue's fire fights 35k copies ahead per 10 s, 61%
+// of them for nothing, the prefetch ~13% of the draw thread. INFAMOUS_PREFETCH_BACKOFF=7 as
+// before.
+static u8 MaxPrefetchBackoff() {
+    static const u8 max = [] {
+        const char* env = std::getenv("INFAMOUS_PREFETCH_BACKOFF");
+        return env ? static_cast<u8>(std::clamp(std::atoi(env), 1, 255)) : u8{63};
+    }();
+    return max;
+}
 
 // Small buffers of CPU-modified memory the command buffer already read are copied for the draw
 // rather than uploaded in order. INFAMOUS_SMALL_STREAM=0 turns it off.
@@ -951,11 +961,14 @@ void BufferCache::RatePrefetch(Readback& readback, bool useful) {
     }
     // Most copies made ahead went stale, the GPU writing the memory again before the game read
     // it, and copied 7-11 GB every 10 s for nothing. Windows that keep going stale are copied at
-    // fewer of the chances, twice as few each time, until a copy is used again.
+    // fewer of the chances, twice as few each time.
+    // A copy used now and then halves the backoff rather than ending it, so windows mostly
+    // going stale stay copied at few chances.
     if (useful) {
-        hot->backoff = 0;
+        hot->backoff = MaxPrefetchBackoff() <= 7 ? 0 : static_cast<u8>(hot->backoff / 2);
     } else {
-        hot->backoff = std::min<u8>(static_cast<u8>(hot->backoff * 2 + 1), MaxPrefetchBackoff);
+        hot->backoff = static_cast<u8>(
+            std::min<u32>(hot->backoff * 2u + 1u, MaxPrefetchBackoff()));
         hot->skip = hot->backoff;
     }
 }

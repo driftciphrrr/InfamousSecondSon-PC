@@ -97,13 +97,22 @@ Input::GameController* Pad() {
     return (*Common::Singleton<Input::GameControllers>::Instance())[0];
 }
 
+/// Presses or releases `button`; L2 / R2 move their trigger too (the game reads the analog value).
+void SetButton(Button button, bool down) {
+    if (button == Button::L2 || button == Button::R2) {
+        Pad()->Axis(button == Button::L2 ? Input::Axis::TriggerLeft : Input::Axis::TriggerRight,
+                    Input::GetAxis(0x0, 0x7f, down ? 0x7f : 0), false);
+    }
+    Pad()->Button(button, down);
+}
+
 u32 Release(void* button, SDL_TimerID, u32) {
-    Pad()->Button(static_cast<Button>(reinterpret_cast<std::uintptr_t>(button)), false);
+    SetButton(static_cast<Button>(reinterpret_cast<std::uintptr_t>(button)), false);
     return 0;
 }
 
 u32 PressThenRelease(void* button, SDL_TimerID, u32) {
-    Pad()->Button(static_cast<Button>(reinterpret_cast<std::uintptr_t>(button)), true);
+    SetButton(static_cast<Button>(reinterpret_cast<std::uintptr_t>(button)), true);
     SDL_AddTimer(HoldMs, Release, button);
     return 0;
 }
@@ -996,7 +1005,7 @@ void Tap(u32 button) {
 
 void Hold(u32 button, bool down) {
     if (down) {
-        Pad()->Button(static_cast<Button>(button), true);
+        SetButton(static_cast<Button>(button), true);
     } else {
         SDL_AddTimer(HoldMs, Release, reinterpret_cast<void*>(static_cast<std::uintptr_t>(button)));
     }

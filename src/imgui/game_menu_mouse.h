@@ -23,6 +23,8 @@ bool OverValue();
 /// the "Details" / "Options and Saves" boxes. ClickGoesBack: on the "[E] Back" box.
 bool ClickConfirms();
 bool ClickGoesBack();
+/// The skill tree shows: the mouse drives its cursor (captured, no pointer).
+bool CapturesMouse();
 
 /// sdl_window, left button in menu mode: true when handled here (a value stepped, or a click on
 /// a row not selected yet, which only selects it); the release of a press handled here is too.

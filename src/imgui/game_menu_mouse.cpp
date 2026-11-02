@@ -136,6 +136,17 @@ void CenterLeftStick() {
     Pad()->Axis(Input::Axis::LeftY, Input::GetAxis(-0x80, 0x7f, 0), false);
 }
 
+std::atomic<bool> g_tree{false};
+/// Pointer movement on the tree not yet turned into stick tilt (main thread adds, overlay
+/// thread takes), in 1080p pixels.
+std::atomic<float> g_tree_dx{0.0f};
+std::atomic<float> g_tree_dy{0.0f};
+/// Mouse speed (1080p px per second) that tilts the stick all the way: the tree scrolls ~30 px
+/// a probe (31 ms) at full tilt (2026-11-02 log), so the cursor keeps up with the mouse.
+constexpr float TreeFullSpeed = 950.0f;
+/// The least tilt the game moves the cursor for (its dead zone, a guess).
+constexpr float TreeMinTilt = 0.22f;
+
 /// Overlay thread, every presented frame: a long press starts holding Cross; a drag tilts the
 /// left stick by the pointer's speed (smoothed, mouse events come in bunches).
 void TickPress() {
@@ -155,6 +166,31 @@ void TickPress() {
     }
     const float dx = g_drag_x.exchange(0.0f);
     const float dy = g_drag_y.exchange(0.0f);
+    const float tdx = g_tree_dx.exchange(0.0f);
+    const float tdy = g_tree_dy.exchange(0.0f);
+    if (g_tree.load()) {
+        // The skill tree: the mouse moves the game's cursor (the stick, the same way), by speed.
+        speed_x = speed_x * 0.5f + tdx / dt * 0.5f;
+        speed_y = speed_y * 0.5f + tdy / dt * 0.5f;
+        const float speed = std::hypot(speed_x, speed_y);
+        const float amount = std::min(speed / TreeFullSpeed, 1.0f);
+        if (amount < 0.02f) {
+            speed_x = speed_y = 0.0f;
+            if (tilted) {
+                CenterLeftStick();
+                tilted = false;
+            }
+            return;
+        }
+        const float tilt = TreeMinTilt + (1.0f - TreeMinTilt) * amount;
+        const auto axis = [&](float s) {
+            return std::clamp(static_cast<int>(s / speed * tilt * 127.0f), -128, 127);
+        };
+        Pad()->Axis(Input::Axis::LeftX, Input::GetAxis(-0x80, 0x7f, axis(speed_x)), false);
+        Pad()->Axis(Input::Axis::LeftY, Input::GetAxis(-0x80, 0x7f, axis(speed_y)), false);
+        tilted = true;
+        return;
+    }
     if (g_press.load() != Press::Drag) {
         speed_x = speed_y = 0.0f;
         if (tilted) {
@@ -357,200 +393,37 @@ void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_
     s.slot = -1;
 }
 
-/// The POWERS page (skill tree): hovering a node frames it; a click brings the game's selection
-/// there; a click on the selected node is Space (Cross) and a long press holds it, to buy.
-/// The page has an unseen cursor the left stick moves while the tree scrolls under it, the
-/// selection being the node it is on; the D-pad does nothing there (2026-11-02 logs). So a click
-/// steers the stick toward the clicked point, tilt by distance, every probe, until the selected
-/// node holds the point (and still does 300 ms after the stick is let go: the cursor coasts).
-/// The point moves with the tree: by the brackets' move while the selection stays - same size,
-/// small, against the tilt (the tree scrolls the other way); with the tilt it is a glide to the
-/// next node - else by the last scroll.
-std::atomic<bool> g_tree{false};
-std::atomic<bool> g_over_tree_selected{false};
-/// The pointer is on the tree page's "Spc Upgrade" prompt.
-std::atomic<bool> g_over_upgrade{false};
-/// The pointer over the tree (1080p; x < 0 when it isn't), and a click's target.
-std::atomic<float> g_tree_point_x{-1.0f};
-std::atomic<float> g_tree_point_y{0.0f};
-std::atomic<float> g_tree_click_x{-1.0f};
-std::atomic<float> g_tree_click_y{0.0f};
-/// A walk has the stick tilted: whoever ends menu mode or the page centres it (Reset, Cancel).
-std::atomic<bool> g_tree_walking{false};
+/// The POWERS page (skill tree). It has an unseen cursor the left stick moves while the tree
+/// scrolls under it, the selection being the node it is on (gold brackets); the D-pad does
+/// nothing there (2026-11-02 logs). Steering that cursor to a clicked point by the picture lags
+/// and overshoots, so on this page the mouse drives it: the pointer hides, mouse movement tilts
+/// the stick by its speed (TickPress), the brackets are the cursor; a left click is Space (held
+/// while held, to buy), a right click goes back.
 
-/// Overlay thread, each frame the pause menu shows.
-void Tree(const Probe::Layout& layout, const Frame& f, ImVec2 mouse) {
-    struct Walk {
-        bool active = false;
-        float tx = 0.0f, ty = 0.0f;
-        std::optional<Probe::Rect> last;
-        ImVec2 drift{};
-        ImVec2 tilt{}; ///< the last tilt sent (direction kept while coasting)
-        std::optional<Clock::time_point> arrived;
-        u32 probes = 0;
-        Clock::time_point started{}, probe{};
-    };
-    static Walk w;
-    static Clock::time_point tree_seen{};
-    static std::optional<Probe::Rect> hover;
-    static Clock::time_point hover_seen{};
+/// Overlay thread, each frame the pause menu shows: the page is the tree once its brackets were
+/// in three probes running, until they are gone for 600 ms (they blink while gliding).
+void Tree(const Probe::Layout& layout) {
+    static Clock::time_point tree_seen{}, probe_seen{};
+    static int run = 0;
     const auto now = Clock::now();
-    if (w.active && !g_tree_walking.load()) {
-        w.active = false; // ended from outside (Reset, Cancel), the stick centred there
+    if (layout.taken != probe_seen) {
+        probe_seen = layout.taken;
+        run = layout.tree_selected ? run + 1 : 0;
     }
-    const auto stop = [&](const char* why) {
-        if (w.active) {
-            g_tree_walking.store(false);
-            CenterLeftStick();
-            LOG_INFO(Frontend, "Menu mouse: tree walk {} after {} probes, {} ms", why, w.probes,
-                     std::chrono::duration_cast<std::chrono::milliseconds>(now - w.started)
-                         .count());
-        }
-        w.active = false;
-    };
-    if (layout.tree_selected) {
+    const bool was = g_tree.load();
+    if (layout.tree_selected && (was || run >= 3)) {
         tree_seen = now;
     }
-    const bool tree = now - tree_seen < std::chrono::milliseconds{600};
-    g_tree.store(tree);
-    const bool in_tree = tree && mouse.x >= Probe::TreeLeft && mouse.x < Probe::TreeRight &&
-                         mouse.y >= Probe::TreeTop && mouse.y < Probe::TreeBottom;
-    g_tree_point_x.store(in_tree ? mouse.x : -1.0f);
-    g_tree_point_y.store(mouse.y);
-    const bool over_selected =
-        in_tree && layout.tree_selected && layout.tree_selected->Contains(mouse.x, mouse.y);
-    g_over_tree_selected.store(over_selected);
-    if (!tree) {
-        stop("ended (page left)");
-        hover.reset();
-        g_tree_click_x.store(-1.0f);
-        return;
+    const bool tree = (was || run >= 3) && now - tree_seen < std::chrono::milliseconds{600};
+    if (tree != was) {
+        LOG_INFO(Frontend, "Menu mouse: skill tree {} (mouse drives its cursor)",
+                 tree ? "on" : "off");
+        g_tree.store(tree);
     }
-    // Hover: the selected node, else the panel under the pointer; a panel the probe missed for a
-    // moment stays framed while the pointer is on it (the panels' grey is noisy).
-    std::optional<Probe::Rect> found;
-    if (over_selected) {
-        found = layout.tree_selected;
-    } else if (in_tree && !w.active) {
-        for (const auto& r : layout.tree_nodes) {
-            if (r.Contains(mouse.x, mouse.y)) {
-                found = r;
-            }
-        }
-    }
-    if (found) {
-        hover = found;
-        hover_seen = now;
-    } else if (!in_tree || !hover || !hover->Contains(mouse.x, mouse.y) ||
-               now - hover_seen > std::chrono::milliseconds{400}) {
-        hover.reset();
-    }
-    if (hover) {
-        ImDrawList* list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
-        const float breathe = 0.6f + 0.4f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f);
-        list->AddRect(f(hover->x0, hover->y0), f(hover->x1, hover->y1),
-                      GameStyle::WithAlpha(GameStyle::Gold, breathe), 0.0f, 0,
-                      std::max(1.5f, 2.0f * f.scale));
-    }
-    if (const float cx = g_tree_click_x.exchange(-1.0f); cx >= 0.0f) {
-        stop("replaced");
-        w = Walk{};
-        w.active = true;
-        w.tx = cx;
-        w.ty = g_tree_click_y.load();
-        w.started = now;
-        w.last = layout.tree_selected;
-        w.probe = layout.taken;
-        g_tree_walking.store(true);
-    }
-    if (!w.active || layout.taken == w.probe) {
-        return;
-    }
-    w.probe = layout.taken;
-    ++w.probes;
-    if (now - w.started > std::chrono::milliseconds{4000}) {
-        stop("timed out");
-        return;
-    }
-    const auto centre = [](const Probe::Rect& r) {
-        return ImVec2{(r.x0 + r.x1) * 0.5f, (r.y0 + r.y1) * 0.5f};
-    };
-    const auto& sel = layout.tree_selected;
-    if (!sel) {
-        // The brackets mid-glide: the tree keeps its drift.
-        w.tx += w.drift.x;
-        w.ty += w.drift.y;
-        return;
-    }
-    const char* seen = "first";
-    if (w.last) {
-        const ImVec2 a = centre(*w.last), b = centre(*sel);
-        const float size_change =
-            std::abs(static_cast<float>(w.last->x1 - w.last->x0) -
-                     static_cast<float>(sel->x1 - sel->x0)) +
-            std::abs(static_cast<float>(w.last->y1 - w.last->y0) -
-                     static_cast<float>(sel->y1 - sel->y0));
-        const ImVec2 move{b.x - a.x, b.y - a.y};
-        const float move_len = std::hypot(move.x, move.y);
-        const float tilt_len = std::hypot(w.tilt.x, w.tilt.y);
-        const float along = move_len > 0.0f && tilt_len > 0.0f
-                                ? (move.x * w.tilt.x + move.y * w.tilt.y) / (move_len * tilt_len)
-                                : 0.0f;
-        if (move_len < 3.0f) {
-            seen = "still";
-            w.drift = move;
-        } else if (size_change <= 6.0f && move_len < 120.0f && along < -0.5f) {
-            seen = "scroll";
-            w.drift = move;
-        } else {
-            seen = size_change > 6.0f || move_len >= 120.0f ? "jump" : "glide";
-        }
-        w.tx += w.drift.x;
-        w.ty += w.drift.y;
-    }
-    w.last = sel;
-    const ImVec2 c = centre(*sel);
-    if (w.probes <= 60) {
-        LOG_INFO(Frontend,
-                 "Menu mouse: tree probe {} {} - selected {},{} {}x{}, drift {},{}, target {},{}, "
-                 "tilt {:.2f},{:.2f}{}",
-                 w.probes, seen, c.x, c.y, sel->x1 - sel->x0, sel->y1 - sel->y0, w.drift.x,
-                 w.drift.y, w.tx, w.ty, w.tilt.x, w.tilt.y, w.arrived ? " (coasting)" : "");
-    }
-    if (sel->Contains(w.tx, w.ty)) {
-        if (!w.arrived) {
-            // Let go, then make sure the cursor's coast doesn't carry the selection off.
-            w.arrived = now;
-            CenterLeftStick();
-        } else if (now - *w.arrived > std::chrono::milliseconds{300}) {
-            stop("arrived");
-        }
-        return;
-    }
-    w.arrived.reset();
-    if (w.tx < -400.0f || w.tx > 2300.0f || w.ty < -400.0f || w.ty > 1500.0f) {
-        stop("lost the target");
-        return;
-    }
-    // Tilt toward the point, less as it nears (the picture lags the stick by a probe or two).
-    const float dx = w.tx - c.x, dy = w.ty - c.y;
-    const float len = std::max(std::hypot(dx, dy), 1.0f);
-    const float amount = std::clamp(len / 260.0f, 0.4f, 1.0f);
-    w.tilt = ImVec2{dx / len * amount, dy / len * amount};
-    Pad()->Axis(Input::Axis::LeftX,
-                Input::GetAxis(-0x80, 0x7f, static_cast<int>(w.tilt.x * 127.0f)), false);
-    Pad()->Axis(Input::Axis::LeftY,
-                Input::GetAxis(-0x80, 0x7f, static_cast<int>(w.tilt.y * 127.0f)), false);
 }
 
 void Reset() {
-    if (g_tree_walking.exchange(false)) {
-        CenterLeftStick(); // a skill tree walk had the stick tilted
-    }
     g_tree.store(false);
-    g_over_tree_selected.store(false);
-    g_tree_point_x.store(-1.0f);
-    g_over_upgrade.store(false);
     g_card.store(-1);
     g_over_item.store(false);
     g_over_value.store(false);
@@ -638,25 +511,17 @@ public:
             }
         }
         g_over_pc_prompt.store(over_pc);
-        // The skill tree's prompts: "[E] Back" bottom left (where the hub has "Spc Details"),
-        // "Spc Upgrade" bottom right (a click or a hold of Space, as on the selected node); the
-        // SHARDS box sits where other pages have their Back.
+        // The skill tree: the pointer is hidden (the mouse drives the game's cursor), so no
+        // prompt box is under it.
         int drawn_zone = zone;
-        bool over_upgrade = false;
-        if (layout->tree_selected || g_tree.load()) {
-            if (zone == static_cast<int>(Probe::Zone::Details)) {
-                zone = static_cast<int>(Probe::Zone::Back);
-            } else if (zone == static_cast<int>(Probe::Zone::Back)) {
-                zone = drawn_zone = -1;
-            } else if (zone == static_cast<int>(Probe::Zone::OptionsAndSaves)) {
-                zone = -1;
-                over_upgrade = true;
-            }
+        if (g_tree.load()) {
+            zone = drawn_zone = -1;
+            over_pc = false;
+            g_over_pc_prompt.store(false);
         }
-        g_over_upgrade.store(over_upgrade);
         g_zone.store(zone);
         Cards(*layout, f, mouse, zone >= 0 || over_pc);
-        Tree(*layout, f, mouse);
+        Tree(*layout);
         if (drawn_zone >= 0) {
             // A prompt box: a gold frame that breathes, as the PC settings prompt.
             ImDrawList* list = ImGui::GetForegroundDrawList(viewport);
@@ -1045,12 +910,19 @@ bool ClickConfirms() {
     return !g_over_item.load() || (g_over_selected.load() && !g_over_value.load());
 }
 
+bool CapturesMouse() {
+    return g_tree.load();
+}
+
 bool ClickGoesBack() {
     return g_zone.load() == static_cast<int>(Probe::Zone::Back);
 }
 
 bool OnLeftDown() {
     g_left_handled.store(false);
+    if (g_tree.load()) {
+        return false; // the skill tree: Space, held while held (PressDown)
+    }
     if (g_over_pc_prompt.load()) {
         ::Core::GameUi::RequestPcPage();
         TapAfter(Button::Triangle, 0);
@@ -1061,19 +933,6 @@ bool OnLeftDown() {
         TapAfter(ZoneButtons[zone], 0);
         g_left_handled.store(true);
         return true;
-    }
-    if (g_tree.load()) {
-        // The skill tree (Tree): on the selected node or "Spc Upgrade" a press is Space (held
-        // while held, to buy); elsewhere on the tree the selection walks to the pointer.
-        if (g_over_tree_selected.load() || g_over_upgrade.load()) {
-            return false;
-        }
-        if (const float x = g_tree_point_x.load(); x >= 0.0f) {
-            g_tree_click_y.store(g_tree_point_y.load());
-            g_tree_click_x.store(x);
-            g_left_handled.store(true);
-            return true;
-        }
     }
     if (const int card = g_card.load(); card > 0) {
         // A stacked card of the pause screen: brought to the front (Cards).
@@ -1181,9 +1040,7 @@ void CancelFollow() {
 }
 
 void Cancel() {
-    if (g_tree_walking.exchange(false)) {
-        CenterLeftStick(); // a skill tree walk had the stick tilted
-    }
+    g_tree.store(false);
     g_follow.store(false);
     g_pending_step.store(Button::None);
     g_press.store(Press::None);
@@ -1214,7 +1071,10 @@ void PressUp() {
 void OnMotion(float dx, float dy) {
     Press press = g_press.load();
     if (g_tree.load()) {
-        return; // no map to pan: the stick would move the tree's selection
+        // No map to pan: the movement drives the tree's cursor (TickPress).
+        g_tree_dx.fetch_add(dx);
+        g_tree_dy.fetch_add(dy);
+        return;
     }
     if (press == Press::Pending) {
         const float travel = g_press_travel.load() + std::hypot(dx, dy);

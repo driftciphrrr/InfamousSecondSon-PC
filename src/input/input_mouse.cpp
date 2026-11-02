@@ -10,6 +10,7 @@
 #include "imgui/kbm_help_layer.h"
 #include "input/controller.h"
 #include "input/input_handler.h"
+#include "input/test_script.h"
 #include "input_mouse.h"
 
 #include <common/singleton.h>
@@ -21,6 +22,15 @@
 extern Frontend::WindowSDL* g_window;
 
 namespace Input {
+
+/// SDL's relative motion since the last call (drained either way), none in a scripted run.
+static void RelativeMouseState(float* x, float* y) {
+    SDL_GetRelativeMouseState(x, y);
+    if (ScriptedInputOnly()) {
+        *x = 0.0f;
+        *y = 0.0f;
+    }
+}
 
 extern std::list<std::pair<InputEvent, bool>> pressed_keys;
 
@@ -88,7 +98,7 @@ void EmulateJoystick(GameController* controller, u32 interval) {
         // The mouse turns the camera itself (Core::MouseAim, from the window's motion events);
         // SDL's relative motion is drained so another mouse mode doesn't start with a jump.
         float dx = 0, dy = 0;
-        SDL_GetRelativeMouseState(&dx, &dy);
+        RelativeMouseState(&dx, &dy);
         return;
     }
 
@@ -107,7 +117,7 @@ void EmulateJoystick(GameController* controller, u32 interval) {
     }
 
     float d_x = 0, d_y = 0;
-    SDL_GetRelativeMouseState(&d_x, &d_y);
+    RelativeMouseState(&d_x, &d_y);
 
     float output_speed =
         SDL_clamp(sqrt(d_x * d_x + d_y * d_y) * mouse_speed + mouse_speed_offset * 128,
@@ -127,7 +137,7 @@ void EmulateJoystick(GameController* controller, u32 interval) {
 
 void EmulateGyro(GameController* controller, u32 interval) {
     float d_x = 0, d_y = 0;
-    SDL_GetRelativeMouseState(&d_x, &d_y);
+    RelativeMouseState(&d_x, &d_y);
     float gyro_from_mouse[3] = {-d_y / 100, -d_x / 100, 0.0f};
     if (mouse_gyro_roll_mode) {
         gyro_from_mouse[1] = 0.0f;
@@ -179,7 +189,7 @@ void EmulateTouchpad(GameController* controller, u32 interval) {
         // cursor, so it can be aimed before spraying; left click sprays (R2) where it points.
         float delta_x = 0.0f;
         float delta_y = 0.0f;
-        SDL_GetRelativeMouseState(&delta_x, &delta_y);
+        RelativeMouseState(&delta_x, &delta_y);
         const float sensitivity = GetInfamousMouseSensitivity() / 25.0f;
         const float radians_per_pixel = 0.004f * sensitivity;
         const float sample_seconds = std::max(interval, 1u) / 1000.0f;
@@ -193,6 +203,9 @@ void EmulateTouchpad(GameController* controller, u32 interval) {
 
     float x, y;
     SDL_MouseButtonFlags mouse_buttons = SDL_GetMouseState(&x, &y);
+    if (ScriptedInputOnly()) {
+        mouse_buttons = 0;
+    }
     int window_width = 0;
     int window_height = 0;
     SDL_GetWindowSize(g_window->GetSDLWindow(), &window_width, &window_height);
@@ -232,7 +245,7 @@ Uint32 MousePolling(void* param, Uint32 id, Uint32 interval) {
         // The finger takes the mouse (sdl_window.cpp): the stick it tilts is let go and the
         // movement drained, so the camera neither turns now nor jumps after.
         float discarded_x, discarded_y;
-        SDL_GetRelativeMouseState(&discarded_x, &discarded_y);
+        RelativeMouseState(&discarded_x, &discarded_y);
         if (mouse_mode == MouseMode::Joystick && mouse_joystick_binding == 2) {
             controller->Axis(Axis::RightX, GetAxis(-0x80, 0x7f, 0), false);
             controller->Axis(Axis::RightY, GetAxis(-0x80, 0x7f, 0), false);
@@ -250,7 +263,7 @@ Uint32 MousePolling(void* param, Uint32 id, Uint32 interval) {
     if (turning && mouse_mode != was_turning) {
         // Movement made before aiming started doesn't swing the nozzle all at once
         float discarded_x, discarded_y;
-        SDL_GetRelativeMouseState(&discarded_x, &discarded_y);
+        RelativeMouseState(&discarded_x, &discarded_y);
     }
     was_turning = turning ? mouse_mode : MouseMode::Off;
     static bool was_joystick = false;
@@ -266,7 +279,7 @@ Uint32 MousePolling(void* param, Uint32 id, Uint32 interval) {
         // Drop the movement made while the mouse wasn't looking (e.g. in a menu), so the camera
         // doesn't jump by all of it at once
         float discarded_x, discarded_y;
-        SDL_GetRelativeMouseState(&discarded_x, &discarded_y);
+        RelativeMouseState(&discarded_x, &discarded_y);
     }
     was_joystick = is_joystick;
     switch (mouse_mode) {

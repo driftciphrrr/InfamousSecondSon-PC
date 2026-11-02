@@ -592,22 +592,6 @@ private:
         Shader::Backend::Bindings binding{};
     };
     std::array<StageBindStart, 8> stage_bind_starts{};
-    /// Per pipeline, where its stages' descriptor writes start and how many it makes (from its
-    /// last BindResources): a repeat switching pipelines keeps the stages both share in place.
-    struct PipelineBindLayout {
-        std::array<StageBindStart, 8> starts{};
-        size_t writes{};
-        bool uses_dma{};
-    };
-    std::unordered_map<const Pipeline*, PipelineBindLayout> bind_layouts;
-    /// INFAMOUS_REPEAT_SWITCH_PARTIAL=0: repeats with another pipeline bind all stages again.
-    const bool repeat_switch_partial = [] {
-        const char* env = std::getenv("INFAMOUS_REPEAT_SWITCH_PARTIAL");
-        return !(env && env[0] == '0');
-    }();
-    /// Stages of a repeat with another pipeline bound again (hardware stage bits), ~0u for all.
-    u32 SwitchChangedStages(const AmdGpu::Regs& regs, const GraphicsPipeline* from,
-                            const GraphicsPipeline* to);
     /// Whether the n-th check of a fast path against the full way is made: every 64th for
     /// the first 256 checks, every 1024th after (each costs a full bind).
     static bool CheckDue(u32& counter) {

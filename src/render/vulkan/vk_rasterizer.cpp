@@ -1014,10 +1014,7 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
     // Only the vertex stage's window of a huge binding follows the draw (BufferWindow), so with
     // one that stage is bound again too and the others are kept as with none.
     u32 changed_hw_stages = ~0u;
-    if (new_pipeline && repeat_switch_partial && !last.has_huge_binding) {
-        changed_hw_stages = SwitchChangedStages(regs, last.pipeline, new_pipeline);
-    } else if (rebind_all && !new_pipeline &&
-               (!last.has_huge_binding || repeat_huge_partial)) {
+    if (rebind_all && !new_pipeline && (!last.has_huge_binding || repeat_huge_partial)) {
         changed_hw_stages = 0;
         for (u32 i = 0; i < last.programs.size(); ++i) {
             if (std::memcmp(regs.ProgramForStage(i), &last.programs[i],
@@ -1142,58 +1139,6 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
     ResetBindings(false);
     RepeatTick(RtRecord);
     return true;
-}
-
-u32 Rasterizer::SwitchChangedStages(const AmdGpu::Regs& regs, const GraphicsPipeline* from,
-                                    const GraphicsPipeline* to) {
-    // The descriptor writes of the draw before are laid out as from's; a stage of to is kept
-    // when it is the same shader, with the same registers and no textures (their layouts follow
-    // the pipeline's targets), starting at the same write and bindings in both, and both make
-    // as many writes in all. Shaders reading memory by address are bound the full way, which
-    // brings that memory up to date.
-    const auto old_it = bind_layouts.find(from);
-    const auto new_it = bind_layouts.find(to);
-    if (old_it == bind_layouts.end() || new_it == bind_layouts.end() ||
-        old_it->second.writes != new_it->second.writes || old_it->second.uses_dma ||
-        new_it->second.uses_dma) {
-        return ~0u;
-    }
-    const auto& old_layout = old_it->second;
-    const auto& new_layout = new_it->second;
-    const auto old_stages = from->GetStages();
-    const auto new_stages = to->GetStages();
-    auto& last = repeat_draw;
-    u32 changed = 0;
-    u32 stale_sigs = 0;
-    for (u32 i = 0; i < new_stages.size(); ++i) {
-        const auto* old_stage = old_stages[i];
-        const auto* new_stage = new_stages[i];
-        if (!old_stage != !new_stage) {
-            return ~0u;
-        }
-        if (!new_stage) {
-            continue;
-        }
-        const u32 hw = static_cast<u32>(new_stage->hw_stage);
-        if (hw >= last.programs.size()) {
-            return ~0u;
-        }
-        const bool kept =
-            old_stage == new_stage && new_stage->images.empty() &&
-            old_layout.starts[i].set_write == new_layout.starts[i].set_write &&
-            old_layout.starts[i].binding == new_layout.starts[i].binding &&
-            std::memcmp(regs.ProgramForStage(hw), &last.programs[hw],
-                        sizeof(AmdGpu::ShaderProgram)) == 0;
-        if (!kept) {
-            changed |= 1u << hw;
-            // Another shader's signature from the draw before mustn't match by chance.
-            stale_sigs |= 1u << i;
-        }
-    }
-    last.stage_sigs_valid &= ~stale_sigs;
-    // Bound where the new pipeline binds them (the same as the old for kept stages).
-    stage_bind_starts = new_layout.starts;
-    return changed;
 }
 
 void Rasterizer::RememberRepeatDraw(const GraphicsPipeline* pipeline, bool is_indexed,
@@ -2627,10 +2572,6 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         BindTextures(*stage, binding);
         uses_dma |= stage->uses_dma;
     }
-    auto& layout = bind_layouts[pipeline];
-    layout.starts = stage_bind_starts;
-    layout.writes = set_writes.size();
-    layout.uses_dma = uses_dma;
 
     if (uses_dma) {
         buffer_cache.SynchronizeDmaBuffers();

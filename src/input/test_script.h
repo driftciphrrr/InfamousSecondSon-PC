@@ -20,6 +20,16 @@
 
 namespace Input {
 
+/// With a test script running the physical mouse, keyboard and pads are ignored, so someone using
+/// the PC meanwhile can't steer the run (the window takes the focus).
+inline bool ScriptedInputOnly() {
+    static const bool scripted = [] {
+        const char* path = std::getenv("INFAMOUS_TEST_SCRIPT");
+        return path && *path;
+    }();
+    return scripted;
+}
+
 /// Plays timed pad input from the file INFAMOUS_TEST_SCRIPT names, so a test run can get from
 /// the title screen into the game and do the same things every time without anyone at the
 /// keyboard. Nothing happens without the variable. Lines are "<seconds from start> <command>":

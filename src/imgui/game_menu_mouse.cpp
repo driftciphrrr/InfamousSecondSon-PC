@@ -357,13 +357,13 @@ void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_
     s.slot = -1;
 }
 
-/// The POWERS page (skill tree): hovering a node frames it; a click walks the game's selection
+/// The POWERS page (skill tree): hovering a node frames it; a click brings the game's selection
 /// there; a click on the selected node is Space (Cross) and a long press holds it, to buy.
-/// The walk steps with the D-pad toward the pointer, one step at a time, each judged once the
-/// brackets stop moving (they glide, and the tree scrolls after them). A changed selection shows
-/// as brackets of another size or a move beyond the scroll; the scroll (the tree's gold marks'
-/// shift) moves the target along. The left stick scrolls the tree instead (2026-11-02 log), so
-/// it is only the fallback when the D-pad never moves the selection.
+/// The page has an unseen cursor the left stick moves while the tree scrolls under it, the
+/// selection being the node it is on; the D-pad does nothing there (2026-11-02 logs). So a click
+/// steers the stick toward the clicked point, tilt by distance, every probe, until the selected
+/// node holds the point. The point moves with the tree: by the brackets' drift while the
+/// selection stays (same size, small move), by the last drift when it jumps to another node.
 std::atomic<bool> g_tree{false};
 std::atomic<bool> g_over_tree_selected{false};
 /// The pointer is on the tree page's "Spc Upgrade" prompt.
@@ -373,79 +373,36 @@ std::atomic<float> g_tree_point_x{-1.0f};
 std::atomic<float> g_tree_point_y{0.0f};
 std::atomic<float> g_tree_click_x{-1.0f};
 std::atomic<float> g_tree_click_y{0.0f};
-constexpr u32 TreeTiltMs = 60;
-
-u32 CenterStickTimer(void*, SDL_TimerID, u32) {
-    CenterLeftStick();
-    return 0;
-}
-
-using Marks = std::vector<std::pair<float, float>>;
-
-/// How far the tree scrolled from `before` to `after`: the median shift of the marks that have a
-/// partner within 160 px (nullopt with fewer than 3).
-std::optional<ImVec2> TreeScroll(const Marks& before, const Marks& after) {
-    std::vector<float> xs, ys;
-    for (const auto& [bx, by] : before) {
-        float best = 160.0f * 160.0f;
-        std::optional<std::pair<float, float>> partner;
-        for (const auto& [ax, ay] : after) {
-            const float d = (ax - bx) * (ax - bx) + (ay - by) * (ay - by);
-            if (d < best) {
-                best = d;
-                partner = std::pair{ax - bx, ay - by};
-            }
-        }
-        if (partner) {
-            xs.push_back(partner->first);
-            ys.push_back(partner->second);
-        }
-    }
-    if (xs.size() < 3) {
-        return std::nullopt;
-    }
-    std::nth_element(xs.begin(), xs.begin() + xs.size() / 2, xs.end());
-    std::nth_element(ys.begin(), ys.begin() + ys.size() / 2, ys.end());
-    return ImVec2{xs[xs.size() / 2], ys[ys.size() / 2]};
-}
 
 /// Overlay thread, each frame the pause menu shows.
 void Tree(const Probe::Layout& layout, const Frame& f, ImVec2 mouse) {
     struct Walk {
         bool active = false;
         float tx = 0.0f, ty = 0.0f;
-        Probe::Rect last{};
-        Marks last_marks;
-        int steps = 0, fails = 0;
-        bool perpendicular = false, by_stick = false;
-        Clock::time_point started{}, due{};
+        std::optional<Probe::Rect> last;
+        ImVec2 drift{};
+        u32 probes = 0;
+        Clock::time_point started{}, probe{};
     };
     static Walk w;
-    static Clock::time_point tree_seen{}, probe_seen{};
-    static Probe::Rect prev{};
-    static int still = 0;
-    static bool dpad_moved = false, use_stick = false;
+    static Clock::time_point tree_seen{};
     static std::optional<Probe::Rect> hover;
     static Clock::time_point hover_seen{};
     const auto now = Clock::now();
+    const auto stop = [&](const char* why) {
+        if (w.active) {
+            CenterLeftStick();
+            LOG_INFO(Frontend, "Menu mouse: tree walk {} after {} probes, {} ms", why, w.probes,
+                     std::chrono::duration_cast<std::chrono::milliseconds>(now - w.started)
+                         .count());
+        }
+        w.active = false;
+    };
     if (layout.tree_selected) {
         tree_seen = now;
     }
     const bool tree = now - tree_seen < std::chrono::milliseconds{600};
     g_tree.store(tree);
-    // Settled: the brackets in the same place over the last probes (they glide when they move).
-    if (layout.taken != probe_seen) {
-        probe_seen = layout.taken;
-        const auto close = [](u32 a, u32 b) { return (a > b ? a - b : b - a) <= 3; };
-        const auto& s = layout.tree_selected;
-        if (s && close(prev.x0, s->x0) && close(prev.y0, s->y0) && close(prev.x1, s->x1) &&
-            close(prev.y1, s->y1)) {
-            ++still;
-        } else {
-            still = 0;
-        }
-        prev = s.value_or(Probe::Rect{});
-    }
     const bool in_tree = tree && mouse.x >= Probe::TreeLeft && mouse.x < Probe::TreeRight &&
                          mouse.y >= Probe::TreeTop && mouse.y < Probe::TreeBottom;
     g_tree_point_x.store(in_tree ? mouse.x : -1.0f);
@@ -454,7 +411,7 @@ void Tree(const Probe::Layout& layout, const Frame& f, ImVec2 mouse) {
         in_tree && layout.tree_selected && layout.tree_selected->Contains(mouse.x, mouse.y);
     g_over_tree_selected.store(over_selected);
     if (!tree) {
-        w.active = false;
+        stop("ended (page left)");
         hover.reset();
         g_tree_click_x.store(-1.0f);
         return;
@@ -464,7 +421,7 @@ void Tree(const Probe::Layout& layout, const Frame& f, ImVec2 mouse) {
     std::optional<Probe::Rect> found;
     if (over_selected) {
         found = layout.tree_selected;
-    } else if (in_tree) {
+    } else if (in_tree && !w.active) {
         for (const auto& r : layout.tree_nodes) {
             if (r.Contains(mouse.x, mouse.y)) {
                 found = r;
@@ -486,102 +443,74 @@ void Tree(const Probe::Layout& layout, const Frame& f, ImVec2 mouse) {
                       std::max(1.5f, 2.0f * f.scale));
     }
     if (const float cx = g_tree_click_x.exchange(-1.0f); cx >= 0.0f) {
+        stop("replaced");
         w = Walk{};
         w.active = true;
         w.tx = cx;
         w.ty = g_tree_click_y.load();
-        w.started = w.due = now;
+        w.started = now;
+        w.last = layout.tree_selected;
+        w.probe = layout.taken;
     }
-    if (!w.active) {
+    if (!w.active || layout.taken == w.probe) {
         return;
     }
-    if (now - w.due > std::chrono::milliseconds{2500}) {
-        LOG_INFO(Frontend, "Menu mouse: tree walk stopped (the brackets never settled)");
-        w.active = false;
+    w.probe = layout.taken;
+    ++w.probes;
+    if (now - w.started > std::chrono::milliseconds{4000}) {
+        stop("timed out");
         return;
     }
-    if (!layout.tree_selected || now < w.due || still < 2) {
-        return;
-    }
-    const Probe::Rect sel = *layout.tree_selected;
     const auto centre = [](const Probe::Rect& r) {
         return ImVec2{(r.x0 + r.x1) * 0.5f, (r.y0 + r.y1) * 0.5f};
     };
-    if (w.steps > 0) {
-        const ImVec2 scroll = TreeScroll(w.last_marks, layout.tree_marks).value_or(ImVec2{});
-        w.tx += scroll.x;
-        w.ty += scroll.y;
-        const ImVec2 a = centre(w.last), b = centre(sel);
-        const auto size = [](const Probe::Rect& r) {
-            return ImVec2{static_cast<float>(r.x1 - r.x0), static_cast<float>(r.y1 - r.y0)};
-        };
-        const ImVec2 sa = size(w.last), sb = size(sel);
-        const bool changed = std::abs(sa.x - sb.x) + std::abs(sa.y - sb.y) > 6.0f ||
-                             std::abs(b.x - a.x - scroll.x) + std::abs(b.y - a.y - scroll.y) > 16.0f;
-        LOG_INFO(Frontend,
-                 "Menu mouse: tree step {} by {} {} - selection {},{} {}x{} -> {},{} {}x{}, "
-                 "scroll {},{}, target {},{}",
-                 w.steps, w.by_stick ? "stick" : "D-pad", changed ? "moved" : "did not move", a.x,
-                 a.y, sa.x, sa.y, b.x, b.y, sb.x, sb.y, scroll.x, scroll.y, w.tx, w.ty);
-        if (changed) {
-            w.fails = 0;
-            w.perpendicular = false;
-            if (!w.by_stick) {
-                dpad_moved = true;
-            }
-        } else {
-            ++w.fails;
-        }
-    }
-    if (sel.Contains(w.tx, w.ty)) {
-        w.active = false;
+    const auto& sel = layout.tree_selected;
+    if (!sel) {
+        // The brackets mid-glide: the tree keeps its drift.
+        w.tx += w.drift.x;
+        w.ty += w.drift.y;
         return;
     }
-    if (w.steps >= 16) {
-        LOG_INFO(Frontend, "Menu mouse: tree walk gave up after {} steps", w.steps);
-        w.active = false;
-        return;
-    }
-    if (w.fails >= 1) {
-        if (!use_stick && !dpad_moved && w.steps >= 2) {
-            use_stick = true;
-            LOG_INFO(Frontend, "Menu mouse: the D-pad doesn't move the tree's selection - stick");
-        } else if (!w.perpendicular) {
-            w.perpendicular = true;
-        } else {
-            LOG_INFO(Frontend, "Menu mouse: tree walk stuck (no node that way)");
-            w.active = false;
-            return;
+    if (w.last) {
+        const ImVec2 a = centre(*w.last), b = centre(*sel);
+        const float size_change =
+            std::abs(static_cast<float>(w.last->x1 - w.last->x0) -
+                     static_cast<float>(sel->x1 - sel->x0)) +
+            std::abs(static_cast<float>(w.last->y1 - w.last->y0) -
+                     static_cast<float>(sel->y1 - sel->y0));
+        const ImVec2 move{b.x - a.x, b.y - a.y};
+        if (size_change <= 6.0f && std::abs(move.x) + std::abs(move.y) < 120.0f) {
+            w.drift = move; // same node: it moved only by the scroll
         }
-        w.fails = 0;
+        w.tx += w.drift.x;
+        w.ty += w.drift.y;
     }
-    const ImVec2 c = centre(sel);
-    const float dx = w.tx - c.x, dy = w.ty - c.y;
-    bool horizontal = std::abs(dx) >= std::abs(dy);
-    if (w.perpendicular) {
-        // A node in the way: the other axis first.
-        horizontal = !horizontal;
-    }
-    w.by_stick = use_stick;
-    if (!w.by_stick) {
-        TapAfter(horizontal ? (dx < 0 ? Button::Left : Button::Right)
-                            : (dy < 0 ? Button::Up : Button::Down),
-                 0);
-        w.due = now + std::chrono::milliseconds{HoldMs} + Settle;
-    } else {
-        const int x = horizontal ? (dx < 0 ? -127 : 127) : 0;
-        const int y = horizontal ? 0 : (dy < 0 ? -127 : 127);
-        Pad()->Axis(Input::Axis::LeftX, Input::GetAxis(-0x80, 0x7f, x), false);
-        Pad()->Axis(Input::Axis::LeftY, Input::GetAxis(-0x80, 0x7f, y), false);
-        SDL_AddTimer(TreeTiltMs, CenterStickTimer, nullptr);
-        w.due = now + std::chrono::milliseconds{TreeTiltMs} + Settle;
-    }
-    still = 0;
     w.last = sel;
-    w.last_marks = layout.tree_marks;
-    ++w.steps;
+    if (sel->Contains(w.tx, w.ty)) {
+        stop("arrived");
+        return;
+    }
+    if (w.tx < -400.0f || w.tx > 2300.0f || w.ty < -400.0f || w.ty > 1500.0f) {
+        stop("lost the target");
+        return;
+    }
+    // Tilt toward the point, less as it nears (the picture lags the stick by a probe or two).
+    const ImVec2 c = centre(*sel);
+    const float dx = w.tx - c.x, dy = w.ty - c.y;
+    const float len = std::max(std::hypot(dx, dy), 1.0f);
+    const float amount = std::clamp(len / 260.0f, 0.4f, 1.0f) * 127.0f;
+    Pad()->Axis(Input::Axis::LeftX,
+                Input::GetAxis(-0x80, 0x7f, static_cast<int>(dx / len * amount)), false);
+    Pad()->Axis(Input::Axis::LeftY,
+                Input::GetAxis(-0x80, 0x7f, static_cast<int>(dy / len * amount)), false);
+    if (w.probes <= 40) {
+        LOG_INFO(Frontend,
+                 "Menu mouse: tree probe {} - selected {},{} {}x{}, drift {},{}, target {},{}, "
+                 "tilt {:.0f}%",
+                 w.probes, c.x, c.y, sel->x1 - sel->x0, sel->y1 - sel->y0, w.drift.x, w.drift.y,
+                 w.tx, w.ty, amount / 1.27f);
+    }
 }
-
 
 void Reset() {
     g_tree.store(false);

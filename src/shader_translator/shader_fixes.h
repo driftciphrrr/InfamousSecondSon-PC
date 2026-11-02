@@ -38,7 +38,9 @@ inline bool On(u32 fix) {
 /// shader (ps 0x0f123a9f) interpolates at its sample (SampleId, InterpolateAtSample) and writes
 /// six targets: 5-12 ms of a 16 ms frame with smoke on screen (sampled GPU profile, 10-26). Its
 /// target has one sample, so the picture is the same; without the sample shading it fell to
-/// under 1 ms (10-26 18:3x log). settings.ini [Graphics] smoke_shading = full
+/// under 1 ms (10-26 18:3x log). Its burning-ground twin (ps 0xa60c442f, same six targets and
+/// sample interpolation) took 6.6 ms a draw, ~10 ms a frame, at the Betty fire scene on a GTX
+/// 1650 (11-02 sampled profile). settings.ini [Graphics] smoke_shading = full
 /// (INFAMOUS_SMOKE_PER_PIXEL=0) keeps it as translated. Cached apart (shader binary key "_pp").
 namespace Shader::PerPixel {
 
@@ -51,7 +53,7 @@ inline bool Enabled() {
 }
 
 inline bool Applies(u64 pgm_hash) {
-    return Enabled() && pgm_hash == 0x0f123a9full;
+    return Enabled() && (pgm_hash == 0x0f123a9full || pgm_hash == 0xa60c442full);
 }
 
 } // namespace Shader::PerPixel

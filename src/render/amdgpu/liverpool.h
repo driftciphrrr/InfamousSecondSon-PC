@@ -208,11 +208,6 @@ public:
     u64 GuestSyncEpoch() const {
         return guest_sync_epoch;
     }
-    /// Bumped at each graphics submission and each packet that drains the draw pipe (memory may
-    /// change there): copies of guest memory made under one value stay current while it holds.
-    u64 CopyEpoch() const {
-        return copy_epoch;
-    }
     s32 CurrentQueue() const {
         return curr_qid;
     }
@@ -345,7 +340,7 @@ private:
     std::thread::id gpu_id;
     s32 curr_qid{-1};
     u64 guest_sync_epoch{};
-    u64 copy_epoch{1};
+
     /// Set right before an indirect buffer's ProcessGraphics starts, which then doesn't count as
     /// a new submission for hot pages.
     bool entering_indirect_buffer{};

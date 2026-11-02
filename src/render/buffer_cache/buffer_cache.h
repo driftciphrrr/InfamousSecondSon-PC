@@ -91,10 +91,6 @@ public:
         return fault_manager->GetFaultBuffer();
     }
 
-    /// Draw recording thread: the copy epoch of the draw being made (0 when not known).
-    void SetPageCopyEpoch(u32 epoch) noexcept {
-        page_copy_epoch = epoch;
-    }
 
     /// Retrieves the stream buffer.
     [[nodiscard]] StreamBuffer& GetStreamBuffer() noexcept {
@@ -324,7 +320,6 @@ private:
         u8 skip{};
     };
     std::vector<HotWindow> hot_windows;
-    void BenchHostVisibleVram(u32 arena_type_bits);
     struct ReadbackStats {
         u64 on_fault{};
         u64 joined{};
@@ -365,9 +360,6 @@ private:
 public:
     /// Set by the rasterizer while it binds the exposure meter's compute shader.
     bool tolerant_writer = false;
-    /// Measurement (INFAMOUS_SPLIT=copy): set by the rasterizer while it binds a repeat draw;
-    /// small read-only buffers are then copied for the draw with no tracking at all.
-    bool snapshot_small_reads = false;
 
     /// After the exposure meter's dispatch: copies its output back and lets the game read the
     /// memory at once (the last value until the copy is done), so its read doesn't fault.
@@ -432,17 +424,6 @@ private:
     };
     /// Addresses of memory the game keeps writing that were copied for a draw, and in which frame.
     std::array<RewriteCopy, 1024> rewrite_copies{};
-    /// A 4 KB page of rewritten memory copied whole into the stream buffer, for the small
-    /// buffers in it that later draws of the same copy epoch read.
-    struct PageCopy {
-        u64 page{~0ULL};
-        u32 epoch{};
-        u64 wraps{};
-        u64 offset{};
-    };
-    std::array<PageCopy, 2048> page_copies{};
-    u32 page_copy_epoch{};
-    std::optional<std::pair<const Buffer*, u64>> CopySmallFromPage(VAddr device_addr, u64 size);
 
     struct SmallRewriteCopy {
         u64 page{~0ULL};

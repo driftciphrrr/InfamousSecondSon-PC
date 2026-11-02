@@ -158,7 +158,6 @@ BufferCache::BufferCache(const Render::Vk::Instance& instance_, Render::Vk::Sche
                        reqs.memoryTypeBits)
             .value();
 
-    BenchHostVisibleVram(reqs.memoryTypeBits);
 
     const u64 bda_pagetable_size =
         (blocks_per_arena_page * NUM_ARENA_PAGES) * sizeof(vk::DeviceAddress);
@@ -235,58 +234,6 @@ BufferCache::BufferCache(const Render::Vk::Instance& instance_, Render::Vk::Sche
 }
 
 BufferCache::~BufferCache() = default;
-
-void BufferCache::BenchHostVisibleVram(u32 arena_type_bits) {
-    // INFAMOUS_BAR_BENCH=1: how fast the CPU reads video memory it can map (resizable BAR), to
-    // tell whether game threads could read GPU output there instead of waiting for copies back.
-    const char* env = std::getenv("INFAMOUS_BAR_BENCH");
-    if (!env || env[0] != '1') {
-        return;
-    }
-    const auto& props = instance.GetMemoryProperties();
-    const auto wanted =
-        vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible;
-    for (u32 i = 0; i < props.memoryTypeCount; ++i) {
-        const auto& type = props.memoryTypes[i];
-        if ((type.propertyFlags & wanted) != wanted) {
-            continue;
-        }
-        const u64 heap = props.memoryHeaps[type.heapIndex].size;
-        constexpr u64 Size = 32_MB;
-        const auto device = instance.GetDevice();
-        const vk::MemoryAllocateInfo alloc_info = {.allocationSize = Size, .memoryTypeIndex = i};
-        vk::DeviceMemory memory{};
-        if (device.allocateMemory(&alloc_info, nullptr, &memory) != vk::Result::eSuccess) {
-            LOG_INFO(Render, "BAR bench: type {} (heap {} MB) can't be allocated", i, heap >> 20);
-            continue;
-        }
-        void* mapped = nullptr;
-        if (device.mapMemory(memory, 0, Size, {}, &mapped) != vk::Result::eSuccess) {
-            device.freeMemory(memory);
-            continue;
-        }
-        std::vector<u8> out(Size);
-        std::memset(mapped, 1, Size);
-        const auto time = [&](u64 chunk) {
-            const auto start = std::chrono::steady_clock::now();
-            for (u64 offset = 0; offset < Size; offset += chunk) {
-                std::memcpy(out.data() + offset, static_cast<u8*>(mapped) + offset, chunk);
-            }
-            const double secs =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            return static_cast<double>(Size) / secs / 1e9;
-        };
-        const double big = time(Size);
-        const double small = time(4_KB);
-        LOG_INFO(Render,
-                 "BAR bench: type {} flags {} heap {} MB (resizable BAR: {}), sparse arena may "
-                 "use it: {}; CPU reads {:.2f} GB/s in one copy, {:.2f} GB/s in 4 KB copies",
-                 i, vk::to_string(type.propertyFlags), heap >> 20, heap > 256_MB ? "yes" : "no",
-                 (arena_type_bits >> i & 1) != 0, big, small);
-        device.unmapMemory(memory);
-        device.freeMemory(memory);
-    }
-}
 
 void BufferCache::TickFrame() {
     if (std::exchange(fault_process_pending, false)) {
@@ -1130,12 +1077,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                                                         bool is_read_tracked) {
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
-        if (snapshot_small_reads && !is_texel_buffer && size != 0) [[unlikely]] {
-            const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
-            memory->CopySparseMemory(device_addr, data, size);
-            stream_buffer.Commit();
-            return {&stream_buffer, offset};
-        }
+
         // Memory the GPU has an up to date copy of is bound from that copy rather than copied
         // again on every use. Only when the read is reported to the runtime, so an upload over
         // it later waits for it, and no write to it is pending, as waiting for that would end
@@ -1166,9 +1108,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                     // be copied each time too (see SmallRewriteAlwaysEnabled).
                     bool copy = false;
                     if (memory_tracker->IsRegionRewritten(device_addr, size)) {
-                        if (auto reused = CopySmallFromPage(device_addr, size)) {
-                            return *reused;
-                        }
+
                         copy = TakeSmallRewriteCopy(device_addr);
                         if (!copy && size <= SMALL_REWRITE_ALWAYS_THRESHOLD &&
                             SmallRewriteAlwaysEnabled() && TakeSmallRewriteAlwaysBytes(size)) {
@@ -1944,42 +1884,4 @@ void BufferCache::SubmitPendingArenaBinds(Render::Vk::SubmitInfo& info) {
     pending_binds.clear();
 }
 
-} // namespace Render
-
-namespace Render {
-// Small buffers of memory the game rewrites every frame (its draw constants) were copied one by
-// one for each draw: ~11k copies a frame in city views, a tenth of the draw recording thread.
-// Their page is copied whole once instead, and the others in it that draws of the same copy epoch
-// read are bound from that copy. Within an epoch (one submission, up to a packet that drains the
-// draw pipe) the memory the game handed to the GPU was taken not to change, but the game does
-// write parts of a page after the copy (a rooftop smoke vent drew without its chimney, 11-02):
-// off unless INFAMOUS_PAGE_COPY=1.
-std::optional<std::pair<const Buffer*, u64>> BufferCache::CopySmallFromPage(VAddr device_addr,
-                                                                           u64 size) {
-    static const bool enabled = [] {
-        const char* env = std::getenv("INFAMOUS_PAGE_COPY");
-        return env && env[0] == '1';
-    }();
-    constexpr u64 page_size = 4_KB;
-    const u64 page = device_addr / page_size;
-    if (!enabled || page_copy_epoch == 0 || (device_addr + size - 1) / page_size != page) {
-        return std::nullopt;
-    }
-    auto& copy = page_copies[page % page_copies.size()];
-    const u64 in_page = device_addr % page_size;
-    if (copy.page == page && copy.epoch == page_copy_epoch &&
-        copy.wraps == stream_buffer.Wraps()) {
-        Common::Perf::Count(Common::Perf::Counter::SmallBuffersPageReused);
-        return std::pair{static_cast<const Buffer*>(&stream_buffer), copy.offset + in_page};
-    }
-    const auto [data, offset] = stream_buffer.Map(page_size, instance.UniformMinAlignment());
-    if (!data) {
-        return std::nullopt;
-    }
-    memory->CopySparseMemory(page * page_size, data, page_size);
-    stream_buffer.Commit();
-    copy = {page, page_copy_epoch, stream_buffer.Wraps(), offset};
-    Common::Perf::Count(Common::Perf::Counter::SmallBuffersRewritten);
-    return std::pair{static_cast<const Buffer*>(&stream_buffer), offset + in_page};
-}
 } // namespace Render

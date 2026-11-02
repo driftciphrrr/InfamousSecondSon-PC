@@ -19,7 +19,6 @@
 #include "render/buffer_cache/buffer_cache.h"
 #include "render/page_manager.h"
 #include "render/vulkan/vk_draw_pipe.h"
-#include "render/vulkan/vk_merge_census.h"
 #include "render/vulkan/vk_pipeline_cache.h"
 #include "render/vulkan/vk_scheduler.h"
 #include "render/texture_cache/texture_cache.h"
@@ -84,7 +83,6 @@ public:
     /// Returns whether the draw recording thread was still busy and had to be waited for.
     bool DrainDrawPipe() {
         if (draw_pipe && !DrawPipe::OnStageB()) {
-            ++drain_epoch;
             return draw_pipe->Drain();
         }
         return false;
@@ -302,12 +300,6 @@ private:
     Pipeline::DescriptorWrites set_writes;
     Shader::PushData push_data;
 
-    /// Which draws could be merged with the one before (see vk_merge_census.h): the vertex and
-    /// index buffers last bound, and the census itself. Single thread only.
-    MergeCensus::DrawState census_bindings{};
-    MergeCensus merge_census;
-    /// Records the draw about to be made in the census, on the frames it looks at.
-    void CensusDraw(const GraphicsPipeline* pipeline, bool is_indexed);
 
     /// The vertex input last set in the command buffer, valid unless the dynamic state of the
     /// scheduler says it is dirty.
@@ -436,8 +428,7 @@ private:
     bool unordered_dispatch{};
     bool unordered_dispatches_allowed{true};
     u64 last_dispatch_sync_epoch{~0ULL};
-    /// Draw pipe drains (GPU command thread), part of the copy epoch handed to draws.
-    u64 drain_epoch{};
+
     s32 last_dispatch_queue{-1};
     u32 last_dispatch_groups{~0u};
     u64 unordered_barriers_skipped{};
@@ -559,18 +550,6 @@ private:
         return !(env && env[0] == '0');
     }();
     bool repeat_lookup_off{};
-    /// INFAMOUS_CEILING_SKIP_BIND=1 (measurement only, wrong visuals): repeats of the same
-    /// pipeline keep the draw before's descriptors, nothing bound or synchronised for them.
-    const bool ceiling_skip_bind = [] {
-        const char* env = std::getenv("INFAMOUS_CEILING_SKIP_BIND");
-        return env && env[0] == '1';
-    }();
-    /// INFAMOUS_SPLIT=push|copy (measurement only): repeats skip pushing their descriptors, or
-    /// copy their small read-only buffers with no tracking.
-    const int split_mode = [] {
-        const char* env = std::getenv("INFAMOUS_SPLIT");
-        return !env ? 0 : env[0] == 'p' ? 1 : env[0] == 'c' ? 2 : 0;
-    }();
     /// Whether RebindRepeatAll bound any stage anew.
     bool repeat_stages_rebound{};
     u32 repeat_lookup_check{};

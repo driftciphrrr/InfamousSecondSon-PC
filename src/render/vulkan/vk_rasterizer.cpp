@@ -1054,26 +1054,16 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
         }
     }
     RepeatSpan(RtOffsets, offsets_start);
-    // Measurement: what all the per-draw binding of repeats costs (same pipeline only, so the
-    // draw before's descriptors match the layout).
-    const bool skip_bind = ceiling_skip_bind && !new_pipeline;
-    if (skip_bind) {
-        changed_hw_stages = 0;
-    }
-    buffer_cache.snapshot_small_reads = split_mode == 2;
-    const bool rebound = !rebind_all || skip_bind ||
-                         RebindRepeatAll(pipeline, is_indexed, index_offset, changed_hw_stages);
-    buffer_cache.snapshot_small_reads = false;
+    const bool rebound =
+        !rebind_all || RebindRepeatAll(pipeline, is_indexed, index_offset, changed_hw_stages);
     if (!rebound) {
         ++repeat_reasons[TargetSampled];
         LogRepeatReasons();
         last.valid = false;
         return false;
     }
-    buffer_cache.snapshot_small_reads = split_mode == 2;
     const bool buffers_rebound =
-        !rebind_buffers || skip_bind || RebindRepeatBuffers(last.pipeline, is_indexed, index_offset);
-    buffer_cache.snapshot_small_reads = false;
+        !rebind_buffers || RebindRepeatBuffers(last.pipeline, is_indexed, index_offset);
     if (!buffers_rebound) {
         ++repeat_reasons[BeforeHugeBinding];
         LogRepeatReasons();
@@ -1112,16 +1102,12 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
     RepeatTick(RtDynamic);
     const bool all_kept = rebind_all && !new_pipeline && !repeat_stages_rebound &&
                           std::memcmp(&push_data, &last.push_data, sizeof(push_data)) == 0;
-    if (skip_bind) {
-        last.cpu_generation = Render::cpu_modified_generation.load(std::memory_order_acquire);
-    } else if (all_kept) {
+    if (all_kept) {
         last.cpu_generation = Render::cpu_modified_generation.load(std::memory_order_acquire);
         Common::Perf::Count(Common::Perf::Counter::RepeatDescriptorsKept);
         Common::Perf::Count(Common::Perf::Counter::RepeatFullRebinds);
     } else if (rebind_buffers || rebind_all) {
-        if (split_mode != 1) {
-            pipeline->BindResources(set_writes, push_data);
-        }
+        pipeline->BindResources(set_writes, push_data);
         last.push_data = push_data;
         // Its own uploads can mark pages (hot pages left writable), which isn't a change since.
         last.cpu_generation = Render::cpu_modified_generation.load(std::memory_order_acquire);
@@ -1146,7 +1132,6 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
         last.has_huge_binding = draw_has_huge_binding;
         last.sharps_valid = false;
     }
-    CensusDraw(pipeline, is_indexed);
     scheduler.ProfileWorkBegin();
     if (is_indexed) {
         cmdbuf.drawIndexed(regs.num_indices, instances, 0, s32(last.vertex_offset),
@@ -1811,7 +1796,6 @@ void Rasterizer::HandOver(PipeKind kind, bool is_indexed, u32 index_offset,
         .nondynamic_serial = dirty.nondynamic_serial,
         .pipeline_serial = dirty.pipeline_serial,
         .last_bump_word = dirty.last_bump_word,
-        .reserved2 = static_cast<u32>(liverpool->CopyEpoch() + drain_epoch),
     };
     std::memcpy(out, &packet, sizeof(packet));
     u8* state = out + sizeof(packet);
@@ -1974,7 +1958,6 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
 
     rasterizer->pipe_queue = packet.queue;
     rasterizer->pipe_sync_epoch = packet.sync_epoch;
-    rasterizer->buffer_cache.SetPageCopyEpoch(packet.reserved2);
     rasterizer->pipe_serials = {packet.state_serial, packet.nondynamic_serial,
                                 packet.pipeline_serial, packet.last_bump_word};
     if (kind == PipeKind::Draw) {
@@ -2185,7 +2168,6 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
     const auto cmdbuf = scheduler.Cmd();
     scheduler.GetDynamicState().BindGraphicsPipeline(cmdbuf, pipeline->Handle());
 
-    CensusDraw(pipeline, is_indexed);
     scheduler.ProfileWorkBegin();
     if (is_indexed) {
         cmdbuf.drawIndexed(regs.num_indices, regs.num_instances.NumInstances(), 0,
@@ -2252,9 +2234,6 @@ void Rasterizer::DrawIndirectNow(bool is_indexed, const IndirectDraw& indirect) 
     // It binds its own pipeline, descriptors and push constants within the same render pass,
     // which a repeat of the direct draw before would otherwise draw with.
     repeat_draw.valid = false;
-    if (MergeCensus::Active()) {
-        merge_census.Interrupt();
-    }
     scheduler.ResumeRecordingThread();
     scheduler.PopPendingOperations();
 
@@ -2653,7 +2632,6 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
 
     if (bindings.empty()) {
         // If there are no bindings, there is nothing further to do.
-        census_bindings.num_vb = 0;
         return;
     }
 
@@ -2734,68 +2712,6 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
     } else {
         cmdbuf.bindVertexBuffers2(0, host_buffers, host_offsets, host_sizes, host_strides);
     }
-    census_bindings.num_vb =
-        static_cast<u32>(std::min<size_t>(host_buffers.size(), MergeCensus::MaxVertexBuffers));
-    for (u32 i = 0; i < census_bindings.num_vb; ++i) {
-        census_bindings.vb[i] = host_buffers[i];
-        census_bindings.vb_offset[i] = host_offsets[i];
-        census_bindings.vb_stride[i] = host_strides[i];
-    }
-}
-
-void Rasterizer::CensusDraw(const GraphicsPipeline* pipeline, bool is_indexed) {
-    if (!MergeCensus::Active()) {
-        return;
-    }
-    auto draw = census_bindings;
-    draw.pipeline = pipeline;
-    draw.pass = scheduler.OpenRenderPass();
-    draw.state_serial = Serials().state;
-    draw.indexed = is_indexed;
-    draw.vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
-    const auto mix = [](u64& hash, u64 value) {
-        hash = (hash ^ value) * 0x100000001B3ULL;
-        hash ^= hash >> 29;
-    };
-    u64 handles = 0xCBF29CE484222325ULL;
-    u64 offsets = handles;
-    u64 textures = handles;
-    for (const auto& write : set_writes) {
-        mix(handles, write.dstBinding | (u64(write.descriptorType) << 32));
-        mix(handles, write.descriptorCount);
-        for (u32 i = 0; i < write.descriptorCount; ++i) {
-            if (write.pBufferInfo) {
-                const auto& info = write.pBufferInfo[i];
-                mix(handles, reinterpret_cast<u64>(static_cast<VkBuffer>(info.buffer)));
-                mix(offsets, info.offset);
-                mix(offsets, info.range);
-            } else if (write.pImageInfo) {
-                const auto& info = write.pImageInfo[i];
-                mix(textures, reinterpret_cast<u64>(static_cast<VkImageView>(info.imageView)));
-                mix(textures, reinterpret_cast<u64>(static_cast<VkSampler>(info.sampler)));
-                mix(textures, static_cast<u64>(info.imageLayout));
-            } else if (write.pTexelBufferView) {
-                mix(handles,
-                    reinterpret_cast<u64>(static_cast<VkBufferView>(write.pTexelBufferView[i])));
-            }
-        }
-    }
-    // Nothing written: the draw before's descriptors were kept (Record carries them on).
-    draw.handles = set_writes.empty() ? 0 : handles;
-    draw.offsets = set_writes.empty() ? 0 : offsets;
-    draw.textures = set_writes.empty() ? 0 : textures;
-    u64 push_fixed = 0xCBF29CE484222325ULL;
-    for (const float value : {push_data.xoffset, push_data.yoffset, push_data.xscale,
-                              push_data.yscale}) {
-        mix(push_fixed, std::bit_cast<u32>(value));
-    }
-    u64 push_offsets = 0xCBF29CE484222325ULL;
-    for (const u8 offset : push_data.buf_offsets) {
-        mix(push_offsets, offset);
-    }
-    draw.push_fixed = push_fixed;
-    draw.push_offsets = push_offsets;
-    merge_census.Record(draw);
 }
 
 void Rasterizer::BindIndexBuffer(u32 index_offset) {
@@ -2817,9 +2733,6 @@ void Rasterizer::BindIndexBuffer(u32 index_offset) {
         bound_buffers.emplace_back(buffer, offset, index_buffer_size, false);
     }
     scheduler.Cmd().bindIndexBuffer(buffer->Handle(), offset, index_type);
-    census_bindings.ib = buffer->Handle();
-    census_bindings.ib_offset = offset;
-    census_bindings.ib_type = is_index16 ? 0 : 1;
 }
 
 void Rasterizer::ResetBindings(bool is_compute) {
@@ -3128,7 +3041,7 @@ void Rasterizer::BindBuffer(const Shader::Info& stage, const Shader::BufferResou
                 const u64 used_offset =
                     windowed ? (windows.empty() ? offset : offset + windows.front().first)
                              : offset;
-                u64 used_size =
+                const u64 used_size =
                     windowed ? (windows.empty() ? 0 : windows.back().second - windows.front().first)
                              : size;
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
@@ -3139,12 +3052,6 @@ void Rasterizer::BindBuffer(const Shader::Info& stage, const Shader::BufferResou
                 }
                 push_data.AddOffset(buffer_binding, adjust);
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
-                // (Measurement: a snapshot copy for a repeat isn't tracked.)
-                const bool snapshot = buffer_cache.snapshot_small_reads &&
-                                      buffer == &buffer_cache.GetStreamBuffer();
-                if (snapshot) {
-                    used_size = 0;
-                }
                 if (used_size != 0) {
                     bound_buffers.emplace_back(buffer, used_offset, used_size, desc.is_written);
                 }
@@ -5040,7 +4947,7 @@ bool Rasterizer::RunRepeatStretch() {
             std::memcpy(&packet, stretch_packets[to - 1], sizeof(packet));
             pipe_queue = packet.queue;
             pipe_sync_epoch = packet.sync_epoch;
-            buffer_cache.SetPageCopyEpoch(packet.reserved2);
+
             pipe_serials = {packet.state_serial, packet.nondynamic_serial, packet.pipeline_serial,
                             packet.last_bump_word};
         }

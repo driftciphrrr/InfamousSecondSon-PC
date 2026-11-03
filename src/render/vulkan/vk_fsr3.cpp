@@ -248,7 +248,13 @@ bool MakeUpscaleContext(VkExtent2D size) {
 
 bool ConfigureFrameGen(bool on, u64 id);
 
+/// The generation context's dispatches: the prepare (draw thread) and the generation (FFX's
+/// present thread). Racing, the prepare read a resource slot at index -1 and crashed (11-03; not
+/// with FFX's debug checks slowing it down).
+std::mutex g_fg_dispatch_mutex;
+
 ffxReturnCode_t GenerateFrame(ffxDispatchDescFrameGeneration* params, void* user) {
+    std::scoped_lock lock{g_fg_dispatch_mutex};
     return g_ffx.Dispatch(static_cast<ffxContext*>(user), &params->header);
 }
 
@@ -588,7 +594,10 @@ void TagFrameGenInputs(vk::CommandBuffer cmdbuf, const Dlss::EvalImage& depth,
                            FFX_API_RESOURCE_USAGE_DEPTHTARGET);
     d.motionVectors =
         MakeResource(motion, FFX_API_RESOURCE_STATE_COMPUTE_READ, FFX_API_RESOURCE_USAGE_READ_ONLY);
-    if (const ffxReturnCode_t r = g_ffx.Dispatch(&g_fg, &d.header); r != FFX_API_RETURN_OK) {
+    std::unique_lock dispatch_lock{g_fg_dispatch_mutex};
+    const ffxReturnCode_t r = g_ffx.Dispatch(&g_fg, &d.header);
+    dispatch_lock.unlock();
+    if (r != FFX_API_RETURN_OK) {
         static u32 failures = 0;
         if (++failures <= 8) {
             LOG_ERROR(Render_Vulkan, "FSR 3: frame generation prepare failed ({})", r);

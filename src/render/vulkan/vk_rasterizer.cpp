@@ -5076,9 +5076,9 @@ bool Rasterizer::RunRepeatStretch() {
             ++worker_stats.broken_by_pass;
             return false;
         }
-        if (Render::cpu_modified_generation.load(std::memory_order_acquire) !=
-                stretch.cpu_generation ||
-            memory_epoch.load(std::memory_order_acquire) != stretch.memory_epoch) {
+        // Not the CPU-modified generation: game threads bump it on every write fault (~100 a
+        // frame), and the worker draws already checked it against the run's snapshot.
+        if (memory_epoch.load(std::memory_order_acquire) != stretch.memory_epoch) {
             ++worker_stats.broken_by_memory;
             return false;
         }

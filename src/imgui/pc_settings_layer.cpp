@@ -230,32 +230,18 @@ void BuildRows() {
         {TabDisplay, "Display", "show_fps", "FPS Counter",
          "Shows frames per second and frame time in the top right corner.", {"false", "true"},
          {"Off", "On"}, true},
-        {TabGraphics, "Graphics", "quality", "Quality Preset",
-         "Auto picks the level from your graphics card's memory and how busy it was last time. "
-         "Changing a detail below by hand makes it Custom.",
-         {"auto", "lowest", "low", "medium", "high", "custom"},
-         {"Auto", "Lowest", "Low", "Medium", "High", "Custom"}, false},
-        {TabGraphics, "Graphics", "fsr", "AMD FSR Upscaling",
-         "AMD FidelityFX Super Resolution 1 scales the game's picture to the window. Not used "
-         "while DLSS runs.",
-         {"false", "true"}, {"Off", "On"}, true},
-        {TabGraphics, "Graphics", "sharpening", "FSR Sharpening",
-         "FSR's contrast adaptive sharpening pass. With DLSS, use DLSS Sharpness instead.",
-         {"false", "true"}, {"Off", "On"}, true},
-        {TabGraphics, "Graphics", "shadow_detail", "Far Shadows",
-         "Leaves the smallest objects out of the distant shadow cascades. Reduced looks the same "
-         "and saves CPU time in the city; Low saves more; Lowest the most, for slower PCs. "
-         "Applies the next time the game starts.",
-         {"full", "reduced", "low", "lowest"}, {"Full", "Reduced", "Low", "Lowest"}, false},
-        {TabGraphics, "Graphics", "reflection_detail", "Reflections",
-         "Reduced leaves small objects out of water and glass reflections.", {"full", "reduced"},
-         {"Full", "Reduced"}, false},
-        {TabGraphics, "Graphics", "texture_detail", "Texture Detail",
-         "Low draws large surface textures at half size each side: lighter on slower graphics "
-         "cards, softer up close. Menus and the HUD stay sharp. Applies the next time the game "
-         "starts.",
-         {"full", "low"}, {"Full", "Low"}, false},
     };
+    // Quality preset and the restart-only detail levels stay in the launcher and settings.ini.
+    if (!dlss) {
+        // FSR 1 only scales when no upscaler (DLSS, FSR 3) runs: with one, it changed nothing.
+        g_rows.push_back({TabGraphics, "Graphics", "fsr", "AMD FSR 1 Upscaling",
+                          "AMD FidelityFX Super Resolution 1 scales the game's picture to the "
+                          "window.",
+                          {"false", "true"}, {"Off", "On"}, true});
+        g_rows.push_back({TabGraphics, "Graphics", "sharpening", "FSR 1 Sharpening",
+                          "FSR 1's contrast adaptive sharpening pass.", {"false", "true"},
+                          {"Off", "On"}, true});
+    }
     if (!DlssUnsupported()) {
         const std::vector<Row> dlss_rows{
             // On / off switches at once, as Page Up does, when the game started with DLSS loaded.
@@ -291,12 +277,6 @@ void BuildRows() {
              "Cuts input latency by keeping the CPU just ahead of the GPU. Boost also keeps the "
              "GPU clocks up.",
              {"off", "on", "boost"}, {"Off", "On", "Boost"}, Render::Vk::Dlss::ReflexAvailable()},
-            // DLSS's sub-pixel jitter (vk_dlss.h): the game's own two positions, or Halton.
-            {TabDlss, "Advanced", "dlss_jitter", "Jitter Pattern",
-             "Experimental. Game uses the game's own two sub-pixel positions (recommended). The "
-             "Halton patterns are NVIDIA's, but the game's temporal effects expect its own.",
-             {"game", "halton", "flipped", "flip_x", "flip_y"},
-             {"Game", "Halton", "Halton XY", "Halton X", "Halton Y"}, dlss},
         };
         g_rows.insert(g_rows.end(), dlss_rows.begin(), dlss_rows.end());
     }
@@ -309,18 +289,29 @@ void BuildRows() {
         });
     }
     if (Fsr3Files()) {
-        // Both picked at start (the Vulkan instance and swapchain are made for them).
+        // While FSR 3 runs, its mode and on / off switch at once (as DLSS's) and frame generation
+        // shows or hides when it loaded at start. Starting FSR 3 itself needs a restart (the
+        // Vulkan instance and swapchain are made for it).
+        const bool fsr3_live = Render::Vk::Fsr3::Wanted() && dlss;
+        const bool fg_live = Render::Vk::Fsr3::FrameGenAvailable();
         g_rows.push_back({TabDlss, "Advanced", "fsr3", "AMD FSR 3",
-                          "AMD's upscaling and anti-aliasing, on any graphics card, in DLSS's "
-                          "place. Native renders the whole screen; Quality 67%, Balanced 58%, "
-                          "Performance 50% per side. Applies the next time the game starts.",
+                          fsr3_live
+                              ? "AMD's upscaling and anti-aliasing, on any graphics card. Native "
+                                "renders the whole screen; Quality 67%, Balanced 58%, "
+                                "Performance 50% per side."
+                              : "AMD's upscaling and anti-aliasing, on any graphics card, in "
+                                "DLSS's place. Native renders the whole screen; Quality 67%, "
+                                "Balanced 58%, Performance 50% per side. Starts with the next "
+                                "start of the game.",
                           {"off", "native", "quality", "balanced", "performance"},
-                          {"Off", "Native", "Quality", "Balanced", "Performance"}, false});
+                          {"Off", "Native", "Quality", "Balanced", "Performance"}, fsr3_live});
         g_rows.push_back({TabDlss, "Advanced", "fsr3_fg", "FSR Frame Generation",
-                          "With AMD FSR 3 on: a generated frame between each two of the game's, "
-                          "about twice the frames shown. Best from 50 fps up. Applies the next "
-                          "time the game starts.",
-                          {"false", "true"}, {"Off", "On"}, false});
+                          fg_live ? "A generated frame between each two of the game's, about "
+                                    "twice the frames shown. Best from 50 fps up."
+                                  : "With AMD FSR 3 on: a generated frame between each two of "
+                                    "the game's, about twice the frames shown. Best from 50 fps "
+                                    "up. Starts with the next start of the game.",
+                          {"false", "true"}, {"Off", "On"}, fg_live});
     }
     g_rows.push_back({TabControls, "Advanced", "mouse_aim", "Mouse Aim",
                       "1:1 mouse aiming straight into the camera, past the stick's curve, "
@@ -475,6 +466,27 @@ void ApplyLive(const Row& row) {
         Render::Vk::Dlss::g_fg_frames.store(static_cast<u32>(row.index), std::memory_order_relaxed);
     } else if (key == "reflex") {
         Render::Vk::Dlss::g_reflex_mode.store(static_cast<u32>(row.index), std::memory_order_relaxed);
+    } else if (key == "fsr3") {
+        // FSR 3 runs in DLSS's place: the same render size switch and on / off (Page Up).
+        const std::string& mode = row.values[row.index];
+        const bool user_on = Render::Vk::Dlss::g_user_on.load(std::memory_order_relaxed);
+        if (mode == "off") {
+            if (user_on) {
+                Render::Vk::Dlss::ToggleByUser();
+            }
+        } else {
+            const std::string name = mode == "native" ? "dlaa" : mode;
+            if (MemoryPatcher::SetDlssModeLive(name)) {
+                Render::Vk::Dlss::g_live_mode.store(
+                    static_cast<u8>(Render::Vk::Dlss::ModeFromName(name)),
+                    std::memory_order_relaxed);
+            }
+            if (!user_on) {
+                Render::Vk::Dlss::ToggleByUser();
+            }
+        }
+    } else if (key == "fsr3_fg") {
+        Render::Vk::Fsr3::g_fg_user.store(on, std::memory_order_relaxed);
     } else if (key == "fsr") {
         EmulatorSettings.SetFsrEnabled(on, true);
         if (presenter) {
@@ -791,8 +803,12 @@ void DrawPage(const ImGuiViewport* viewport) {
     for (const auto& row : g_rows) {
         restart_pending |= !row.values.empty() && !row.live && row.index != row.loaded;
     }
-    if (rows.empty()) {
-        // Only the DLSS / FSR tab can be empty: no RTX card and no FSR 3 DLL.
+    if (rows.empty() && g_tab == TabGraphics) {
+        // An upscaler runs: its rows are the graphics settings.
+        list->AddText(font, 26.0f * s, f(160, 300 + slide), C(White, 0.85f),
+                      "The picture settings are on the DLSS / FSR tab while an upscaler runs.");
+    } else if (rows.empty()) {
+        // The DLSS / FSR tab: no RTX card and no FSR 3 DLL.
         const char* lines[] = {"NVIDIA DLSS needs a GeForce RTX graphics card, and AMD FSR 3",
                                "amd_fidelityfx_vk.dll next to the game. This PC renders with",
                                "Render Resolution and AMD FSR 1 instead (Graphics tab)."};
@@ -1267,7 +1283,7 @@ std::vector<GameRow> GameRows() {
 }
 
 const std::vector<std::string>& GameGroups() {
-    static const std::vector<std::string> groups{"PC DISPLAY", "PC GRAPHICS", "NVIDIA DLSS",
+    static const std::vector<std::string> groups{"PC DISPLAY", "PC GRAPHICS", "DLSS / FSR",
                                                  "PC CONTROLS"};
     return groups;
 }

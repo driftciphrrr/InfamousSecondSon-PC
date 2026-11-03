@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 
 #include "common/types.h"
@@ -44,6 +45,9 @@ void TagFrameGenInputs(vk::CommandBuffer cmdbuf, const Dlss::EvalImage& depth,
 void BeforePresent(u64 ready_tick);
 
 bool FrameGenAvailable();
+/// PC settings fsr3_fg while playing: generated frames shown or not (frame generation loaded at
+/// start).
+inline std::atomic<bool> g_fg_user{true};
 /// FFX's swapchain functions while frame generation runs; null members = the driver's.
 const Dlss::SwapchainFunctions& Swapchain();
 /// FFX's present while frame generation runs, else null.

@@ -59,6 +59,9 @@ bool OptionsRowsReady();
 /// The next Options page the game builds is the PC Settings page (until it closes).
 void RequestPcPage();
 
+/// The PC Settings page shows: every row of its list is a setting with values.
+bool PcPageShown();
+
 /// The pause screen's own prompt bar shows "[P] PC Settings" (no prompt of ours to draw).
 bool PcPromptInGame();
 

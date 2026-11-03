@@ -493,8 +493,12 @@ public:
                            (io.MousePos.y - f.origin.y) / f.scale};
         const bool in_list = mouse.x >= 380.0f && mouse.x <= 1005.0f;
         const int hovered = in_list ? ItemAt(*layout, mouse.y) : -1;
-        const bool over_value = hovered >= 0 && layout->items[hovered].has_value &&
-                                mouse.x >= static_cast<float>(Probe::ValueColumn) - 30.0f;
+        // The PC Settings page: every row is a setting, so a click anywhere on it steps its value
+        // (the probe doesn't always see its value text).
+        const bool over_value =
+            hovered >= 0 && (::Core::GameUi::PcPageShown() ||
+                             (layout->items[hovered].has_value &&
+                              mouse.x >= static_cast<float>(Probe::ValueColumn) - 30.0f));
         g_over_item.store(hovered >= 0);
         g_over_value.store(over_value);
         g_over_selected.store(hovered >= 0 && hovered == layout->selected);
@@ -720,10 +724,27 @@ private:
     /// Moves the game's selection toward the row under the pointer. It never confirms anything
     /// by itself: the top rows of the Options page save, start a new game and load.
     void Steer(const Probe::Layout& layout) {
-        if (!Settled(layout) || layout.selected < 0 || !g_follow.load()) {
+        if (layout.selected < 0 || !g_follow.load()) {
             return;
         }
         const int target = ItemAt(layout, g_pointer_y.load());
+        auto& taps = g_frame_taps;
+        if (run_sign != 0 && (taps.left > 0 || taps.down)) {
+            // A run in flight follows the pointer: its end moves with it, so the selection keeps
+            // gliding instead of stopping to look at each run's result.
+            if (target >= 0) {
+                const int sent = run_total - taps.left;
+                const int predicted = run_from + run_sign * sent;
+                const int more = std::clamp((target - predicted) * run_sign, 0, MaxRunSteps);
+                taps.left = more;
+                run_total = sent + more;
+            }
+            return;
+        }
+        run_sign = 0;
+        if (!Settled(layout)) {
+            return;
+        }
         const auto stop = [&](const char* why) {
             g_follow.store(false);
             last_selected = -1;
@@ -761,6 +782,9 @@ private:
         const Button direction = target > layout.selected ? Button::Down : Button::Up;
         QueueSteps(direction, steps);
         g_taps.fetch_add(static_cast<u32>(steps));
+        run_from = layout.selected;
+        run_sign = direction == Button::Down ? 1 : -1;
+        run_total = steps;
     }
 
     /// A gold glow sliding to the row under the pointer, arrows by a value it can change.
@@ -902,6 +926,11 @@ private:
     int last_hovered = -1;
     int last_selected = -1;
     float last_selected_top = 0.0f;
+    /// The D-pad run in flight (Steer): the row it started from, its direction (0 = none) and
+    /// its presses in all.
+    int run_from = 0;
+    int run_sign = 0;
+    int run_total = 0;
     float highlight_top = 0.0f;
     float highlight_bottom = 0.0f;
     float highlight_alpha = 0.0f;

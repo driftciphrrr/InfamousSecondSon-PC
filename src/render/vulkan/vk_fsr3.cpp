@@ -627,7 +627,8 @@ void BeforePresent(u64 ready_tick) {
     // on again for each, FFX freed what the GPU still wrote to and the device was lost (11-02).
     // So a miss keeps things as they are, and only 10 in a row switch it off.
     const bool paused = Render::GameMenu::pause_mode.load(std::memory_order_relaxed);
-    const bool user_on = Dlss::g_user_on.load(std::memory_order_relaxed);
+    const bool user_on = Dlss::g_user_on.load(std::memory_order_relaxed) &&
+                         g_fg_user.load(std::memory_order_relaxed);
     if (id != 0) {
         g_fg_misses = 0;
         ConfigureFrameGen(!paused && user_on, id);

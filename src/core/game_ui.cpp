@@ -1178,6 +1178,10 @@ void RequestPcPage() {
     LOG_INFO(Core, "Game UI: PC Settings page asked for");
 }
 
+bool PcPageShown() {
+    return g_pc_mode.load(std::memory_order_relaxed) && OnSubPage();
+}
+
 bool OptionsRowsReady() {
     return g_hooks && g_pc_copy != 0 && g_texts != nullptr;
 }

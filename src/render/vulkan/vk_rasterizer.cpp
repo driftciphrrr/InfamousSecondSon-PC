@@ -47,6 +47,8 @@ struct Rasterizer::DrawWorker {
     bool stopped{};
     /// The packet the part stopped at (`end` if it didn't).
     u32 stop_at{};
+    /// Why it stopped for good: a reason it can't go on after (0), no piece left (1), its last draw (2).
+    u32 final_kind{};
     /// Why the part stopped (WorkerStop).
     u32 stop_reason{};
     std::atomic<u32> job{0};
@@ -87,6 +89,10 @@ struct Rasterizer::DrawWorker {
     VertexInputs<vk::VertexInputBindingDescription2EXT> vertex_bindings;
     std::array<std::array<u32, Shader::ShaderParams::NumShaderUserData>, Shader::MaxStageTypes>
         user_data{};
+    /// The draw being bound, for the windows of huge bindings (BufferWindow), and their stats
+    /// (this worker's own, not logged).
+    DrawInfo draw{};
+    BufferWindowStats window_stats{};
 
     /// What stage B reports for the part once it is replayed: buffers read (for barriers) and
     /// images used (marked used, tracked), and the draws made.
@@ -3104,7 +3110,8 @@ void Rasterizer::BindBuffer(const Shader::Info& stage, const Shader::BufferResou
                 draw_has_huge_binding |= size >= HugeBindingBytes;
                 const bool windowed =
                     !desc.is_written && size >= HugeBindingBytes &&
-                    BufferWindow(stage, static_cast<u32>(&desc - &stage.buffers[0]), size,
+                    BufferWindow(stage, static_cast<u32>(&desc - &stage.buffers[0]), size, current_draw,
+                                 buffer_window_stats,
                                  windows);
                 const u64 obtain_start = RepeatNow();
                 // Accesses are reported to the runtime with the bound buffers after the draw.
@@ -3164,7 +3171,7 @@ void Rasterizer::BindBuffer(const Shader::Info& stage, const Shader::BufferResou
     }
 }
 
-std::optional<std::pair<u32, u32>> Rasterizer::DrawIndexRange() {
+std::optional<std::pair<u32, u32>> Rasterizer::DrawIndexRange(const DrawInfo& draw) {
     const auto& regs = liverpool->ActiveRegs();
     const bool is_index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
     const u32 index_size = is_index16 ? sizeof(u16) : sizeof(u32);
@@ -3173,7 +3180,7 @@ std::optional<std::pair<u32, u32>> Rasterizer::DrawIndexRange() {
         return std::nullopt;
     }
     const VAddr address =
-        regs.index_base_address.Address<VAddr>() + u64{current_draw.index_offset} * index_size;
+        regs.index_base_address.Address<VAddr>() + u64{draw.index_offset} * index_size;
     const u64 bytes = u64{count} * index_size;
     if (!memory->IsValidGpuMapping(address, bytes) ||
         buffer_cache.IsRegionGpuModified(address, bytes)) {
@@ -3218,10 +3225,11 @@ std::optional<std::pair<u32, u32>> Rasterizer::DrawIndexRange() {
     return std::pair{lo, hi};
 }
 
-bool Rasterizer::BufferWindow(const Shader::Info& stage, u32 buffer_index, u64 size,
+bool Rasterizer::BufferWindow(const Shader::Info& stage, u32 buffer_index, u64 size, DrawInfo& draw,
+                              BufferWindowStats& window_stats,
                               BufferWindows& windows) {
-    auto& stats = buffer_window_stats;
-    if (!buffer_windows_enabled || !current_draw.valid ||
+    auto& stats = window_stats;
+    if (!buffer_windows_enabled || !draw.valid ||
         stage.sw_stage != Shader::SwStage::Vertex) {
         ++stats.no_draw;
         return false;
@@ -3259,12 +3267,12 @@ bool Rasterizer::BufferWindow(const Shader::Info& stage, u32 buffer_index, u64 s
         return false;
     }
     Shader::BoundsContext ctx{};
-    if (current_draw.indexed) {
-        if (!current_draw.index_range_scanned) {
-            current_draw.index_range = DrawIndexRange();
-            current_draw.index_range_scanned = true;
+    if (draw.indexed) {
+        if (!draw.index_range_scanned) {
+            draw.index_range = DrawIndexRange(draw);
+            draw.index_range_scanned = true;
         }
-        auto range = current_draw.index_range;
+        auto range = draw.index_range;
         if (!range) {
             // GPU-written (culled) or huge index lists can't be scanned. A 16-bit index can't
             // go past 0xffff, so that still bounds the part read; binding the whole multi-GB
@@ -3276,14 +3284,14 @@ bool Rasterizer::BufferWindow(const Shader::Info& stage, u32 buffer_index, u64 s
             ++stats.index_type_bounded;
             range = std::pair<u32, u32>{0u, 0xffffu};
         }
-        ctx.vertex_lo = u64{range->first} + current_draw.vertex_offset;
-        ctx.vertex_hi = u64{range->second} + current_draw.vertex_offset;
+        ctx.vertex_lo = u64{range->first} + draw.vertex_offset;
+        ctx.vertex_hi = u64{range->second} + draw.vertex_offset;
     } else {
-        ctx.vertex_lo = current_draw.vertex_offset;
-        ctx.vertex_hi = u64{current_draw.vertex_offset} + regs.num_indices - 1;
+        ctx.vertex_lo = draw.vertex_offset;
+        ctx.vertex_hi = u64{draw.vertex_offset} + regs.num_indices - 1;
     }
-    ctx.base_vertex = current_draw.vertex_offset;
-    ctx.base_instance = current_draw.instance_offset;
+    ctx.base_vertex = draw.vertex_offset;
+    ctx.base_instance = draw.instance_offset;
     ctx.user_data = stage.UserData();
     enum class ReadFailure { None, GpuWritten, Outside };
     ReadFailure read_failure{};
@@ -3325,7 +3333,7 @@ bool Rasterizer::BufferWindow(const Shader::Info& stage, u32 buffer_index, u64 s
     // around all of them made tens of MB resident for a few KB read.
     windows.clear();
     for (u32 i = 0; i < num_instances; ++i) {
-        ctx.instance = u64{current_draw.instance_offset} + i;
+        ctx.instance = u64{draw.instance_offset} + i;
         const auto range = Shader::EvalBufferBounds(*bounds, ctx);
         if (!range) {
             switch (read_failure) {
@@ -4900,6 +4908,7 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
         if (!resumable || w.num_pieces == DrawWorker::MaxPieces || i + 1 == w.end) {
             w.stopped = true;
             w.stop_at = i;
+            w.final_kind = !resumable ? 0 : i + 1 == w.end ? 2 : 1;
             break;
         }
         // Stage B makes this draw between this piece and the next. The next binds everything
@@ -4936,6 +4945,13 @@ bool Rasterizer::RunRepeatStretch() {
         return false;
     }
     // The repeats published behind this draw.
+    // Time spent in each phase of a run (logged by LogDrawWorkers).
+    auto mark = std::chrono::steady_clock::now();
+    const auto lap = [&](u64& slot) {
+        const auto now = std::chrono::steady_clock::now();
+        slot += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - mark).count());
+        mark = now;
+    };
     const u64 position = draw_pipe->NextPosition();
     if (position < stretch_skip_until) {
         return false;
@@ -5025,7 +5041,9 @@ bool Rasterizer::RunRepeatStretch() {
         w.job.fetch_add(1, std::memory_order_seq_cst);
         w.job.notify_one();
     }
+    lap(worker_stats.ns_setup);
     RunWorkerPart(*own_worker);
+    lap(worker_stats.ns_own);
     for (u32 part = 1; part < parts; ++part) {
         DrawWorker& w = part_worker(part);
         const u32 job = w.job.load(std::memory_order_relaxed);
@@ -5037,6 +5055,7 @@ bool Rasterizer::RunRepeatStretch() {
             }
         }
     }
+    lap(worker_stats.ns_join);
     stream_buffer.Commit();
 
     // In order: each part's draws are recorded, and where a part stopped, stage B makes the rest
@@ -5100,7 +5119,9 @@ bool Rasterizer::RunRepeatStretch() {
                 w.pieces[k].Discard();
             }
             ++worker_stats.dropped;
+            lap(worker_stats.ns_replay);
             make_serially(w.begin, w.end);
+            lap(worker_stats.ns_rest);
             continue;
         }
         u32 accesses_begin = 0;
@@ -5148,7 +5169,9 @@ bool Rasterizer::RunRepeatStretch() {
                 ++worker_stats.resumed;
                 ++worker_stats.stop_reasons[std::min<u32>(w.piece_stop_reason[k],
                                                           NumWorkerStops - 1)];
+                lap(worker_stats.ns_replay);
                 make_serially(at, at + 1);
+                lap(worker_stats.ns_handback);
                 if (!run_holds()) {
                     serial_from = at + 1;
                 }
@@ -5156,7 +5179,9 @@ bool Rasterizer::RunRepeatStretch() {
         }
         if (serial_from != w.end) {
             ++worker_stats.pieces_dropped;
+            lap(worker_stats.ns_replay);
             make_serially(serial_from, w.end);
+            lap(worker_stats.ns_rest);
             rest_serial = true;
         }
         for (u32 i = 0; i < w.draws; ++i) {
@@ -5169,10 +5194,18 @@ bool Rasterizer::RunRepeatStretch() {
             ++worker_stats.stopped;
             worker_stats.first_draw_stops += w.stop_at == w.begin ? 1 : 0;
             ++worker_stats.stop_reasons[std::min<u32>(w.stop_reason, NumWorkerStops - 1)];
+            if (w.final_kind == 0) {
+                ++worker_stats.final_reasons[std::min<u32>(w.stop_reason, NumWorkerStops - 1)];
+            } else {
+                ++worker_stats.final_other[w.final_kind - 1];
+            }
+            lap(worker_stats.ns_replay);
             make_serially(w.stop_at, w.end);
+            lap(worker_stats.ns_rest);
             rest_serial = !run_holds();
         }
     }
+    lap(worker_stats.ns_replay);
     apply_to(count);
     ++worker_stats.stretches;
     // The segments set their own state in the command buffer.
@@ -5199,6 +5232,14 @@ void Rasterizer::LogDrawWorkers() {
                                    static_cast<double>(s.stop_reasons[i]) / frames);
         }
     }
+    reasons += fmt::format("; for good: no piece left {:.1f}, last draw {:.1f}",
+                           s.final_other[0] / frames, s.final_other[1] / frames);
+    for (u32 i = 0; i < NumWorkerStops; ++i) {
+        if (s.final_reasons[i] != 0) {
+            reasons += fmt::format(", {} {:.1f}", WorkerStopNames[i],
+                                   static_cast<double>(s.final_reasons[i]) / frames);
+        }
+    }
     LOG_INFO(Render_Vulkan,
              "Draw workers: texture lookups given up as no lookup {}, image state {}, no view {}, "
              "layout {} (over the period)",
@@ -5207,12 +5248,16 @@ void Rasterizer::LogDrawWorkers() {
     LOG_INFO(Render_Vulkan,
              "Draw workers: {:.1f} runs a frame in {:.1f} parts each, {:.0f} draws a frame made "
              "by the workers and stage B's part, {:.0f} left to stage B after a part stopped "
+             "(stage B ms a frame: setup {:.2f}, own part {:.2f}, join {:.2f}, replay {:.2f}, "
+             "hand-backs {:.2f}, serial rest {:.2f}) "
              "({:.1f} stops a frame, {:.1f} at a part's first draw, {:.1f} parts dropped; {:.1f} "
              "draws left to stage B with the part going on, {:.1f} parts ended after one; runs "
              "broken by pass end {:.1f}, memory {:.1f}, images {:.1f}); stops a frame by why: {}",
              static_cast<double>(s.stretches) / frames,
              s.stretches ? static_cast<double>(s.parts + s.dropped) / s.stretches : 0.0,
              static_cast<double>(s.draws) / frames, static_cast<double>(s.serial_draws) / frames,
+             s.ns_setup / frames / 1e6, s.ns_own / frames / 1e6, s.ns_join / frames / 1e6,
+             s.ns_replay / frames / 1e6, s.ns_handback / frames / 1e6, s.ns_rest / frames / 1e6,
              static_cast<double>(s.stopped) / frames,
              static_cast<double>(s.first_draw_stops) / frames,
              static_cast<double>(s.dropped) / frames, static_cast<double>(s.resumed) / frames,
@@ -5257,6 +5302,17 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
     }
     const auto& regs = *w.regs;
     const bool is_indexed = packet.is_indexed != 0;
+    {
+        const auto [vertex_offset, instance_offset] = GetDrawOffsets(
+            regs, pipeline->GetStage(Shader::SwStage::Vertex), pipeline->GetFetchShader());
+        w.draw = {
+            .valid = true,
+            .indexed = is_indexed,
+            .index_offset = packet.index_offset,
+            .vertex_offset = vertex_offset,
+            .instance_offset = instance_offset,
+        };
+    }
 
     // What makes a draw no repeat, as TryRepeatDraw tells, and what only stage B may do.
     if (!DrawsWithPipeline(regs)) {
@@ -5504,9 +5560,37 @@ bool Rasterizer::WorkerBindBuffer(DrawWorker& w, const Shader::Info& stage,
             w.buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
         } else {
             const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
-            if (size != vsharp.GetSize() || size >= HugeBindingBytes) {
+            if (size != vsharp.GetSize()) {
                 WORKER_STOP(StopHugeBuffer);
             }
+            if (size >= HugeBindingBytes) {
+                // As stage B binds it: whole, kept current only in the windows the draw reads,
+                // here only if those are resident and uploaded already.
+                Rasterizer::BufferWindows windows;
+                if (!huge_worker_windows ||
+                    !BufferWindow(stage, static_cast<u32>(&desc - &stage.buffers[0]), size, w.draw,
+                                  w.window_stats, windows)) {
+                    WORKER_STOP(StopHugeBuffer);
+                }
+                const auto obtained =
+                    buffer_cache.ObtainBufferWindowForWorker(vsharp.base_address, size, windows);
+                if (!obtained) {
+                    WORKER_STOP(StopBufferUpload);
+                }
+                const auto [buffer, offset] = *obtained;
+                const u64 offset_aligned = Common::AlignDown(offset, alignment);
+                const u64 adjust = offset - offset_aligned;
+                w.push_data.AddOffset(buffer_binding, adjust);
+                w.buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
+                if (!windows.empty()) {
+                    const u64 used_offset = offset + windows.front().first;
+                    const u64 used_size = windows.back().second - windows.front().first;
+                    if (runtime.IsBufferAccessed(buffer, used_offset, used_size, false)) {
+                        WORKER_STOP(StopBufferHazard);
+                    }
+                    w.accesses.push_back({buffer, used_offset, static_cast<u32>(used_size), false});
+                }
+            } else {
             const auto obtained = buffer_cache.ObtainBufferForWorker(
                 vsharp.base_address, static_cast<u32>(size), desc.is_formatted, w.stream);
             if (!obtained) {
@@ -5523,6 +5607,7 @@ bool Rasterizer::WorkerBindBuffer(DrawWorker& w, const Shader::Info& stage,
                     WORKER_STOP(StopBufferHazard);
                 }
                 w.accesses.push_back({buffer, offset, static_cast<u32>(size), false});
+            }
             }
         }
     }

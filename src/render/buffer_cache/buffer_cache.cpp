@@ -1117,6 +1117,37 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferWindow(
     return {arena, arena->Offset(device_addr)};
 }
 
+std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferWindowForWorker(
+    VAddr device_addr, u64 size, std::span<const std::pair<u64, u64>> windows) {
+    const u64 first_block = device_addr >> block_shift;
+    const u64 last_block = (device_addr + size - 1) >> block_shift;
+    // Only looked up, as ObtainBufferForWorker does.
+    const Buffer* arena = address_space[first_block >> blocks_per_arena_page_shift];
+    if (!arena || address_space[last_block >> blocks_per_arena_page_shift] != arena) {
+        return std::nullopt;
+    }
+    for (const auto& [window_start, window_end] : windows) {
+        if (window_end <= window_start) {
+            continue;
+        }
+        const VAddr start = device_addr + window_start;
+        const u64 bytes = window_end - window_start;
+        if (!IsResident(start >> block_shift, (start + bytes - 1) >> block_shift) ||
+            (!memory_tracker->IsRegionUploaded(start, bytes) &&
+             !(HotPagesEnabled() && memory_tracker->IsRegionHotCopied(start, bytes)))) {
+            return std::nullopt;
+        }
+    }
+    std::scoped_lock lock{worker_mutex};
+    for (const auto& [window_start, window_end] : windows) {
+        if (window_end > window_start) {
+            const VAddr start = device_addr + window_start;
+            MarkBlocksUsed(start >> block_shift, (start + window_end - window_start - 1) >> block_shift);
+        }
+    }
+    return std::pair{arena, arena->Offset(device_addr)};
+}
+
 std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferForWorker(
     VAddr device_addr, u32 size, bool is_texel_buffer, WorkerStream& stream) {
     // The same choices ObtainBuffer makes for a tracked read, but only the ones that copy into

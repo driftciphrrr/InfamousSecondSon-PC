@@ -434,10 +434,11 @@ private:
     } buffer_window_stats;
     using BufferWindows = boost::container::small_vector<std::pair<u64, u64>, 8>;
     /// The byte ranges of a huge read-only binding the draw reads, or false if not known.
-    bool BufferWindow(const Shader::Info& stage, u32 buffer_index, u64 size,
+    bool BufferWindow(const Shader::Info& stage, u32 buffer_index, u64 size, DrawInfo& draw,
+                      BufferWindowStats& window_stats,
                       BufferWindows& windows);
     /// The smallest and largest index of the draw's index buffer, or nothing if it can't be read.
-    std::optional<std::pair<u32, u32>> DrawIndexRange();
+    std::optional<std::pair<u32, u32>> DrawIndexRange(const DrawInfo& draw);
 
     bool RenderMemoMatches(const GraphicsPipeline* pipeline);
     void RememberRenderState(const GraphicsPipeline* pipeline, const RenderState& state);
@@ -831,6 +832,11 @@ private:
         const char* env = std::getenv("INFAMOUS_RESUMABLE_PARTS");
         return !(env && env[0] == '0');
     }();
+    /// INFAMOUS_HUGE_WORKER_WINDOWS=0: workers leave draws with huge bindings to stage B.
+    const bool huge_worker_windows = [] {
+        const char* env = std::getenv("INFAMOUS_HUGE_WORKER_WINDOWS");
+        return !(env && env[0] == '0');
+    }();
     struct StretchBase {
         const GraphicsPipeline* pipeline{};
         vk::Pipeline handle{};
@@ -871,6 +877,19 @@ private:
         u64 broken_by_pass{};
         u64 broken_by_memory{};
         u64 broken_by_images{};
+        /// Stage B's time in each phase of the runs, in ns: finding the run and handing it out,
+        /// its own part, waiting for the workers, replaying and reporting, draws handed back
+        /// between pieces, and the draws made serially after a part stopped for good.
+        /// Parts that stopped for good: by a reason a part can't go on after, and for no piece
+        /// left or at its last draw.
+        std::array<u64, 32> final_reasons{};
+        std::array<u64, 2> final_other{};
+        u64 ns_setup{};
+        u64 ns_own{};
+        u64 ns_join{};
+        u64 ns_replay{};
+        u64 ns_handback{};
+        u64 ns_rest{};
         /// By WorkerStop (vk_rasterizer.cpp); room to spare.
         std::array<u64, 32> stop_reasons{};
         u64 log_frame{};

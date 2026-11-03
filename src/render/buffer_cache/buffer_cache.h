@@ -152,6 +152,10 @@ public:
     /// while the draw recording thread waits for the workers. Thread safe among them.
     [[nodiscard]] std::optional<std::pair<const Buffer*, u64>> ObtainBufferForWorker(
         VAddr device_addr, u32 size, bool is_texel_buffer, WorkerStream& stream);
+    /// Draw workers: ObtainBufferWindow, only when every window is resident and current already;
+    /// nullopt otherwise. Thread safe among them, as ObtainBufferForWorker.
+    [[nodiscard]] std::optional<std::pair<const Buffer*, u64>> ObtainBufferWindowForWorker(
+        VAddr device_addr, u64 size, std::span<const std::pair<u64, u64>> windows);
 
     /// Whether the blocks are resident, without making them so.
     [[nodiscard]] bool IsResident(u64 first_block, u64 last_block) const;

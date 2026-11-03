@@ -468,6 +468,8 @@ private:
     u32 residency_reports{};
     std::chrono::steady_clock::time_point last_residency_report{};
     void MarkBlocksUsed(u64 first_block, u64 last_block);
+    /// MarkBlocksUsed for draw workers, lock-free (atomic ORs).
+    void MarkBlocksUsedForWorker(u64 first_block, u64 last_block);
     void ReportResidency();
 
     u32 arena_memory_type_index{};

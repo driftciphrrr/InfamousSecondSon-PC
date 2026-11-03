@@ -1153,11 +1153,10 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferWindowForW
             defer->emplace_back(start, bytes);
         }
     }
-    std::scoped_lock lock{worker_mutex};
     for (const auto& [window_start, window_end] : windows) {
         if (window_end > window_start) {
             const VAddr start = device_addr + window_start;
-            MarkBlocksUsed(start >> block_shift, (start + window_end - window_start - 1) >> block_shift);
+            MarkBlocksUsedForWorker(start >> block_shift, (start + window_end - window_start - 1) >> block_shift);
         }
     }
     return std::pair{arena, arena->Offset(device_addr)};
@@ -1266,8 +1265,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferForWorker(
                     return std::nullopt;
                 }
                 Common::Perf::Count(Common::Perf::Counter::SmallBuffersInPlace);
-                std::scoped_lock lock{worker_mutex};
-                MarkBlocksUsed(first_block, last_block);
+                MarkBlocksUsedForWorker(first_block, last_block);
                 return std::pair{arena, offset};
             }
         }
@@ -1327,8 +1325,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferForWorker(
         !(HotPagesEnabled() && memory_tracker->IsRegionHotCopied(device_addr, size))) {
         return std::nullopt;
     }
-    std::scoped_lock lock{worker_mutex};
-    MarkBlocksUsed(first_block, last_block);
+    MarkBlocksUsedForWorker(first_block, last_block);
     return std::pair{arena, offset};
 }
 
@@ -1554,6 +1551,34 @@ void BufferCache::MarkBlocksUsed(u64 first_block, u64 last_block) {
         }
         used_blocks_ever[word] |= mask;
         used_blocks_recent[word] |= mask;
+    }
+}
+
+void BufferCache::MarkBlocksUsedForWorker(u64 first_block, u64 last_block) {
+    // Draw workers mark at once, without worker_mutex: taken for each binding, it held the
+    // parts up on each other. Only bits not set yet are written (atomically).
+    if (used_blocks_ever.empty()) {
+        std::scoped_lock lock{worker_mutex};
+        MarkBlocksUsed(first_block, last_block);
+        return;
+    }
+    const u64 num_words = used_blocks_ever.size();
+    const u64 first_word = first_block >> 6;
+    const u64 last_word = std::min<u64>(last_block >> 6, num_words - 1);
+    for (u64 word = first_word; word <= last_word && word < num_words; ++word) {
+        u64 mask = ~0ULL;
+        if (word == first_word) {
+            mask &= ~0ULL << (first_block & 63);
+        }
+        if (word == (last_block >> 6)) {
+            mask &= ~0ULL >> (63 - (last_block & 63));
+        }
+        for (auto* words : {&used_blocks_ever, &used_blocks_recent}) {
+            std::atomic_ref<u64> bits{(*words)[word]};
+            if ((bits.load(std::memory_order_relaxed) & mask) != mask) {
+                bits.fetch_or(mask, std::memory_order_relaxed);
+            }
+        }
     }
 }
 

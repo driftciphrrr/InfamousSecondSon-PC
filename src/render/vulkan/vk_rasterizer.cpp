@@ -25,6 +25,7 @@
 #include "render/vulkan/vk_rasterizer.h"
 #include "render/vulkan/vk_dlss.h"
 #include "render/vulkan/vk_dlss_upscale.h"
+#include "render/vulkan/vk_fsr3.h"
 #include "render/vulkan/vk_runtime.h"
 #include "render/vulkan/vk_scheduler.h"
 #include "render/vulkan/vk_shader_hle.h"
@@ -437,7 +438,10 @@ bool Rasterizer::DlssResolve() {
                     vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
     runtime.Transit(motion, vk::ImageLayout::eShaderReadOnlyOptimal,
                     vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
-    runtime.Transit(depth, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+    // FSR 3 reads depth in the shader-read layout (its resource state), DLSS in the depth one.
+    const vk::ImageLayout depth_layout = Fsr3::Wanted() ? vk::ImageLayout::eShaderReadOnlyOptimal
+                                                        : vk::ImageLayout::eDepthStencilReadOnlyOptimal;
+    runtime.Transit(depth, depth_layout,
                     vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
     if (!upscaler) {
         runtime.Transit(&out, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
@@ -473,7 +477,7 @@ bool Rasterizer::DlssResolve() {
     const auto motion_eval = eval_image(*motion, vk::ImageLayout::eShaderReadOnlyOptimal, false,
                                         motion->info.pixel_format);
     // A depth-only view: the format is taken as the image's own, with the depth aspect.
-    const auto depth_eval = eval_image(*depth, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+    const auto depth_eval = eval_image(*depth, depth_layout,
                                        false, vk::Format::eR32Sfloat);
     const auto color_eval = eval_image(*in, vk::ImageLayout::eShaderReadOnlyOptimal, false,
                                        in->info.pixel_format);
@@ -493,6 +497,9 @@ bool Rasterizer::DlssResolve() {
         const bool hudless_fits =
             upscaler || (target.width == (window >> 32) && target.height == (window & 0xFFFFFFFF));
         Dlss::TagFrameGenInputs(cmdbuf, depth_eval, motion_eval, hudless_fits ? &target : nullptr);
+        if (Fsr3::Wanted()) {
+            Fsr3::TagFrameGenInputs(cmdbuf, depth_eval, motion_eval, jx, jy, scheduler.CurrentTick());
+        }
         scheduler.GetDynamicState().Invalidate();
     }
     if (upscaler) {

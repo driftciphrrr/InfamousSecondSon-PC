@@ -238,15 +238,22 @@ void ApplyPatchesFromXML(std::filesystem::path path) {
 
 namespace {
 
-/// NVIDIA's DLSS files sit in dlss\ next to the exe.
+/// NVIDIA's DLSS files sit in dlss\ next to the exe; with settings.ini fsr3 (INFAMOUS_UPSCALER =
+/// fsr3) AMD's amd_fidelityfx_vk.dll next to it upscales instead (render/vulkan/vk_fsr3.h).
 bool DlssFilesPresent() {
     static const bool present = [] {
         wchar_t exe[MAX_PATH];
         const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) {
+            return false;
+        }
+        const auto dir = std::filesystem::path{exe}.parent_path();
         std::error_code ec;
-        return n != 0 && n < MAX_PATH &&
-               std::filesystem::is_regular_file(
-                   std::filesystem::path{exe}.parent_path() / "dlss" / "sl.interposer.dll", ec);
+        const char* upscaler = std::getenv("INFAMOUS_UPSCALER");
+        if (upscaler && std::string_view{upscaler} == "fsr3") {
+            return std::filesystem::is_regular_file(dir / "amd_fidelityfx_vk.dll", ec);
+        }
+        return std::filesystem::is_regular_file(dir / "dlss" / "sl.interposer.dll", ec);
     }();
     return present;
 }

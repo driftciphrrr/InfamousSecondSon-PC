@@ -1,0 +1,1 @@
+FidelityFX SDK v1.1.4 (MIT): ffx-api headers and the prebuilt signed amd_fidelityfx_vk.dll (FSR 3.1 upscaling, frame generation, frame pacing swapchain). github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK

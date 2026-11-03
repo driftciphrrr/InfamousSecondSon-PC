@@ -22,6 +22,7 @@
 #include "common/logging/log.h"
 #include "render/game_menu.h"
 #include "render/vulkan/vk_dlss.h"
+#include "render/vulkan/vk_fsr3.h"
 
 #include <sl.h>
 #include <sl_dlss.h>
@@ -150,6 +151,10 @@ bool Startup() {
     tried = true;
     if (!Enabled()) {
         LOG_INFO(Render_Vulkan, "DLSS: off in settings.ini");
+        return false;
+    }
+    if (Fsr3::Wanted()) {
+        LOG_INFO(Render_Vulkan, "DLSS: FSR 3 picked instead, Streamline left out");
         return false;
     }
     const auto dir = ExeDir() / "dlss";
@@ -396,6 +401,10 @@ void LogFrameGenState() {
 } // Anonymous namespace
 
 void AddInstanceExtensions(std::vector<const char*>& extensions) {
+    if (Fsr3::Wanted()) {
+        Fsr3::Startup();
+        return;
+    }
     if (!Startup()) {
         return;
     }
@@ -415,10 +424,13 @@ void AddInstanceExtensions(std::vector<const char*>& extensions) {
 }
 
 ExtraQueues RequiredQueues() {
-    return g_extra_queues;
+    return Fsr3::Wanted() ? Fsr3::RequiredQueues() : g_extra_queues;
 }
 
 bool DeviceSupported(vk::PhysicalDevice physical_device) {
+    if (Fsr3::Wanted()) {
+        return Fsr3::Startup(); // Any GPU; no device extensions of its own.
+    }
     if (!g_initialized || g_device_extensions.empty()) {
         return false;
     }
@@ -469,6 +481,15 @@ const std::vector<const char*>& DeviceExtensions() {
 
 void DeviceCreated(vk::Instance instance, vk::PhysicalDevice physical_device, vk::Device device,
                    const QueuePlacement& queues) {
+    if (Fsr3::Wanted()) {
+        // Our present queue: the second of ours when there are more (Instance::CreateDevice).
+        const vk::Queue present =
+            device.getQueue(queues.family, queues.extra_first > 1 ? 1 : queues.own_index);
+        if (Fsr3::DeviceCreated(instance, physical_device, device, queues, present)) {
+            g_ready.store(true, std::memory_order_relaxed);
+        }
+        return;
+    }
     if (!g_initialized) {
         return;
     }
@@ -589,10 +610,15 @@ bool ReflexAvailable() {
 }
 
 const SwapchainFunctions& Swapchain() {
-    return g_swapchain;
+    return Fsr3::Wanted() ? Fsr3::Swapchain() : g_swapchain;
 }
 
 void FrameGenFailed(const std::string& why) {
+    if (Fsr3::Wanted()) {
+        LOG_ERROR(Render_Vulkan, "FSR 3: the swapchain wasn't made ({})", why);
+        Fsr3::FrameGenFailed();
+        return;
+    }
     LOG_ERROR(Render_Vulkan,
               "DLSS frame generation: Streamline couldn't make the swapchain ({}), frame "
               "generation off for this session",
@@ -690,10 +716,18 @@ void TagFrameGenInputs(vk::CommandBuffer cmdbuf, const EvalImage& depth, const E
 }
 
 PFN_vkQueuePresentKHR PresentFunction() {
+    if (Fsr3::Wanted()) {
+        return Fsr3::PresentFunction();
+    }
     return g_device_ok ? g_api.present : nullptr;
 }
 
 void Shutdown() {
+    if (Fsr3::Wanted()) {
+        g_ready.store(false, std::memory_order_relaxed);
+        Fsr3::Shutdown();
+        return;
+    }
     if (!g_initialized) {
         return;
     }
@@ -732,6 +766,9 @@ float SharpnessFromName(std::string_view name) {
 bool Evaluate(vk::CommandBuffer cmdbuf, const EvalImage& color, const EvalImage& motion,
               const EvalImage& depth, const EvalImage& output, float jitter_x, float jitter_y,
               bool reset) {
+    if (Fsr3::Wanted()) {
+        return Fsr3::Evaluate(cmdbuf, color, motion, depth, output, jitter_x, jitter_y, reset);
+    }
     if (!g_device_ok) {
         return false;
     }

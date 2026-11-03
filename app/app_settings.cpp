@@ -592,6 +592,47 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     if (MainGpu().frame_gen_max == 0) {
         _putenv_s("INFAMOUS_DLSS_FG", "never");
     }
+    // fsr3 = off (default), native (anti-aliasing at the game's resolution), quality, balanced or
+    // performance: AMD FSR 3.1 in DLSS's place, on any GPU (render/vulkan/vk_fsr3.h). Needs
+    // amd_fidelityfx_vk.dll next to the exe. It takes the DLSS path (the game's resolve, render
+    // size and HUD layer) with Streamline left out, and FSR 1 off as FSR 3 upscales already.
+    // fsr3_fg = off (default) or on: FSR frame generation, a generated frame between each two,
+    // read at start only.
+    if (const auto it = values.find("fsr3"); it != values.end()) {
+        const auto value = Lower(it->second);
+        bool flag{};
+        const bool off = value == "off" || (ParseBool(value, flag) && !flag);
+        const char* mode = value == "native" || value == "true" ? "dlaa"
+                           : value == "quality" || value == "balanced" || value == "performance"
+                               ? value.c_str()
+                               : nullptr;
+        if (!off && !mode) {
+            LOG_WARNING(Config,
+                        "settings.ini: fsr3 = {} isn't valid (off, native, quality, balanced or "
+                        "performance), left off",
+                        it->second);
+        }
+        if (!off && mode) {
+            _putenv_s("INFAMOUS_UPSCALER", "fsr3");
+            _putenv_s("INFAMOUS_DLSS", mode);
+            _putenv_s("INFAMOUS_DLSS_UNSUPPORTED", "");
+            _putenv_s("INFAMOUS_DLSS_FG", "never");
+            EmulatorSettings.SetFsrEnabled(false, true);
+            EmulatorSettings.SetRcasEnabled(false, true);
+            if (const auto fg = values.find("fsr3_fg"); fg != values.end()) {
+                bool on{};
+                if (ParseBool(Lower(fg->second), on) || Lower(fg->second) == "on") {
+                    on = on || Lower(fg->second) == "on";
+                    _putenv_s("INFAMOUS_FSR3_FG", on ? "1" : "0");
+                }
+            }
+            LOG_INFO(Config, "FSR 3: {} (frame generation {})", value,
+                     std::getenv("INFAMOUS_FSR3_FG") &&
+                             std::getenv("INFAMOUS_FSR3_FG")[0] == '1'
+                         ? "on"
+                         : "off");
+        }
+    }
     // controller_speaker_volume = percent (default 25) for the sounds a PS4 plays on the
     // controller's own speaker (ringtone, spray-can rattle), which come out of the PC's speakers.
     if (const auto it = values.find("controller_speaker_volume"); it != values.end()) {

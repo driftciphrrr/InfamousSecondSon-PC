@@ -438,8 +438,7 @@ set(SYSTEM_LIBS src/core/libraries/system/commondialog.cpp
                 src/core/libraries/mouse/mouse.cpp
                 src/core/libraries/mouse/mouse.h
                 src/core/libraries/mouse/mouse_error.h
-                src/core/libraries/keyboard/keyboard.cpp
-                src/core/libraries/keyboard/keyboard.h
+
                 src/core/libraries/mouse/sdl_mouse.cpp
                 src/core/libraries/mouse/sdl_mouse.h
 )
@@ -469,20 +468,7 @@ set(HLE_LIBC_INTERNAL_LIB src/core/libraries/libc_internal/libc_internal.cpp
 
 set(IME_LIB src/core/libraries/ime/error_dialog.cpp
             src/core/libraries/ime/error_dialog.h
-            src/core/libraries/ime/ime_common.h
-            src/core/libraries/ime/ime_kb_layout.cpp
-            src/core/libraries/ime/ime_kb_layout.h
-            src/core/libraries/ime/ime_dialog_ui.cpp
-            src/core/libraries/ime/ime_dialog_ui.h
-            src/core/libraries/ime/ime_dialog.cpp
-            src/core/libraries/ime/ime_dialog.h
-            src/core/libraries/ime/ime_ui.cpp
-            src/core/libraries/ime/ime_ui.h
-            src/core/libraries/ime/ime_ui_shared.cpp
-            src/core/libraries/ime/ime_ui_shared.h
-            src/core/libraries/ime/ime.cpp
-            src/core/libraries/ime/ime.h
-            src/core/libraries/ime/ime_error.h
+
 )
 
 set(PAD_LIB src/core/libraries/pad/pad.cpp
@@ -509,16 +495,6 @@ set(PLAYGO_LIB src/core/libraries/playgo/playgo.cpp
 set(RANDOM_LIB
 )
 
-set(USBD_LIB src/core/libraries/usbd/usbd.cpp
-             src/core/libraries/usbd/usbd.h
-             src/core/libraries/usbd/usb_backend.h
-             src/core/libraries/usbd/emulated/dimensions.cpp
-             src/core/libraries/usbd/emulated/dimensions.h
-             src/core/libraries/usbd/emulated/infinity.cpp
-             src/core/libraries/usbd/emulated/infinity.h
-             src/core/libraries/usbd/emulated/skylander.cpp
-             src/core/libraries/usbd/emulated/skylander.h
-)
 
 set(FIBER_LIB src/core/libraries/fiber/fiber_context.cpp
               src/core/libraries/fiber/fiber.cpp
@@ -763,7 +739,7 @@ set(CORE src/core/aerolib/stubs.cpp
          ${JPEG_LIB}
          ${PLAYGO_LIB}
          ${RANDOM_LIB}
-         ${USBD_LIB}
+
          ${ZLIB_LIB}
          ${MISC_LIBS}
          ${IME_LIB}
@@ -986,6 +962,8 @@ set(VIDEO_CORE src/render/amdgpu/cb_db_extent.h
                src/render/vulkan/vk_dlss.h
                src/render/vulkan/vk_dlss_upscale.cpp
                src/render/vulkan/vk_dlss_upscale.h
+               src/render/vulkan/vk_fsr3.cpp
+               src/render/vulkan/vk_fsr3.h
                src/render/vulkan/vk_presenter.cpp
                src/render/vulkan/vk_presenter.h
                src/render/vulkan/vk_rasterizer.cpp
@@ -1116,12 +1094,6 @@ target_link_libraries(infamous_engine PUBLIC Freetype::Freetype)
 target_link_libraries(infamous_engine PUBLIC absl::flat_hash_map absl::flat_hash_set)
 target_link_libraries(infamous_engine PUBLIC ZArchive::zarchive)
 
-if (${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD")
-    target_link_libraries(infamous_engine PUBLIC "/usr/lib/libusb.so")
-    target_link_libraries(infamous_engine PUBLIC "/usr/local/lib/libuuid.so")
-else()
-    target_link_libraries(infamous_engine PUBLIC libusb::usb)
-endif()
 
 target_compile_definitions(infamous_engine PUBLIC IMGUI_USER_CONFIG="imgui/imgui_config.h")
 target_compile_definitions(Dear_ImGui PRIVATE IMGUI_USER_CONFIG="${PROJECT_SOURCE_DIR}/src/imgui/imgui_config.h")
@@ -1241,7 +1213,11 @@ set_target_properties(InfamousSecondSon PROPERTIES OUTPUT_NAME InfamousSecondSon
 add_custom_command(TARGET InfamousSecondSon POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/app/resources/tex_replace"
-        "$<TARGET_FILE_DIR:InfamousSecondSon>/tex_replace")
+        "$<TARGET_FILE_DIR:InfamousSecondSon>/tex_replace"
+    # FSR 3 (settings.ini fsr3), loaded from next to the exe.
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/externals/fidelityfx/bin/amd_fidelityfx_vk.dll"
+        "$<TARGET_FILE_DIR:InfamousSecondSon>/amd_fidelityfx_vk.dll")
 
 if (NOT MSVC)
     target_compile_options(infamous_engine PUBLIC -Wno-invalid-offsetof)
@@ -1252,6 +1228,8 @@ add_compile_definitions(BOOST_ASIO_STANDALONE)
 target_include_directories(infamous_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # NVIDIA Streamline's MIT-licensed headers for DLSS (vk_dlss.cpp); its DLLs are loaded at run time.
 target_include_directories(infamous_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/externals/streamline-sdk/include)
+# AMD FidelityFX API headers (MIT) for FSR 3 (vk_fsr3.cpp); amd_fidelityfx_vk.dll is loaded at run time.
+target_include_directories(infamous_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/externals/fidelityfx/include)
 
 # Shaders sources
 set(HOST_SHADERS_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/src/render/host_shaders)

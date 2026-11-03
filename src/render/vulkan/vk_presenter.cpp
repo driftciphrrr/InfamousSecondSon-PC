@@ -27,6 +27,7 @@
 #include "render/vulkan/vk_platform.h"
 #include "render/vulkan/vk_presenter.h"
 #include "render/vulkan/vk_dlss_upscale.h"
+#include "render/vulkan/vk_fsr3.h"
 #include "render/vulkan/vk_rasterizer.h"
 #include "render/texture_cache/image.h"
 
@@ -566,6 +567,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
       swapchain{instance, window}, runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
+    Fsr3::SetPresentQueueMutex(&Scheduler::PresentQueueMutex(instance));
     const u32 num_images = swapchain.GetImageCount();
     const vk::Device device = instance.GetDevice();
     // How long the GPU works on the game's frames goes in the perf summary.
@@ -1308,6 +1310,11 @@ void Presenter::PresentNow(Frame* frame, bool is_reusing_frame, bool is_game_fra
     PresentClock::time_point locked;
     {
         std::scoped_lock submit_lock{Scheduler::PresentQueueMutex(instance)};
+        const Fsr3::PresentQueueHeld held; // FFX's present submits under this lock too.
+        if (Fsr3::Wanted()) {
+            // Frame generation for this frame: configured as it is presented.
+            Fsr3::BeforePresent(frame->dlss_frame != 0 ? frame->ready_tick : 0);
+        }
         locked = PresentClock::now();
         if (frame->dlss_frame != 0) {
             Dlss::PresentMarker(frame->dlss_frame, true);

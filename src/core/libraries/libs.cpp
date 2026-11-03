@@ -13,10 +13,9 @@
 #include "core/libraries/game_live_streaming/gamelivestreaming.h"
 #include "core/libraries/gnmdriver/gnmdriver.h"
 #include "core/libraries/ime/error_dialog.h"
-#include "core/libraries/ime/ime.h"
-#include "core/libraries/ime/ime_dialog.h"
+
 #include "core/libraries/kernel/kernel.h"
-#include "core/libraries/keyboard/keyboard.h"
+
 #include "core/libraries/libc_internal/libc_internal.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/mouse/mouse.h"
@@ -39,7 +38,7 @@
 #include "core/libraries/system/msgdialog.h"
 #include "core/libraries/system/systemservice.h"
 #include "core/libraries/system/userservice.h"
-#include "core/libraries/usbd/usbd.h"
+
 #include "core/libraries/videodec/vdecsw.h"
 #include "core/libraries/videodec/videodec.h"
 #include "core/libraries/videodec/videodec2.h"
@@ -96,17 +95,17 @@ void InitHLELibs(Core::Loader::SymbolsResolver* sym) {
             {"libSceAppContent.sprx", Libraries::AppContent::RegisterLib},
             {"libScePlayGo.sprx", Libraries::PlayGo::RegisterLib},
             {"libScePlayGoDialog.sprx", Libraries::PlayGo::Dialog::RegisterLib},
-            {"libSceUsbd.sprx", Libraries::Usbd::RegisterLib},
+
             {"libSceAjm.sprx", Libraries::Ajm::RegisterLib},
             {"libSceErrorDialog.sprx", Libraries::ErrorDialog::RegisterLib},
-            {"libSceImeDialog.sprx", Libraries::ImeDialog::RegisterLib},
+
             {"libSceVdecsw.sprx", Libraries::Vdecsw::RegisterLib},
             {"libSceVideodec.sprx", Libraries::Videodec::RegisterLib},
             {"libSceVideodec2.sprx", Libraries::Videodec2::RegisterLib},
-            {"libSceIme.sprx", Libraries::Ime::RegisterLib},
+
             {"libSceGameLiveStreaming.sprx", Libraries::GameLiveStreaming::RegisterLib},
             {"libSceMouse.sprx", Libraries::Mouse::RegisterLib},
-            {"libSceKeyboard.sprx", Libraries::Keyboard::RegisterLib},
+
             {"libSceDiscMap.sprx", Libraries::DiscMap::RegisterLib},
 #ifdef ARCH_X86_64
             {"libSceFiber.sprx", Libraries::Fiber::RegisterLib},

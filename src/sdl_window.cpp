@@ -44,7 +44,7 @@
 #include "render/texture_cache/tex_replace.h"
 
 #include <core/emulator_settings.h>
-#include "core/libraries/keyboard/keyboard.h"
+
 #include "core/libraries/mouse/sdl_mouse.h"
 
 // Main thread only. A save / load dialog is up (WindowSDL::SetDialogCursor). Outside the Escape
@@ -767,7 +767,8 @@ void WindowSDL::WaitEvent() {
         return;
     }
 
-    if (Libraries::Mouse::PushSDLEvent(event) || Libraries::Keyboard::PushSDLEvent(event)) {
+    if (Libraries::Mouse::PushSDLEvent(event)) {
+
         return;
     }
 

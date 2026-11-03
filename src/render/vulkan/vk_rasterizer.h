@@ -837,6 +837,12 @@ private:
         const char* env = std::getenv("INFAMOUS_HUGE_WORKER_WINDOWS");
         return !(env && env[0] == '0');
     }();
+    /// INFAMOUS_WORKER_SYNCS=0: workers stop at memory that needs an upload, instead of binding
+    /// it in place for stage B to upload before the part is replayed.
+    const bool worker_syncs = [] {
+        const char* env = std::getenv("INFAMOUS_WORKER_SYNCS");
+        return !(env && env[0] == '0');
+    }();
     struct StretchBase {
         const GraphicsPipeline* pipeline{};
         vk::Pipeline handle{};
@@ -890,6 +896,11 @@ private:
         u64 ns_replay{};
         u64 ns_handback{};
         u64 ns_rest{};
+        /// Uploads made for the parts after the join, its time, and runs made by stage B as one
+        /// of those would have been in order.
+        u64 ns_syncs{};
+        u64 syncs{};
+        u64 syncs_in_order{};
         /// By WorkerStop (vk_rasterizer.cpp); room to spare.
         std::array<u64, 32> stop_reasons{};
         u64 log_frame{};

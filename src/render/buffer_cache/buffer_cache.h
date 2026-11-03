@@ -155,7 +155,19 @@ public:
     /// Draw workers: ObtainBufferWindow, only when every window is resident and current already;
     /// nullopt otherwise. Thread safe among them, as ObtainBufferForWorker.
     [[nodiscard]] std::optional<std::pair<const Buffer*, u64>> ObtainBufferWindowForWorker(
-        VAddr device_addr, u64 size, std::span<const std::pair<u64, u64>> windows);
+        VAddr device_addr, u64 size, std::span<const std::pair<u64, u64>> windows,
+        std::vector<std::pair<VAddr, u64>>* defer = nullptr);
+    /// Draw workers: the arena binding of memory that needs an upload (or to be made resident)
+    /// first, which stage B makes before the part is replayed (SyncForWorker); nullopt if
+    /// there's no arena there yet or the upload would have to be recorded in order.
+    [[nodiscard]] std::optional<std::pair<const Buffer*, u64>> DeferBufferForWorker(
+        VAddr device_addr, u64 size) const;
+    /// Stage B, after the workers: whether bringing memory a worker deferred up to date would
+    /// now have to be recorded in order (which would end the render pass the parts draw in).
+    [[nodiscard]] bool WorkerSyncInOrder(VAddr device_addr, u64 size) const;
+    /// Stage B, after the workers: makes memory a worker deferred resident and current, as
+    /// ObtainBuffer does for a read (uploaded ahead).
+    void SyncForWorker(VAddr device_addr, u64 size);
 
     /// Whether the blocks are resident, without making them so.
     [[nodiscard]] bool IsResident(u64 first_block, u64 last_block) const;

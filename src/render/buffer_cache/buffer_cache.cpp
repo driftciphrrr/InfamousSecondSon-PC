@@ -1118,7 +1118,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferWindow(
 }
 
 std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferWindowForWorker(
-    VAddr device_addr, u64 size, std::span<const std::pair<u64, u64>> windows) {
+    VAddr device_addr, u64 size, std::span<const std::pair<u64, u64>> windows,
+    std::vector<std::pair<VAddr, u64>>* defer) {
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     // Only looked up, as ObtainBufferForWorker does.
@@ -1135,7 +1136,12 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferWindowForW
         if (!IsResident(start >> block_shift, (start + bytes - 1) >> block_shift) ||
             (!memory_tracker->IsRegionUploaded(start, bytes) &&
              !(HotPagesEnabled() && memory_tracker->IsRegionHotCopied(start, bytes)))) {
-            return std::nullopt;
+            // Left to stage B to make current before the part is replayed (SyncForWorker),
+            // unless that upload would have to be in order.
+            if (!defer || runtime.WouldUploadInOrder(arena, arena->Offset(start), bytes)) {
+                return std::nullopt;
+            }
+            defer->emplace_back(start, bytes);
         }
     }
     std::scoped_lock lock{worker_mutex};
@@ -1146,6 +1152,39 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferWindowForW
         }
     }
     return std::pair{arena, arena->Offset(device_addr)};
+}
+
+std::optional<std::pair<const Buffer*, u64>> BufferCache::DeferBufferForWorker(
+    VAddr device_addr, u64 size) const {
+    if (size == 0) {
+        return std::nullopt;
+    }
+    const u64 first_block = device_addr >> block_shift;
+    const u64 last_block = (device_addr + size - 1) >> block_shift;
+    const Buffer* arena = address_space[first_block >> blocks_per_arena_page_shift];
+    if (!arena || address_space[last_block >> blocks_per_arena_page_shift] != arena) {
+        return std::nullopt;
+    }
+    const u64 offset = arena->Offset(device_addr);
+    if (runtime.WouldUploadInOrder(arena, offset, size)) {
+        return std::nullopt;
+    }
+    return std::pair{arena, offset};
+}
+
+bool BufferCache::WorkerSyncInOrder(VAddr device_addr, u64 size) const {
+    const u64 first_block = device_addr >> block_shift;
+    const Buffer* arena = address_space[first_block >> blocks_per_arena_page_shift];
+    return !arena || runtime.WouldUploadInOrder(arena, arena->Offset(device_addr), size);
+}
+
+void BufferCache::SyncForWorker(VAddr device_addr, u64 size) {
+    const u64 first_block = device_addr >> block_shift;
+    const u64 last_block = (device_addr + size - 1) >> block_shift;
+    const auto* arena = GetArena(first_block, last_block);
+    EnsureResident(arena, first_block, last_block);
+    SynchronizeMemory(arena, device_addr, static_cast<u32>(size), false, false);
+    MarkBlocksUsed(first_block, last_block);
 }
 
 std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferForWorker(

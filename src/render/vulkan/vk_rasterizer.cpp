@@ -98,6 +98,8 @@ struct Rasterizer::DrawWorker {
     /// images used (marked used, tracked), and the draws made.
     std::vector<BoundBuffer> accesses;
     std::vector<Render::ImageId> images;
+    /// Memory its draws bound in place that stage B makes current before replaying the part.
+    std::vector<std::pair<VAddr, u64>> syncs;
     u32 draws{};
     /// The pipeline the part's draws bind now.
     const GraphicsPipeline* pipeline{};
@@ -4887,6 +4889,7 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
     w.pipeline = nullptr;
     w.accesses.clear();
     w.images.clear();
+    w.syncs.clear();
     w.draws = 0;
     w.made = 0;
     w.stopped = false;
@@ -5064,6 +5067,29 @@ bool Rasterizer::RunRepeatStretch() {
     // if it doesn't, the rest of the run is B's too.
     u32 applied = 0;
     bool rest_serial = false;
+    // Memory the parts bound in place before it was current: uploaded ahead now, before any of
+    // their draws is recorded. Should one of those uploads have to go in order instead (it would
+    // end the render pass the parts draw in), the whole run is made by stage B.
+    {
+        u64 syncs = 0;
+        for (u32 part = 0; part < parts; ++part) {
+            for (const auto& [address, size] : part_worker(part).syncs) {
+                rest_serial |= buffer_cache.WorkerSyncInOrder(address, size);
+                ++syncs;
+            }
+        }
+        if (rest_serial) {
+            ++worker_stats.syncs_in_order;
+        } else {
+            for (u32 part = 0; part < parts; ++part) {
+                for (const auto& [address, size] : part_worker(part).syncs) {
+                    buffer_cache.SyncForWorker(address, size);
+                }
+            }
+            worker_stats.syncs += syncs;
+        }
+        lap(worker_stats.ns_syncs);
+    }
     const Render::Buffer* stream_vk = &stream_buffer;
     const auto apply_to = [&](u32 to) {
         for (; applied < to; ++applied) {
@@ -5249,7 +5275,7 @@ void Rasterizer::LogDrawWorkers() {
              "Draw workers: {:.1f} runs a frame in {:.1f} parts each, {:.0f} draws a frame made "
              "by the workers and stage B's part, {:.0f} left to stage B after a part stopped "
              "(stage B ms a frame: setup {:.2f}, own part {:.2f}, join {:.2f}, replay {:.2f}, "
-             "hand-backs {:.2f}, serial rest {:.2f}) "
+             "hand-backs {:.2f}, serial rest {:.2f}, uploads for parts {:.2f}: {:.1f} a frame, {:.2f} runs given up as in order) "
              "({:.1f} stops a frame, {:.1f} at a part's first draw, {:.1f} parts dropped; {:.1f} "
              "draws left to stage B with the part going on, {:.1f} parts ended after one; runs "
              "broken by pass end {:.1f}, memory {:.1f}, images {:.1f}); stops a frame by why: {}",
@@ -5258,6 +5284,7 @@ void Rasterizer::LogDrawWorkers() {
              static_cast<double>(s.draws) / frames, static_cast<double>(s.serial_draws) / frames,
              s.ns_setup / frames / 1e6, s.ns_own / frames / 1e6, s.ns_join / frames / 1e6,
              s.ns_replay / frames / 1e6, s.ns_handback / frames / 1e6, s.ns_rest / frames / 1e6,
+             s.ns_syncs / frames / 1e6, s.syncs / frames, s.syncs_in_order / frames,
              static_cast<double>(s.stopped) / frames,
              static_cast<double>(s.first_draw_stops) / frames,
              static_cast<double>(s.dropped) / frames, static_cast<double>(s.resumed) / frames,
@@ -5572,9 +5599,11 @@ bool Rasterizer::WorkerBindBuffer(DrawWorker& w, const Shader::Info& stage,
                                   w.window_stats, windows)) {
                     WORKER_STOP(StopHugeBuffer);
                 }
-                const auto obtained =
-                    buffer_cache.ObtainBufferWindowForWorker(vsharp.base_address, size, windows);
+                const size_t syncs_before = w.syncs.size();
+                const auto obtained = buffer_cache.ObtainBufferWindowForWorker(
+                    vsharp.base_address, size, windows, worker_syncs ? &w.syncs : nullptr);
                 if (!obtained) {
+                    w.syncs.resize(syncs_before);
                     WORKER_STOP(StopBufferUpload);
                 }
                 const auto [buffer, offset] = *obtained;
@@ -5591,8 +5620,15 @@ bool Rasterizer::WorkerBindBuffer(DrawWorker& w, const Shader::Info& stage,
                     w.accesses.push_back({buffer, used_offset, static_cast<u32>(used_size), false});
                 }
             } else {
-            const auto obtained = buffer_cache.ObtainBufferForWorker(
+            auto obtained = buffer_cache.ObtainBufferForWorker(
                 vsharp.base_address, static_cast<u32>(size), desc.is_formatted, w.stream);
+            if (!obtained && worker_syncs && !desc.is_formatted) {
+                // Bound in place, made current by stage B before the part is replayed.
+                obtained = buffer_cache.DeferBufferForWorker(vsharp.base_address, size);
+                if (obtained) {
+                    w.syncs.emplace_back(vsharp.base_address, size);
+                }
+            }
             if (!obtained) {
                 WORKER_STOP(StopBufferUpload);
             }

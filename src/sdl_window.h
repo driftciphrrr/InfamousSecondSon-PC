@@ -56,6 +56,9 @@ public:
         return width;
     }
 
+    /// Minimized (Alt+Tab out of fullscreen): nothing can be presented to it.
+    bool IsMinimized() const;
+
     s32 GetHeight() const {
         return height;
     }

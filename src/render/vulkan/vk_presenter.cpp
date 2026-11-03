@@ -1080,6 +1080,13 @@ void Presenter::PresentNow(Frame* frame, bool is_reusing_frame, bool is_game_fra
     using PresentClock = std::chrono::steady_clock;
     const auto present_start = PresentClock::now();
 
+    // Minimized: its surface is 0x0, and making the swapchain again for it each frame (through
+    // Streamline) failed its semaphore waits and ended the game on Alt+Tab. Nothing is shown.
+    if (window.IsMinimized()) {
+        free_frame();
+        return;
+    }
+
     // Recreate the swapchain if the window was resized.
     if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());

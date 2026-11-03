@@ -806,6 +806,11 @@ void NewFrame(bool is_reusing_frame) {
     IM_ASSERT(bd != nullptr && "No platform backend to shutdown, or already shutdown?");
     ImGuiIO& io = ImGui::GetIO();
 
+    // The window's size, every frame: taken only on window events, a restore from Alt+Tab seen
+    // while the window still read as minimized left it at 0 (or the old small size), and the
+    // game was drawn small in the top left corner until the next resize.
+    OnResize();
+
     // Setup time step (we don't use SDL_GetTicks() because it is using millisecond resolution)
     // (Accept SDL_GetPerformanceCounter() not returning a monotonically increasing value. Happens
     // in VMs and Emscripten, see #6189, #6114, #3644)

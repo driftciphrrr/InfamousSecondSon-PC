@@ -967,6 +967,10 @@ void WindowSDL::SetDialogCursor(bool dialog_open) {
                         false);
 }
 
+bool WindowSDL::IsMinimized() const {
+    return (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0;
+}
+
 void WindowSDL::OnResize() {
     SDL_GetWindowSizeInPixels(window, &width, &height);
     ImGui::Core::OnResize();

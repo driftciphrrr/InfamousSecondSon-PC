@@ -882,6 +882,15 @@ private:
     std::vector<const u8*> stretch_packets;
     std::vector<u32> stretch_sizes;
     bool in_stretch{};
+    /// Stage B's time by what it handled (rdtsc ticks): packet decode, repeat draws, full
+    /// draws, worker runs, indirect draws, dispatches, tasks; logged every 600 frames.
+    std::array<u64, 7> b_ticks{};
+    std::array<u64, 7> b_counts{};
+    u64 b_log_frame{};
+    u64 b_log_tsc{};
+    std::chrono::steady_clock::time_point b_log_time{};
+    bool draw_was_repeat{};
+    void LogStageBTime();
     /// Behind a run found too short, the next packets aren't looked at again until here.
     u64 stretch_skip_until{};
     struct {

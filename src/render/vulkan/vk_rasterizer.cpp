@@ -1855,12 +1855,16 @@ void Rasterizer::HandOver(PipeKind kind, bool is_indexed, u32 index_offset,
     // user data, counts), and whole blocks were 3-4 MB a frame to copy, twice.
     u8* blocks_out = state + state_bytes;
     u32 packed_blocks = 0;
+    const bool delta = AB_TEST_ON("reg_delta");
     dirty.Take([&](u32 block) {
         const u32* now = regs.reg_array.data() + block * AmdGpu::RegDirty::BlockWords;
         u32* sent = pipe_sent->reg_array.data() + block * AmdGpu::RegDirty::BlockWords;
         u32 changed = 0;
         for (u32 w = 0; w < AmdGpu::RegDirty::BlockWords; ++w) {
             changed |= static_cast<u32>(now[w] != sent[w]) << w;
+        }
+        if (!delta) {
+            changed = ~0u; // INFAMOUS_AB=reg_delta: whole blocks, as before.
         }
         if (changed == 0) {
             return;
@@ -1970,6 +1974,18 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
     }
     AmdGpu::Liverpool::draw_state = &rasterizer->pipe_state;
 
+    // Packets a run makes itself (in_stretch) count as the run's.
+    const bool timed = !rasterizer->in_stretch;
+    u64 mark = timed ? __rdtsc() : 0;
+    const auto lap = [&](u32 slot) {
+        if (timed) {
+            const u64 now = __rdtsc();
+            rasterizer->b_ticks[slot] += now - mark;
+            ++rasterizer->b_counts[slot];
+            mark = now;
+        }
+    };
+
     PipePacket packet;
     std::memcpy(&packet, data, sizeof(packet));
     const auto kind = static_cast<PipeKind>(packet.kind);
@@ -1978,6 +1994,10 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
         std::memcpy(&task_packet, data + sizeof(packet), sizeof(task_packet));
         task_packet.task(*rasterizer, data + sizeof(packet) + sizeof(task_packet),
                          task_packet.extra);
+        lap(6);
+        if (timed) {
+            rasterizer->LogStageBTime();
+        }
         return;
     }
     const u8* state = data + sizeof(packet);
@@ -2037,7 +2057,9 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
     rasterizer->pipe_serials = {packet.state_serial, packet.nondynamic_serial,
                                 packet.pipeline_serial, packet.last_bump_word};
     if (kind == PipeKind::Draw) {
+        lap(0);
         rasterizer->DrawNow(packet.is_indexed != 0, packet.index_offset);
+        lap(rasterizer->draw_was_repeat ? 1 : 2);
         if (rasterizer->repeat_timing) [[unlikely]] {
             const u64 pass = rasterizer->scheduler.OpenRenderPass();
             if (pass == 0 || pass != rasterizer->span_pass) {
@@ -2049,13 +2071,19 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
         if (!rasterizer->draw_workers.empty() && !rasterizer->in_stretch) {
             rasterizer->front_packet = false;
             rasterizer->RunRepeatStretch();
+            lap(3); // Runs, and looking for them.
         }
     } else if (kind == PipeKind::DrawIndirect) {
         rasterizer->EndDrawSpan();
         rasterizer->DrawIndirectNow(packet.is_indexed != 0, indirect);
+        lap(4);
     } else {
         rasterizer->EndDrawSpan();
         rasterizer->DispatchDirectNow();
+        lap(5);
+    }
+    if (timed) {
+        rasterizer->LogStageBTime();
     }
     rasterizer->front_packet = false;
 }
@@ -2131,6 +2159,7 @@ void Rasterizer::FindBufferBoundsAhead(const GraphicsPipeline* pipeline) {
 }
 
 void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
+    draw_was_repeat = false;
     RENDERER_TRACE;
 
     scheduler.ResumeRecordingThread();
@@ -2160,6 +2189,7 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
     const u64 draw_start = repeat_timing ? __rdtsc() : 0;
     if (repeat_draw.valid &&
         TryRepeatDraw(regs, is_indexed, index_offset, early_cull, looked_up)) {
+        draw_was_repeat = true;
         if (repeat_timing) [[unlikely]] {
             repeat_ticks[RtRepeatDraw] += __rdtsc() - draw_start;
             ++repeat_part_counts[RtRepeatDraw];
@@ -5294,6 +5324,33 @@ bool Rasterizer::RunRepeatStretch() {
     draw_pipe->ResumeAt(end_position);
     LogDrawWorkers();
     return true;
+}
+
+void Rasterizer::LogStageBTime() {
+    const u64 frame = Common::Perf::FrameNumber();
+    if (frame < b_log_frame + 600) {
+        return;
+    }
+    const u64 tsc = __rdtsc();
+    const auto now = std::chrono::steady_clock::now();
+    if (b_log_tsc != 0) {
+        const double frames = static_cast<double>(std::max<u64>(frame - b_log_frame, 1));
+        const double ns = std::chrono::duration<double, std::nano>(now - b_log_time).count();
+        const double ms_per_tick = ns / static_cast<double>(tsc - b_log_tsc) / 1e6;
+        const auto part = [&](u32 i) { return b_ticks[i] * ms_per_tick / frames; };
+        const auto count = [&](u32 i) { return b_counts[i] / frames; };
+        LOG_INFO(Render_Vulkan,
+                 "Stage B ms a frame: decode {:.2f}, repeat draws {:.2f} ({:.0f}), full draws "
+                 "{:.2f} ({:.0f}), runs and looking for them {:.2f}, indirect draws {:.2f} "
+                 "({:.0f}), dispatches {:.2f} ({:.0f}), tasks {:.2f} ({:.0f})",
+                 part(0), part(1), count(1), part(2), count(2), part(3), part(4), count(4),
+                 part(5), count(5), part(6), count(6));
+    }
+    b_ticks = {};
+    b_counts = {};
+    b_log_frame = frame;
+    b_log_tsc = tsc;
+    b_log_time = now;
 }
 
 void Rasterizer::LogDrawWorkers() {

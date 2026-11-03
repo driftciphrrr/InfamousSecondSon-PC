@@ -849,6 +849,13 @@ private:
         const char* env = std::getenv("INFAMOUS_WORKER_DEPTH_SUBSET");
         return !(env && env[0] == '0');
     }();
+    /// Stage B's own part of a run, in quarters of a worker's (INFAMOUS_OWN_PART_QUARTERS, 4 =
+    /// even split).
+    const u32 own_part_quarters = [] {
+        const char* env = std::getenv("INFAMOUS_OWN_PART_QUARTERS");
+        const u32 quarters = env ? static_cast<u32>(std::atoi(env)) : 5;
+        return quarters == 0 ? 4u : std::min(quarters, 16u);
+    }();
     struct StretchBase {
         const GraphicsPipeline* pipeline{};
         vk::Pipeline handle{};
@@ -862,6 +869,8 @@ private:
         u64 image_generation{};
         u64 meta_clear_generation{};
         boost::container::small_vector<Render::ImageId, 9> targets;
+        /// The depth target is in its writable layout: draws with more depth enables fit it too.
+        bool depth_writable{};
     } stretch;
     std::vector<std::unique_ptr<DrawWorker>> draw_workers;
     /// Stage B's own part of a run.

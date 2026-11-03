@@ -62,7 +62,7 @@ struct Rasterizer::DrawWorker {
     DynamicState dynamic_state{};
     /// The part's commands, in pieces: a draw the worker can't make is left to stage B, which
     /// makes it between the piece before and the piece after (resumable parts).
-    static constexpr u32 MaxPieces = 32;
+    static constexpr u32 MaxPieces = 64;
     std::array<CommandSegment, MaxPieces> pieces;
     u32 num_pieces{};
     /// The packet index each piece but the last ended at, left to stage B, and why.
@@ -5025,6 +5025,13 @@ bool Rasterizer::RunRepeatStretch() {
         .meta_clear_generation = texture_cache.MetaClearGeneration(),
         .targets = last.targets,
     };
+    if (const auto id = db_desc.first; id && std::ranges::find(last.targets, id) != last.targets.end()) {
+        const auto& image = texture_cache.GetImage(id);
+        stretch.depth_writable =
+            image.backing->state.layout == (image.info.props.has_stencil
+                                                ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                                : vk::ImageLayout::eDepthAttachmentOptimal);
+    }
     scheduler.ResumeRecordingThread();
     const auto part_worker = [&](u32 part) -> DrawWorker& {
         return part == 0 ? *own_worker : *draw_workers[part - 1];
@@ -5036,8 +5043,15 @@ bool Rasterizer::RunRepeatStretch() {
             piece.Reset();
         }
         w.pieces[0].Arm();
-        w.begin = count * part / parts;
-        w.end = count * (part + 1) / parts;
+        // Stage B's own part is weighted (own_part_quarters / 4 of a worker's): it starts at
+        // once while the workers wake, and it waited for them otherwise.
+        const auto split = [&](u32 p) {
+            const u64 total = own_part_quarters + 4ull * (parts - 1);
+            const u64 at = p == 0 ? 0 : own_part_quarters + 4ull * (p - 1);
+            return static_cast<u32>(u64{count} * at / total);
+        };
+        w.begin = split(part);
+        w.end = part + 1 == parts ? count : split(part + 1);
         w.stream = {
             .data = stream_data + part * WorkerStreamBytes,
             .base_offset = stream_offset + part * WorkerStreamBytes,
@@ -5377,7 +5391,7 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
             return ((b & 2) && regs.depth_buffer.DepthValid()) ||
                    ((b & 1) && regs.depth_buffer.StencilValid());
         };
-        if (!depth_subset || (bits & ~stretch_bits) != 0 ||
+        if (!depth_subset || ((bits & ~stretch_bits) != 0 && !stretch.depth_writable) ||
             has_target(bits) != has_target(stretch_bits) ||
             regs.depth_render_control.depth_clear_enable ||
             regs.depth_render_control.stencil_clear_enable) {

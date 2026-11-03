@@ -825,6 +825,12 @@ private:
         const char* env = std::getenv("INFAMOUS_STRETCH_ANY_PIPELINE");
         return !(env && env[0] == '0');
     }();
+    /// INFAMOUS_RESUMABLE_PARTS=0: a part that meets a draw it can't make stops there, instead of
+    /// leaving that draw to stage B and going on.
+    const bool resumable_parts = [] {
+        const char* env = std::getenv("INFAMOUS_RESUMABLE_PARTS");
+        return !(env && env[0] == '0');
+    }();
     struct StretchBase {
         const GraphicsPipeline* pipeline{};
         vk::Pipeline handle{};
@@ -856,7 +862,17 @@ private:
         u64 first_draw_stops{};
         u64 dropped{};
         u64 parts{};
-        std::array<u64, 16> stop_reasons{};
+        /// Draws a part left to stage B and went on after (resumable parts), and parts whose
+        /// later pieces were dropped after one.
+        u64 resumed{};
+        u64 pieces_dropped{};
+        /// Why the rest of a run went to stage B after one of its draws: the render pass
+        /// ended, memory or images changed.
+        u64 broken_by_pass{};
+        u64 broken_by_memory{};
+        u64 broken_by_images{};
+        /// By WorkerStop (vk_rasterizer.cpp); room to spare.
+        std::array<u64, 32> stop_reasons{};
         u64 log_frame{};
     } worker_stats;
     void StartDrawWorkers(u32 count);

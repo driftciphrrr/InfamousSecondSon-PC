@@ -96,6 +96,15 @@ static bool SmallInOrderStreamEnabled() {
 // ~1100 uploads and ~180 page protections a frame in city views. Once the game stops rewriting
 // a page its marks run out and it is uploaded and protected as before.
 // INFAMOUS_SMALL_REWRITE_ALWAYS=0 turns it off.
+// INFAMOUS_WORKER_UPLOAD_COPY=0: draw workers stop at memory waiting for an upload, as before.
+static bool WorkerUploadCopyEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("INFAMOUS_WORKER_UPLOAD_COPY");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
 static bool SmallRewriteAlwaysEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("INFAMOUS_SMALL_REWRITE_ALWAYS");
@@ -1200,6 +1209,21 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferForWorker(
         memory_tracker->IsRegionCpuModified(device_addr, size) &&
         !IsRegionGpuModified(device_addr, size) &&
         runtime.WouldUploadInOrder(arena, offset, size)) {
+        std::unique_lock lock{worker_mutex};
+        if (TakeInOrderStreamBytes(size)) {
+            lock.unlock();
+            Common::Perf::Count(Common::Perf::Counter::InOrderUploadsStreamed);
+            return stream_copy();
+        }
+    }
+    // Memory the CPU modified since its upload, which stage B would upload ahead: copied for the
+    // draw instead, so the worker goes on (it stopped there ~40 times a frame on the street
+    // bench), and left CPU-modified for B to upload when it next binds it. Not where the GPU
+    // wrote: its copy is the current one there.
+    if (size <= IN_ORDER_STREAM_THRESHOLD && WorkerUploadCopyEnabled() &&
+        !memory_tracker->IsRegionUploaded(device_addr, size) &&
+        !(HotPagesEnabled() && memory_tracker->IsRegionHotCopied(device_addr, size)) &&
+        !IsRegionGpuModified(device_addr, size)) {
         std::unique_lock lock{worker_mutex};
         if (TakeInOrderStreamBytes(size)) {
             lock.unlock();

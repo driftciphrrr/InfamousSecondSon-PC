@@ -45,6 +45,8 @@ struct Rasterizer::DrawWorker {
     u32 end{};
     u32 made{};
     bool stopped{};
+    /// The packet the part stopped at (`end` if it didn't).
+    u32 stop_at{};
     /// Why the part stopped (WorkerStop).
     u32 stop_reason{};
     std::atomic<u32> job{0};
@@ -56,7 +58,17 @@ struct Rasterizer::DrawWorker {
     AmdGpu::CbDbExtent db_extent{};
     AmdGpu::Liverpool::DrawState state{};
     DynamicState dynamic_state{};
-    CommandSegment segment;
+    /// The part's commands, in pieces: a draw the worker can't make is left to stage B, which
+    /// makes it between the piece before and the piece after (resumable parts).
+    static constexpr u32 MaxPieces = 32;
+    std::array<CommandSegment, MaxPieces> pieces;
+    u32 num_pieces{};
+    /// The packet index each piece but the last ended at, left to stage B, and why.
+    std::array<u32, MaxPieces> piece_stop_at{};
+    std::array<u32, MaxPieces> piece_stop_reason{};
+    /// Where each piece's entries end in `accesses` and `images`, reported piece by piece.
+    std::array<u32, MaxPieces> piece_accesses_end{};
+    std::array<u32, MaxPieces> piece_images_end{};
     Render::BufferCache::WorkerStream stream{};
 
     /// What the draw before in this part bound, as stage B keeps it for repeats.
@@ -4733,6 +4745,9 @@ enum WorkerStop : u32 {
     StopIndexBuffer,
     StopSignature,
     StopRoom,
+    StopRoomBufferInfos,
+    StopRoomStream,
+    StopRoomImageInfos,
     NumWorkerStops,
 };
 constexpr std::array<std::string_view, NumWorkerStops> WorkerStopNames = {
@@ -4741,6 +4756,7 @@ constexpr std::array<std::string_view, NumWorkerStops> WorkerStopNames = {
     "buffer upload",    "buffer barrier",        "texture set",   "texture lookup",
     "new sampler",
     "vertex buffer",    "index buffer",          "signature size", "no room",
+    "no room (buffer infos)", "no room (stream)", "no room (image infos)",
 };
 
 /// In the worker functions: the draw is left to stage B, for this reason.
@@ -4844,7 +4860,8 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
     const u32 saved_fields = Shader::t_draw_fields;
     AmdGpu::Liverpool::draw_state = &w.state;
     Shader::t_draw_fields = w.draw_fields;
-    t_record_segment = &w.segment;
+    w.num_pieces = 1;
+    t_record_segment = &w.pieces[0];
     Scheduler::t_dynamic_state = &w.dynamic_state;
 
     // The registers as of the first packet of the part: stage B's (left alone until the
@@ -4865,14 +4882,43 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
     w.draws = 0;
     w.made = 0;
     w.stopped = false;
+    w.stop_at = w.end;
     for (u32 i = w.begin; i < w.end; ++i) {
-        if (!WorkerDraw(w, stretch_packets[i])) {
+        if (WorkerDraw(w, stretch_packets[i])) {
+            ++w.made;
+            continue;
+        }
+        // Memory or images changed under the run, or the stream share is full: the draws after
+        // can't be made here either.
+        // A draw that writes memory is left out too: draws after it in the part may read what it
+        // writes, which needs a barrier between them.
+        const bool resumable = resumable_parts && w.stop_reason != StopGeneration &&
+                               w.stop_reason != StopRoomStream && w.stop_reason != StopDma &&
+                               w.stop_reason != StopSpecialBuffer &&
+                               w.stop_reason != StopWrittenBuffer &&
+                               w.stop_reason != StopBufferHazard;
+        if (!resumable || w.num_pieces == DrawWorker::MaxPieces || i + 1 == w.end) {
             w.stopped = true;
+            w.stop_at = i;
             break;
         }
-        ++w.made;
+        // Stage B makes this draw between this piece and the next. The next binds everything
+        // anew, as B's draw leaves its own pipeline, state and descriptors bound.
+        w.pieces[w.num_pieces - 1].Finish();
+        w.piece_stop_at[w.num_pieces - 1] = i;
+        w.piece_stop_reason[w.num_pieces - 1] = w.stop_reason;
+        w.piece_accesses_end[w.num_pieces - 1] = static_cast<u32>(w.accesses.size());
+        w.piece_images_end[w.num_pieces - 1] = static_cast<u32>(w.images.size());
+        CommandSegment& next = w.pieces[w.num_pieces++];
+        next.Arm();
+        t_record_segment = &next;
+        w.have_last = false;
+        w.pipeline = nullptr;
+        w.dynamic_state.Invalidate();
     }
-    w.segment.Finish();
+    w.piece_accesses_end[w.num_pieces - 1] = static_cast<u32>(w.accesses.size());
+    w.piece_images_end[w.num_pieces - 1] = static_cast<u32>(w.images.size());
+    w.pieces[w.num_pieces - 1].Finish();
 
     t_record_segment = nullptr;
     Scheduler::t_dynamic_state = nullptr;
@@ -4882,7 +4928,7 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
 
 bool Rasterizer::RunRepeatStretch() {
     const auto& last = repeat_draw;
-    if (draw_workers.empty() || in_stretch || !last.valid || !last.pipeline ||
+    if (draw_workers.empty() || !AB_TEST_ON("draw_workers") || in_stretch || !last.valid || !last.pipeline ||
         !last.pipeline->UsesPushDescriptors() || last.has_huge_binding ||
         !Render::FastPaths::Enabled() || Trace::Active() || repeat_draw_off ||
         texture_memo_off || needs_barrier || scheduler.OpenRenderPass() == 0 ||
@@ -4960,8 +5006,10 @@ bool Rasterizer::RunRepeatStretch() {
     for (u32 part = 0; part < parts; ++part) {
         DrawWorker& w = part_worker(part);
         // Its segment of the last run must have been recorded before it is filled again.
-        w.segment.Reset();
-        w.segment.Arm();
+        for (auto& piece : w.pieces) {
+            piece.Reset();
+        }
+        w.pieces[0].Arm();
         w.begin = count * part / parts;
         w.end = count * (part + 1) / parts;
         w.stream = {
@@ -5021,37 +5069,95 @@ bool Rasterizer::RunRepeatStretch() {
         }
         applied = to;
     };
+    // Whether the pieces after one of stage B's draws between them still hold: the same render
+    // pass open, and no memory or image changed under the run.
+    const auto run_holds = [&] {
+        if (scheduler.OpenRenderPass() != stretch.pass) {
+            ++worker_stats.broken_by_pass;
+            return false;
+        }
+        if (Render::cpu_modified_generation.load(std::memory_order_acquire) !=
+                stretch.cpu_generation ||
+            memory_epoch.load(std::memory_order_acquire) != stretch.memory_epoch) {
+            ++worker_stats.broken_by_memory;
+            return false;
+        }
+        if (texture_cache.ImageGeneration() != stretch.image_generation ||
+            texture_cache.MetaClearGeneration() != stretch.meta_clear_generation) {
+            ++worker_stats.broken_by_images;
+            return false;
+        }
+        return true;
+    };
+    const auto access_key = [](const BoundBuffer& b) {
+        return std::tuple{reinterpret_cast<uintptr_t>(b.buffer), b.offset, b.size};
+    };
+    const auto image_key = [](Render::ImageId id) { return id.index; };
     for (u32 part = 0; part < parts; ++part) {
         DrawWorker& w = part_worker(part);
         if (rest_serial) {
-            w.segment.Discard();
+            for (u32 k = 0; k < w.num_pieces; ++k) {
+                w.pieces[k].Discard();
+            }
             ++worker_stats.dropped;
             make_serially(w.begin, w.end);
             continue;
         }
-        scheduler.ReplaySegment(&w.segment);
-        // The segment set its own state in the command buffer.
-        scheduler.GetDynamicState().Invalidate();
-        repeat_draw.valid = false;
-        // Its draws mostly read the same buffers and images: each is reported once.
-        const auto access_key = [](const BoundBuffer& b) {
-            return std::tuple{reinterpret_cast<uintptr_t>(b.buffer), b.offset, b.size};
-        };
-        std::ranges::sort(w.accesses, {}, access_key);
-        const auto [first_dup, last_dup] = std::ranges::unique(w.accesses, {}, access_key);
-        w.accesses.erase(first_dup, last_dup);
-        for (const auto& [buffer, offset, size, is_written] : w.accesses) {
-            if (buffer != stream_vk) {
-                runtime.AccessBuffer(buffer, offset, size, vk::PipelineStageFlagBits2::eAllGraphics,
-                                     vk::AccessFlagBits2::eShaderRead, false);
+        u32 accesses_begin = 0;
+        u32 images_begin = 0;
+        // Where the part's draws went to stage B for good after a piece (`end` if they didn't).
+        u32 serial_from = w.end;
+        for (u32 k = 0; k < w.num_pieces; ++k) {
+            if (serial_from != w.end) {
+                w.pieces[k].Discard();
+                continue;
+            }
+            scheduler.ReplaySegment(&w.pieces[k]);
+            // The segment set its own state in the command buffer.
+            scheduler.GetDynamicState().Invalidate();
+            repeat_draw.valid = false;
+            // Its draws mostly read the same buffers and images: each is reported once, before
+            // anything stage B records after the piece.
+            const auto accesses = std::span{w.accesses}.subspan(
+                accesses_begin, w.piece_accesses_end[k] - accesses_begin);
+            accesses_begin = w.piece_accesses_end[k];
+            std::ranges::sort(accesses, {}, access_key);
+            const auto unique_accesses =
+                accesses.first(static_cast<size_t>(std::ranges::unique(accesses, {}, access_key)
+                                                       .begin() -
+                                                   accesses.begin()));
+            for (const auto& [buffer, offset, size, is_written] : unique_accesses) {
+                if (buffer != stream_vk) {
+                    runtime.AccessBuffer(buffer, offset, size,
+                                         vk::PipelineStageFlagBits2::eAllGraphics,
+                                         vk::AccessFlagBits2::eShaderRead, false);
+                }
+            }
+            const auto images =
+                std::span{w.images}.subspan(images_begin, w.piece_images_end[k] - images_begin);
+            images_begin = w.piece_images_end[k];
+            std::ranges::sort(images, {}, image_key);
+            const auto unique_images = images.first(static_cast<size_t>(
+                std::ranges::unique(images, {}, image_key).begin() - images.begin()));
+            for (const auto image_id : unique_images) {
+                texture_cache.UpdateImage(image_id);
+            }
+            if (k + 1 < w.num_pieces) {
+                // The draw the worker left to stage B, made between the pieces.
+                const u32 at = w.piece_stop_at[k];
+                ++worker_stats.resumed;
+                ++worker_stats.stop_reasons[std::min<u32>(w.piece_stop_reason[k],
+                                                          NumWorkerStops - 1)];
+                make_serially(at, at + 1);
+                if (!run_holds()) {
+                    serial_from = at + 1;
+                }
             }
         }
-        std::ranges::sort(w.images, {}, [](Render::ImageId id) { return id.index; });
-        const auto [first_image, last_image] =
-            std::ranges::unique(w.images, {}, [](Render::ImageId id) { return id.index; });
-        w.images.erase(first_image, last_image);
-        for (const auto image_id : w.images) {
-            texture_cache.UpdateImage(image_id);
+        if (serial_from != w.end) {
+            ++worker_stats.pieces_dropped;
+            make_serially(serial_from, w.end);
+            rest_serial = true;
         }
         for (u32 i = 0; i < w.draws; ++i) {
             scheduler.CountWork();
@@ -5059,12 +5165,12 @@ bool Rasterizer::RunRepeatStretch() {
         }
         worker_stats.draws += w.made;
         ++worker_stats.parts;
-        if (w.stopped) {
+        if (w.stopped && serial_from == w.end) {
             ++worker_stats.stopped;
-            worker_stats.first_draw_stops += w.made == 0 ? 1 : 0;
+            worker_stats.first_draw_stops += w.stop_at == w.begin ? 1 : 0;
             ++worker_stats.stop_reasons[std::min<u32>(w.stop_reason, NumWorkerStops - 1)];
-            make_serially(w.begin + w.made, w.end);
-            rest_serial = scheduler.OpenRenderPass() == 0;
+            make_serially(w.stop_at, w.end);
+            rest_serial = !run_holds();
         }
     }
     apply_to(count);
@@ -5101,14 +5207,19 @@ void Rasterizer::LogDrawWorkers() {
     LOG_INFO(Render_Vulkan,
              "Draw workers: {:.1f} runs a frame in {:.1f} parts each, {:.0f} draws a frame made "
              "by the workers and stage B's part, {:.0f} left to stage B after a part stopped "
-             "({:.1f} stops a frame, {:.1f} at a part's first draw, {:.1f} parts dropped); stops "
-             "a frame by why: {}",
+             "({:.1f} stops a frame, {:.1f} at a part's first draw, {:.1f} parts dropped; {:.1f} "
+             "draws left to stage B with the part going on, {:.1f} parts ended after one; runs "
+             "broken by pass end {:.1f}, memory {:.1f}, images {:.1f}); stops a frame by why: {}",
              static_cast<double>(s.stretches) / frames,
              s.stretches ? static_cast<double>(s.parts + s.dropped) / s.stretches : 0.0,
              static_cast<double>(s.draws) / frames, static_cast<double>(s.serial_draws) / frames,
              static_cast<double>(s.stopped) / frames,
              static_cast<double>(s.first_draw_stops) / frames,
-             static_cast<double>(s.dropped) / frames, reasons.empty() ? "-" : reasons);
+             static_cast<double>(s.dropped) / frames, static_cast<double>(s.resumed) / frames,
+             static_cast<double>(s.pieces_dropped) / frames,
+             static_cast<double>(s.broken_by_pass) / frames,
+             static_cast<double>(s.broken_by_memory) / frames,
+             static_cast<double>(s.broken_by_images) / frames, reasons.empty() ? "-" : reasons);
     worker_stats = {.log_frame = frame};
 }
 
@@ -5332,7 +5443,7 @@ bool Rasterizer::WorkerBindBuffer(DrawWorker& w, const Shader::Info& stage,
                                   const Shader::BufferResource& desc, u32 write_index,
                                   u32 unified_binding, u32 buffer_binding) {
     if (w.buffer_infos.size() == w.buffer_infos.capacity()) {
-        WORKER_STOP(StopRoom);
+        WORKER_STOP(StopRoomBufferInfos);
     }
     const u64 alignment = instance.StorageMinAlignment();
     // Into the part's share of the stream buffer.
@@ -5351,7 +5462,7 @@ bool Rasterizer::WorkerBindBuffer(DrawWorker& w, const Shader::Info& stage,
             const u32 ubo_size = static_cast<u32>(stage.FlatBuf().size() * sizeof(u32));
             const auto offset = put(stage.FlatBuf().data(), ubo_size);
             if (!offset) {
-                WORKER_STOP(StopRoom);
+                WORKER_STOP(StopRoomStream);
             }
             w.buffer_infos.emplace_back(buffer_cache.GetStreamBuffer().Handle(), *offset,
                                         ubo_size);
@@ -5369,7 +5480,7 @@ bool Rasterizer::WorkerBindBuffer(DrawWorker& w, const Shader::Info& stage,
                 }
                 const auto offset = put(planes.data(), static_cast<u32>(sizeof(planes)));
                 if (!offset) {
-                    WORKER_STOP(StopRoom);
+                    WORKER_STOP(StopRoomStream);
                 }
                 w.buffer_infos.emplace_back(buffer_cache.GetStreamBuffer().Handle(), *offset,
                                             static_cast<u32>(sizeof(planes)));
@@ -5479,7 +5590,7 @@ bool Rasterizer::WorkerResolveTextures(DrawWorker& w, const Shader::Info& stage,
     }
     if (w.image_infos.size() + resolved.size() + stage.samplers.size() >
         w.image_infos.capacity()) {
-        WORKER_STOP(StopRoom);
+        WORKER_STOP(StopRoomImageInfos);
     }
     for (const auto& [image_id, info] : resolved) {
         if (image_id) {
@@ -5549,7 +5660,7 @@ bool Rasterizer::WorkerBindTextures(DrawWorker& w, const Shader::Info& stage,
         if (found) {
             if (w.image_infos.size() + found->infos.size() + stage.samplers.size() >
                 w.image_infos.capacity()) {
-                WORKER_STOP(StopRoom);
+                WORKER_STOP(StopRoomImageInfos);
             }
             for (size_t i = 0; i < found->ids.size(); ++i) {
                 if (const auto image_id = found->ids[i]) {
@@ -5562,7 +5673,7 @@ bool Rasterizer::WorkerBindTextures(DrawWorker& w, const Shader::Info& stage,
             return false;
         }
     } else if (w.image_infos.size() + stage.samplers.size() > w.image_infos.capacity()) {
-        WORKER_STOP(StopRoom);
+        WORKER_STOP(StopRoomImageInfos);
     }
     u32 image_info_idx = first_image_idx;
     for (const u32 array_size : array_sizes) {

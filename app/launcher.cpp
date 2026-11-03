@@ -637,6 +637,17 @@ std::vector<Page> MakePages(int refresh) {
               {"off", "on", "boost"},
               {"Off", "On", "On + Boost"},
               "on"},
+             {"Advanced", "fsr3", "AMD FSR 3",
+              "Upscaling and anti-aliasing on any graphics card, in DLSS's place: Native draws "
+              "every pixel, Quality two thirds per side, Balanced 58%, Performance half.",
+              Kind::Choice,
+              {"off", "native", "quality", "balanced", "performance"},
+              {"Off", "Native", "Quality", "Balanced", "Performance"},
+              "off"},
+             {"Advanced", "fsr3_fg", "FSR frame generation",
+              "FSR 3 makes a frame between each two of the game's: about twice the frames shown, "
+              "on any graphics card. Best from 50 fps up.",
+              Kind::Bool, {}, {}, "false"},
              {"Graphics", "render_resolution", "Render resolution",
               "Share of 1080p the game draws without DLSS. Lower: much faster on slower "
               "graphics cards, softer picture (FSR sharpens it back).",
@@ -979,7 +990,23 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
         }
         return v;
     };
-    const auto dlss_running = [&] { return dlss_usable && dlss_mode() != "false"; };
+    // FSR 3 (app_settings.cpp fsr3) takes DLSS's place when on: any GPU, AMD's DLL by the exe.
+    const bool fsr3_files = HasFile(dlss_dir.parent_path(), "amd_fidelityfx_vk.dll");
+    const auto fsr3_mode = [&]() -> std::string {
+        const Option* o = find_option("fsr3");
+        std::string v = Lower(o ? get(*o) : std::string{"off"});
+        if (v == "true" || v == "1" || v == "on") {
+            v = "native";
+        } else if (v == "false" || v == "0") {
+            v = "off";
+        }
+        return v;
+    };
+    const auto fsr3_running = [&] { return fsr3_files && fsr3_mode() != "off"; };
+    const auto dlss_running = [&] {
+        return dlss_usable && dlss_mode() != "false" && !fsr3_running();
+    };
+    const auto upscaler_running = [&] { return dlss_running() || fsr3_running(); };
     // A quality preset writes the settings it stands for, so the rows below show them; changing
     // one of those by hand makes the preset custom. FSR isn't turned on under DLSS, which
     // upscales by itself.
@@ -993,7 +1020,7 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
                 ini.Set(o->section, o->key, value, o->help);
             }
         }
-        if (preset.fsr && !dlss_running()) {
+        if (preset.fsr && !upscaler_running()) {
             for (const char* key : {"fsr", "sharpening"}) {
                 if (const Option* o = find_option(key)) {
                     ini.Set(o->section, o->key, "true", o->help);
@@ -1027,11 +1054,18 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
     // Rows that don't apply on this PC are left out of the page.
     const auto row_shown = [&](const Option& o) {
         const std::string_view key{o.key};
-        if (key == "render_resolution") {
-            return !dlss_running();
+        if (key == "render_resolution" || key == "fsr" || key == "sharpening") {
+            return !upscaler_running();
         }
-        if (key == "fsr" || key == "sharpening") {
-            return !dlss_running();
+        // FSR 3 on hides DLSS's rows, which it stands in for.
+        if (key == "dlss") {
+            return !fsr3_running();
+        }
+        if (key == "fsr3") {
+            return fsr3_files;
+        }
+        if (key == "fsr3_fg") {
+            return fsr3_running();
         }
         if (key == "dlss_fg") {
             return fg_max > 0 && dlss_running();
@@ -1260,7 +1294,9 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
                     if (std::string_view{option.key} != key) {
                         continue;
                     }
-                    const auto v = std::string_view{key} == "dlss" ? dlss_mode() : Lower(get(option));
+                    const auto v = std::string_view{key} == "dlss"   ? dlss_mode()
+                                   : std::string_view{key} == "fsr3" ? fsr3_mode()
+                                                                     : Lower(get(option));
                     for (size_t i = 0; i < option.values.size(); ++i) {
                         if (Lower(option.values[i]) == v) {
                             return option.names[i];
@@ -1272,10 +1308,18 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
             };
             ImGui::Dummy({0, 4.0f * s});
             // Cards: what this PC runs, at a glance.
-            const std::string fg_value =
+            std::string fg_value =
                 fg_max == 0 ? std::string{"Not on this GPU"} : value_name(1, "dlss_fg");
+            std::string fg_sub =
+                fg_max ? fmt::format("Up to {}x", fg_max) : std::string{"RTX 40 / 50"};
             std::string upscaling;
-            if (dlss_usable) {
+            std::string upscaling_sub = dlss_usable ? "NVIDIA DLSS" : "Render resolution";
+            if (fsr3_running()) {
+                upscaling = "FSR 3 " + value_name(1, "fsr3");
+                upscaling_sub = "AMD FSR 3";
+                fg_value = value_name(1, "fsr3_fg") == "On" ? "2x" : "Off";
+                fg_sub = "AMD FSR 3";
+            } else if (dlss_usable) {
                 upscaling = dlss_mode() == "false" ? "Off" : "DLSS " + value_name(1, "dlss");
             } else {
                 const Option* rr = find_option("render_resolution");
@@ -1291,9 +1335,8 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
             };
             const std::array<Card, 4> cards{{
                 {"GRAPHICS CARD", gpu_short, vram},
-                {"UPSCALING", upscaling, dlss_usable ? "NVIDIA DLSS" : "Render resolution"},
-                {"FRAME GEN", fg_value,
-                 fg_max ? fmt::format("Up to {}x", fg_max) : std::string{"RTX 40 / 50"}},
+                {"UPSCALING", upscaling, upscaling_sub},
+                {"FRAME GEN", fg_value, fg_sub},
                 {"DISPLAY", value_name(0, "display_mode"),
                  "Cap " + value_name(0, "fps_limit")},
             }};
@@ -1444,7 +1487,9 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
                 ImGui::SetCursorPos({split, row_y + 16.0f * s});
                 ImGui::BeginGroup();
                 ImGui::PushFont(fonts.bold, 14.0f * s);
-                const std::string current = key == "dlss" ? dlss_mode() : get(option);
+                const std::string current = key == "dlss"   ? dlss_mode()
+                                            : key == "fsr3" ? fsr3_mode()
+                                                            : get(option);
                 switch (option.kind) {
                 case Kind::Choice: {
                     int index = -1;

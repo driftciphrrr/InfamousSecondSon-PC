@@ -16,6 +16,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <filesystem>
+#include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_video.h>
 #include <fmt/format.h>
@@ -38,6 +40,7 @@
 #include "render/game_menu.h"
 #include "render/menu_probe.h"
 #include "render/vulkan/vk_dlss.h"
+#include "render/vulkan/vk_fsr3.h"
 #include "render/vulkan/vk_presenter.h"
 
 extern std::unique_ptr<Render::Vk::Presenter> presenter;
@@ -62,7 +65,7 @@ std::atomic<bool> g_prompt_hovered{false};
 
 /// The page's categories, as tabs.
 enum Tab : int { TabDisplay, TabGraphics, TabDlss, TabControls, TabCount };
-constexpr std::array<const char*, TabCount> TabNames{"DISPLAY", "GRAPHICS", "NVIDIA DLSS",
+constexpr std::array<const char*, TabCount> TabNames{"DISPLAY", "GRAPHICS", "DLSS / FSR",
                                                      "CONTROLS"};
 
 /// One line of the page: a setting with its choices as written to settings.ini and as shown.
@@ -182,6 +185,17 @@ bool DlssRunning() {
     return Render::Vk::Dlss::Enabled() && Render::Vk::Dlss::g_ready.load(std::memory_order_relaxed);
 }
 
+/// AMD's FSR 3 DLL is next to the exe (render/vulkan/vk_fsr3.h).
+bool Fsr3Files() {
+    static const bool present = [] {
+        const char* dir = SDL_GetBasePath(); // The exe's folder.
+        std::error_code ec;
+        return dir && std::filesystem::is_regular_file(
+                          std::filesystem::u8path(dir) / "amd_fidelityfx_vk.dll", ec);
+    }();
+    return present;
+}
+
 /// No RTX card: the app turned DLSS off at start (app_settings.cpp).
 bool DlssUnsupported() {
     const char* v = std::getenv("INFAMOUS_DLSS_UNSUPPORTED");
@@ -286,6 +300,28 @@ void BuildRows() {
         };
         g_rows.insert(g_rows.end(), dlss_rows.begin(), dlss_rows.end());
     }
+    if (Render::Vk::Fsr3::Wanted()) {
+        // FSR 3 runs in DLSS's place: NVIDIA's own rows don't apply (sharpness and jitter do).
+        std::erase_if(g_rows, [](const Row& r) {
+            const std::string_view key{r.key};
+            return key == "dlss_on" || key == "dlss" || key == "dlss_preset" ||
+                   key == "dlss_fg" || key == "reflex";
+        });
+    }
+    if (Fsr3Files()) {
+        // Both picked at start (the Vulkan instance and swapchain are made for them).
+        g_rows.push_back({TabDlss, "Advanced", "fsr3", "AMD FSR 3",
+                          "AMD's upscaling and anti-aliasing, on any graphics card, in DLSS's "
+                          "place. Native renders the whole screen; Quality 67%, Balanced 58%, "
+                          "Performance 50% per side. Applies the next time the game starts.",
+                          {"off", "native", "quality", "balanced", "performance"},
+                          {"Off", "Native", "Quality", "Balanced", "Performance"}, false});
+        g_rows.push_back({TabDlss, "Advanced", "fsr3_fg", "FSR Frame Generation",
+                          "With AMD FSR 3 on: a generated frame between each two of the game's, "
+                          "about twice the frames shown. Best from 50 fps up. Applies the next "
+                          "time the game starts.",
+                          {"false", "true"}, {"Off", "On"}, false});
+    }
     g_rows.push_back({TabControls, "Advanced", "mouse_aim", "Mouse Aim",
                       "1:1 mouse aiming straight into the camera, past the stick's curve, "
                       "acceleration and aim assist.",
@@ -331,6 +367,14 @@ void BuildRows() {
         {"reflection_detail", lower(get("reflection_detail", "full"))},
         {"texture_detail", lower(get("texture_detail", "full"))},
         {"mouse_aim", lower(get("mouse_aim", "true"))},
+        {"fsr3", [&] {
+             const std::string mode = lower(get("fsr3", "off"));
+             return mode == "true" || mode == "on" ? std::string{"native"}
+                    : mode == "false" || mode == "0" ? std::string{"off"}
+                                                     : mode;
+         }()},
+        {"fsr3_fg", bool_text(lower(get("fsr3_fg", "off")) == "on" ||
+                              lower(get("fsr3_fg", "off")) == "true")},
     };
     for (auto& row : g_rows) {
         if (row.values.empty()) {
@@ -748,10 +792,10 @@ void DrawPage(const ImGuiViewport* viewport) {
         restart_pending |= !row.values.empty() && !row.live && row.index != row.loaded;
     }
     if (rows.empty()) {
-        // Only the DLSS tab can be empty: no RTX card.
-        const char* lines[] = {"NVIDIA DLSS needs a GeForce RTX graphics card.",
-                               "This PC renders with Render Resolution and AMD FSR instead",
-                               "(Graphics tab)."};
+        // Only the DLSS / FSR tab can be empty: no RTX card and no FSR 3 DLL.
+        const char* lines[] = {"NVIDIA DLSS needs a GeForce RTX graphics card, and AMD FSR 3",
+                               "amd_fidelityfx_vk.dll next to the game. This PC renders with",
+                               "Render Resolution and AMD FSR 1 instead (Graphics tab)."};
         float y = 300.0f;
         for (const char* line : lines) {
             list->AddText(font, 26.0f * s, f(160, y + slide), C(White, 0.85f), line);

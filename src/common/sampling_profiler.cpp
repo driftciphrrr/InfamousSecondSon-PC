@@ -33,7 +33,7 @@ namespace {
 
 constexpr auto SampleInterval = std::chrono::milliseconds{4};
 constexpr auto ReportInterval = std::chrono::seconds{30};
-/// Light mode, on unless INFAMOUS_SAMPLER=0 (=1 for the full one): only the draw, recording and
+/// Off unless INFAMOUS_SAMPLER=2 (light) or 1 (full): only the draw, recording and
 /// GPU command threads and the game's main thread (its first 8 minutes), the ones that set the
 /// frame rate, every 20 ms (~150 samples a second in
 /// all), reported each minute with function names from the PDB next to the exe. Every play
@@ -46,9 +46,9 @@ Mode SamplerMode() {
     static const Mode mode = [] {
         const char* env = std::getenv("INFAMOUS_SAMPLER");
         if (!env) {
-            return Mode::Light;
+            return Mode::Off;
         }
-        return env[0] == '1' ? Mode::Full : env[0] == '0' ? Mode::Off : Mode::Light;
+        return env[0] == '1' ? Mode::Full : env[0] == '2' ? Mode::Light : Mode::Off;
     }();
     return mode;
 }

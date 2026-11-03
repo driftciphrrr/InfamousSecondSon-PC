@@ -333,6 +333,22 @@ VkResult VKAPI_CALL CreateSwapchain(VkDevice device, const VkSwapchainCreateInfo
     }
     g_ffx_swapchain = made;
     g_swapchain_format = info->imageFormat;
+    // FFX's presenter thread spun for its pacing and fences: 60-66% of a core on a 4-core laptop
+    // (11-03 log), taken from the draw threads that set the frame rate. Sleep then spin briefly,
+    // and wait on fences.
+    FfxApiSwapchainFramePacingTuning tuning{};
+    tuning.safetyMarginInMs = 0.1f;
+    tuning.varianceFactor = 0.1f;
+    tuning.allowHybridSpin = true;
+    tuning.hybridSpinTime = 2;
+    tuning.allowWaitForSingleObjectOnFence = true;
+    ffxConfigureDescFrameGenerationSwapChainKeyValueVK pacing{};
+    pacing.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_VK;
+    pacing.key = FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING;
+    pacing.ptr = &tuning;
+    if (g_ffx.Configure(&g_swapchain_ctx, &pacing.header) != FFX_API_RETURN_OK) {
+        LOG_WARNING(Render_Vulkan, "FSR 3: frame pacing tuning not taken (presenter spins)");
+    }
     *swapchain = made;
     LOG_INFO(Render_Vulkan, "FSR 3: frame generation swapchain {}x{}", info->imageExtent.width,
              info->imageExtent.height);

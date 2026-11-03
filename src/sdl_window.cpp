@@ -903,8 +903,11 @@ void WindowSDL::WaitEvent() {
 }
 
 void WindowSDL::InitTimers() {
+    // The game reads the latest pad state once a frame (scePadReadState), and input events push
+    // state as they come: 4 pads every 4 ms kept the SDL timer thread at ~10% of a core on a
+    // 4-core laptop (11-03 log). Player one every 8 ms, the unused others every 100 ms.
     for (int i = 0; i < 4; ++i) {
-        SDL_AddTimer(4, &PollController, controllers[i]);
+        SDL_AddTimer(i == 0 ? 8 : 100, &PollController, controllers[i]);
     }
     SDL_AddTimer(33, Input::MousePolling, (void*)controllers[0]);
     Input::StartTestScript(controllers[0]);

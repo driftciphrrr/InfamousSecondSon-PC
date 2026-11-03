@@ -493,8 +493,8 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
           // position_guard = false leaves the character skinning shader's far-off vertices as
           // they are (Shader::PositionGuard; the Betty fire scene hung a GTX 1650 without it).
           std::tuple{"position_guard", "INFAMOUS_POSITION_GUARD", true},
-          // profiler = true samples where the busiest threads spend their time, for the log.
-          std::tuple{"profiler", "INFAMOUS_SAMPLER", false}}) {
+          // debug_profiler = true samples where the busiest threads spend their time, for the log.
+          std::tuple{"debug_profiler", "INFAMOUS_SAMPLER", false}}) {
         bool enabled = default_on;
         if (const auto it = values.find(key);
             it != values.end() && ParseBool(it->second, enabled) && enabled != default_on) {

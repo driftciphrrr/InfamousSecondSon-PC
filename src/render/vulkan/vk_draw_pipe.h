@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -114,9 +115,13 @@ public:
         return reinterpret_cast<u8*>(header + 1);
     }
 
-    /// Stage A: hands the packet from Begin() to stage B.
+    /// Stage A: hands the packet from Begin() to stage B; it may have come out smaller than the
+    /// room asked for, which is given back.
     void Commit(u32 payload_size) {
-        reinterpret_cast<Header*>(ring.get() + head % Capacity)->payload = payload_size;
+        auto* header = reinterpret_cast<Header*>(ring.get() + head % Capacity);
+        pending_size = std::min(pending_size, Align(payload_size + sizeof(Header)));
+        header->size = pending_size;
+        header->payload = payload_size;
         head += pending_size;
         published.store(head, std::memory_order_seq_cst);
         ++packets;

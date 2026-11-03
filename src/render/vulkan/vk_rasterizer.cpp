@@ -162,6 +162,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                !host_markers_enabled;
     if (use_draw_pipe) {
         pipe_regs = std::make_unique<AmdGpu::Regs>(liverpool->regs);
+        pipe_sent = std::make_unique<AmdGpu::Regs>(liverpool->regs);
         pipe_cb_extent = liverpool->last_cb_extent;
         pipe_db_extent = liverpool->last_db_extent;
         pipe_state = {
@@ -1755,8 +1756,30 @@ struct PipePacket {
     u64 nondynamic_serial;
     u64 pipeline_serial;
     u32 last_bump_word;
-    u32 reserved2;
+    /// Bytes of the register blocks (PackedBlock each, then its changed words).
+    u32 blocks_bytes;
 };
+
+/// A written register block in a packet: its words that changed since the last packet (bit i
+/// = word i), which follow it in order.
+struct PackedBlock {
+    u32 block;
+    u32 changed;
+};
+
+/// Applies a packet's register blocks to a copy of the registers.
+inline void ApplyPackedBlocks(const u8* in, u32 num_blocks, u32* reg_words) {
+    for (u32 i = 0; i < num_blocks; ++i) {
+        PackedBlock header;
+        std::memcpy(&header, in, sizeof(header));
+        in += sizeof(header);
+        u32* dst = reg_words + header.block * AmdGpu::RegDirty::BlockWords;
+        for (u32 bits = header.changed; bits != 0; bits &= bits - 1) {
+            std::memcpy(dst + std::countr_zero(bits), in, sizeof(u32));
+            in += sizeof(u32);
+        }
+    }
+}
 
 /// Follows the register blocks for each stage of a pipeline looked up ahead, then its user
 /// data and flattened user data dwords.
@@ -1798,7 +1821,6 @@ void Rasterizer::HandOver(PipeKind kind, bool is_indexed, u32 index_offset,
     const u32 state_bytes = kind == PipeKind::DrawIndirect ? extent_bytes + sizeof(IndirectDraw)
                             : is_draw                      ? extent_bytes
                                                            : sizeof(AmdGpu::ComputeProgram);
-    const u32 ids_bytes = AlignUp4(num_blocks * sizeof(u16));
     // What this thread's lookup left in each stage's info (its own copy of the per-draw
     // fields), for stage B to bind with.
     const auto stages = looked_up ? looked_up->GetStages() : std::span<const Shader::Info* const>{};
@@ -1812,31 +1834,12 @@ void Rasterizer::HandOver(PipeKind kind, bool is_indexed, u32 index_offset,
                            static_cast<u32>(stage->FlatBuf().size() * sizeof(u32));
         }
     }
-    const u32 size =
-        sizeof(PipePacket) + state_bytes + ids_bytes + num_blocks * BlockBytes + stage_bytes;
-    traffic_parts[0] += num_blocks * BlockBytes + ids_bytes;
-    traffic_parts[1] += stage_bytes;
-    traffic_parts[2] += sizeof(PipePacket) + state_bytes;
+    const u32 blocks_room = num_blocks * (sizeof(PackedBlock) + BlockBytes);
+    const u32 size = sizeof(PipePacket) + state_bytes + blocks_room + stage_bytes;
     ++traffic_packets;
 
     u8* out = draw_pipe->Begin(size);
-    const PipePacket packet{
-        .kind = static_cast<u32>(kind),
-        .is_indexed = is_indexed,
-        .index_offset = index_offset,
-        .num_blocks = num_blocks,
-        .queue = liverpool->CurrentQueue(),
-        .front = static_cast<u16>(front),
-        .num_stages = static_cast<u16>(num_stages),
-        .sync_epoch = liverpool->GuestSyncEpoch(),
-        .pipeline = looked_up,
-        .state_serial = dirty.state_serial,
-        .nondynamic_serial = dirty.nondynamic_serial,
-        .pipeline_serial = dirty.pipeline_serial,
-        .last_bump_word = dirty.last_bump_word,
-    };
-    std::memcpy(out, &packet, sizeof(packet));
-    u8* state = out + sizeof(packet);
+    u8* state = out + sizeof(PipePacket);
     if (is_draw) {
         std::memcpy(state, liverpool->last_cb_extent.data(), sizeof(pipe_cb_extent));
         std::memcpy(state + sizeof(pipe_cb_extent), &liverpool->last_db_extent,
@@ -1847,16 +1850,54 @@ void Rasterizer::HandOver(PipeKind kind, bool is_indexed, u32 index_offset,
     } else {
         std::memcpy(state, &liverpool->GetCsRegs(), sizeof(AmdGpu::ComputeProgram));
     }
-    auto* ids = reinterpret_cast<u16*>(state + state_bytes);
-    u8* words = state + state_bytes + ids_bytes;
-    u32 index = 0;
+    // Each written block's words that differ from what stage B's copy holds; a block written
+    // with the same values is left out. Most draws change a few words of ~6 blocks (shader
+    // user data, counts), and whole blocks were 3-4 MB a frame to copy, twice.
+    u8* blocks_out = state + state_bytes;
+    u32 packed_blocks = 0;
     dirty.Take([&](u32 block) {
-        ids[index] = static_cast<u16>(block);
-        std::memcpy(words + index * BlockBytes,
-                    regs.reg_array.data() + block * AmdGpu::RegDirty::BlockWords, BlockBytes);
-        ++index;
+        const u32* now = regs.reg_array.data() + block * AmdGpu::RegDirty::BlockWords;
+        u32* sent = pipe_sent->reg_array.data() + block * AmdGpu::RegDirty::BlockWords;
+        u32 changed = 0;
+        for (u32 w = 0; w < AmdGpu::RegDirty::BlockWords; ++w) {
+            changed |= static_cast<u32>(now[w] != sent[w]) << w;
+        }
+        if (changed == 0) {
+            return;
+        }
+        const PackedBlock header{.block = block, .changed = changed};
+        std::memcpy(blocks_out, &header, sizeof(header));
+        blocks_out += sizeof(header);
+        for (u32 bits = changed; bits != 0; bits &= bits - 1) {
+            const u32 w = static_cast<u32>(std::countr_zero(bits));
+            std::memcpy(blocks_out, now + w, sizeof(u32));
+            blocks_out += sizeof(u32);
+            sent[w] = now[w];
+        }
+        ++packed_blocks;
     });
-    u8* record_out = words + num_blocks * BlockBytes;
+    const u32 blocks_bytes = static_cast<u32>(blocks_out - (state + state_bytes));
+    traffic_parts[0] += blocks_bytes;
+    traffic_parts[1] += stage_bytes;
+    traffic_parts[2] += sizeof(PipePacket) + state_bytes;
+    const PipePacket packet{
+        .kind = static_cast<u32>(kind),
+        .is_indexed = is_indexed,
+        .index_offset = index_offset,
+        .num_blocks = packed_blocks,
+        .queue = liverpool->CurrentQueue(),
+        .front = static_cast<u16>(front),
+        .num_stages = static_cast<u16>(num_stages),
+        .sync_epoch = liverpool->GuestSyncEpoch(),
+        .pipeline = looked_up,
+        .state_serial = dirty.state_serial,
+        .nondynamic_serial = dirty.nondynamic_serial,
+        .pipeline_serial = dirty.pipeline_serial,
+        .last_bump_word = dirty.last_bump_word,
+        .blocks_bytes = blocks_bytes,
+    };
+    std::memcpy(out, &packet, sizeof(packet));
+    u8* record_out = blocks_out;
     for (u32 i = 0; i < stages.size(); ++i) {
         const auto* stage = stages[i];
         if (!stage) {
@@ -1877,7 +1918,7 @@ void Rasterizer::HandOver(PipeKind kind, bool is_indexed, u32 index_offset,
         std::memcpy(record_out, flat.data(), flat.size() * sizeof(u32));
         record_out += flat.size() * sizeof(u32);
     }
-    draw_pipe->Commit(size);
+    draw_pipe->Commit(static_cast<u32>(record_out - out));
 }
 
 bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u32 extra) {
@@ -1955,13 +1996,9 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
         std::memcpy(&rasterizer->pipe_cs_regs, state, sizeof(AmdGpu::ComputeProgram));
         state_bytes = sizeof(AmdGpu::ComputeProgram);
     }
-    const auto* ids = reinterpret_cast<const u16*>(state + state_bytes);
-    const u8* words = state + state_bytes + AlignUp4(packet.num_blocks * sizeof(u16));
+    const u8* words = state + state_bytes;
     auto& regs = *rasterizer->pipe_regs;
-    for (u32 i = 0; i < packet.num_blocks; ++i) {
-        std::memcpy(regs.reg_array.data() + ids[i] * AmdGpu::RegDirty::BlockWords,
-                    words + i * BlockBytes, BlockBytes);
-    }
+    ApplyPackedBlocks(words, packet.num_blocks, regs.reg_array.data());
 
     // A pipeline looked up ahead: its stages' info gets the per-draw fields stage A's lookup
     // set, in this thread's copy of them.
@@ -1970,7 +2007,7 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
     rasterizer->front_compute = nullptr;
     if (packet.pipeline) {
         const auto stages = packet.pipeline->GetStages();
-        const u8* record_in = words + packet.num_blocks * BlockBytes;
+        const u8* record_in = words + packet.blocks_bytes;
         for (u32 i = 0; i < packet.num_stages; ++i) {
             FrontStageRecord record;
             std::memcpy(&record, record_in, sizeof(record));
@@ -4863,12 +4900,7 @@ void Rasterizer::ApplyPacketState(const u8* data, AmdGpu::Regs& regs,
     } else {
         return;
     }
-    const auto* ids = reinterpret_cast<const u16*>(state + state_bytes);
-    const u8* words = state + state_bytes + AlignUp4(packet.num_blocks * sizeof(u16));
-    for (u32 i = 0; i < packet.num_blocks; ++i) {
-        std::memcpy(regs.reg_array.data() + ids[i] * AmdGpu::RegDirty::BlockWords,
-                    words + i * BlockBytes, BlockBytes);
-    }
+    ApplyPackedBlocks(state + state_bytes, packet.num_blocks, regs.reg_array.data());
 }
 
 void Rasterizer::RunWorkerPart(DrawWorker& w) {
@@ -5325,8 +5357,7 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
     // in this thread's copy of them, as RunPipePacket does.
     {
         const u8* state = data + sizeof(packet) + sizeof(w.cb_extent) + sizeof(w.db_extent);
-        const u8* record_in =
-            state + AlignUp4(packet.num_blocks * sizeof(u16)) + packet.num_blocks * BlockBytes;
+        const u8* record_in = state + packet.blocks_bytes;
         const auto stages = pipeline->GetStages();
         for (u32 i = 0; i < packet.num_stages; ++i) {
             FrontStageRecord record;

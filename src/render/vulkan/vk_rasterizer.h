@@ -731,6 +731,9 @@ private:
     /// The draw recording thread's copy of what a draw or dispatch reads, and the view of it
     /// that thread installs (AmdGpu::Liverpool::draw_state).
     std::unique_ptr<AmdGpu::Regs> pipe_regs;
+    /// Stage A: the registers as its packets left stage B's copy, so a packet carries only the
+    /// words of a written block that changed (pipe_regs comes out the same).
+    std::unique_ptr<AmdGpu::Regs> pipe_sent;
     AmdGpu::ComputeProgram pipe_cs_regs{};
     /// UpdateDynamicState: register state serial its values were worked out at, and counts.
     mutable u64 dynamic_state_memo_serial{};

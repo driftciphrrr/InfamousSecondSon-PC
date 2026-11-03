@@ -980,11 +980,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                     }
                     if (copy) {
                         Common::Perf::Count(Common::Perf::Counter::SmallBuffersRewritten);
-                        const auto [data, offset] =
-                            stream_buffer.Map(size, instance.UniformMinAlignment());
-                        memory->CopySparseMemory(device_addr, data, size);
-                        stream_buffer.Commit();
-                        return {&stream_buffer, offset};
+                        return CopyToStream(device_addr, size);
                     }
                     // Memory a draw of this command buffer read already can only be uploaded in
                     // order, which ends the render pass: in high city views ~400 times a frame,
@@ -994,11 +990,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                         runtime.WouldUploadInOrder(arena, offset, size) &&
                         TakeInOrderStreamBytes(size)) {
                         Common::Perf::Count(Common::Perf::Counter::SmallBuffersStreamed);
-                        const auto [data, stream_offset] =
-                            stream_buffer.Map(size, instance.UniformMinAlignment());
-                        memory->CopySparseMemory(device_addr, data, size);
-                        stream_buffer.Commit();
-                        return {&stream_buffer, stream_offset};
+                        return CopyToStream(device_addr, size);
                     }
                     Common::Perf::Count(Common::Perf::Counter::SmallBuffersSynced);
                     EnsureResident(arena, first_block, last_block);
@@ -1009,10 +1001,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 return {arena, offset};
             }
         }
-        const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
-        memory->CopySparseMemory(device_addr, data, size);
-        stream_buffer.Commit();
-        return {&stream_buffer, offset};
+        return CopyToStream(device_addr, size);
     }
     // Memory the game writes all of again frame after frame, like the buffers it fills for its
     // draws, is copied for the draw as small buffers are, and left unprotected. Uploading it and
@@ -1032,10 +1021,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         !IsRegionGpuModified(device_addr, size) && plain_memory() &&
         TakeRewriteCopy(device_addr, size)) {
         Common::Perf::Count(Common::Perf::Counter::RewrittenBuffersCopied);
-        const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
-        memory->CopySparseMemory(device_addr, data, size);
-        stream_buffer.Commit();
-        return {&stream_buffer, offset};
+        return CopyToStream(device_addr, size);
     }
     if (!is_written && !is_texel_buffer && is_read_tracked && size != 0 &&
         memory_tracker->IsRegionCpuModified(device_addr, size)) {
@@ -1069,10 +1055,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         runtime.WouldUploadInOrder(arena, arena->Offset(device_addr), size) &&
         TakeInOrderStreamBytes(size)) {
         Common::Perf::Count(Common::Perf::Counter::InOrderUploadsStreamed);
-        const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
-        memory->CopySparseMemory(device_addr, data, size);
-        stream_buffer.Commit();
-        return {&stream_buffer, offset};
+        return CopyToStream(device_addr, size);
     }
     EnsureResident(arena, first_block, last_block);
     if (is_written) {
@@ -1288,6 +1271,43 @@ bool BufferCache::TakeSmallRewriteCopy(VAddr device_addr) {
     }
     entry = {page, frame};
     return true;
+}
+
+// Draws of a command buffer often bind the same small memory (a pass's constants, a mesh's
+// skinning matrices), and each one copied it again: on a 4-core laptop ~6700 copies a frame,
+// and the copies, their maps and flushes were a tenth of the draw thread (11-03 profile). A later
+// draw binds the earlier copy when nothing can have changed the memory for it since: the same
+// command buffer (the copy's region of the stream buffer lives until that one is done), the same
+// hot page epoch (no new submission or wait where the CPU may have written for the GPU, as for
+// hot pages) and no wrap of the stream buffer. GPU-modified memory never comes here.
+// INFAMOUS_STREAM_DEDUPE=1 turns it on: 44% of the copies reused on the bench, but no
+// measurable gain in draw thread time per draw there (11-03), so off.
+static bool StreamDedupeEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("INFAMOUS_STREAM_DEDUPE");
+        return env && env[0] == '1';
+    }();
+    return enabled && AB_TEST_ON("stream_dedupe");
+}
+
+std::pair<const Buffer*, u64> BufferCache::CopyToStream(VAddr device_addr, u32 size) {
+    Common::Perf::Count(Common::Perf::Counter::StreamCopies);
+    const u64 tick = scheduler.CurrentTick();
+    const u64 epoch = hot_page_epoch.load(std::memory_order_relaxed);
+    auto& entry = stream_copies[((device_addr >> 4) ^ (u64{size} << 7)) % stream_copies.size()];
+    const bool dedupe = StreamDedupeEnabled();
+    if (dedupe && entry.address == device_addr && entry.size == size && entry.tick == tick &&
+        entry.epoch == epoch && entry.wraps == stream_buffer.Wraps()) {
+        Common::Perf::Count(Common::Perf::Counter::StreamCopiesReused);
+        return {&stream_buffer, entry.offset};
+    }
+    const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
+    memory->CopySparseMemory(device_addr, data, size);
+    stream_buffer.Commit();
+    if (dedupe) {
+        entry = {device_addr, size, tick, epoch, stream_buffer.Wraps(), offset};
+    }
+    return {&stream_buffer, offset};
 }
 
 bool BufferCache::TakeRewriteCopy(VAddr device_addr, u64 size) {

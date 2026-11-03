@@ -49,6 +49,8 @@ enum class Counter : u32 {
     SmallBuffersSynced,      ///< Of those, ones the CPU had modified, uploaded and protected.
     SmallBuffersRewritten,   ///< Ones of rewritten memory copied instead, left unprotected.
     SmallBuffersRewrittenAgain, ///< Of those, ones not the first use of their page in a frame.
+    StreamCopies,            ///< Small buffers copied into the stream buffer for a draw.
+    StreamCopiesReused,      ///< Of those, the same memory bound from its copy made earlier.
 
     SmallBuffersStreamed,    ///< Ones copied instead as an upload would have ended the pass.
     InOrderUploadsStreamed,  ///< Larger read buffers (<= 64 KB) copied for the same reason.

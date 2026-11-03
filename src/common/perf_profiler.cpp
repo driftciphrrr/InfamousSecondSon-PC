@@ -573,7 +573,8 @@ void OnFlip() {
                  "unprotecting ({:.2f} MB); small buffers of CPU-modified memory: {:.0f} "
                  "uploaded and protected, {:.0f} copied as rewritten ({:.0f} of them not the "
                  "first use of their page in the frame), {:.0f} copied as an "
-                 "upload would have ended the render pass (and {:.0f} larger ones)",
+                 "upload would have ended the render pass (and {:.0f} larger ones); {:.0f} stream "
+                 "copies, {:.0f} reused",
                  per_frame(Counter::GpuProtectWrite),
                  per_frame(Counter::GpuProtectWriteBytes) / 1048576.0,
                  per_frame(Counter::GpuProtectRead),
@@ -584,7 +585,8 @@ void OnFlip() {
                  per_frame(Counter::SmallBuffersRewrittenAgain),
 
                  per_frame(Counter::SmallBuffersStreamed),
-                 per_frame(Counter::InOrderUploadsStreamed));
+                 per_frame(Counter::InOrderUploadsStreamed),
+                 per_frame(Counter::StreamCopies), per_frame(Counter::StreamCopiesReused));
         {
             const double ended = per_frame(Counter::PassEndsTargets) +
                                  per_frame(Counter::PassEndsBufferBarrier) +

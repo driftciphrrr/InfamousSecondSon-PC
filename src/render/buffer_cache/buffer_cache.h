@@ -396,6 +396,21 @@ private:
     };
     /// Pages of small buffers copied for a draw as rewritten memory, and in which frame.
     std::array<SmallRewriteCopy, 4096> small_rewrite_copies{};
+
+    struct StreamCopy {
+        VAddr address{};
+        u32 size{};
+        u64 tick{};
+        u64 epoch{};
+        u64 wraps{};
+        u64 offset{};
+    };
+    /// Small buffers copied into the stream buffer, for later draws of the same command buffer
+    /// that bind the same memory (CopyToStream).
+    std::array<StreamCopy, 4096> stream_copies{};
+    /// Copies size bytes at device_addr into the stream buffer for a draw, or returns the copy
+    /// a draw of the same command buffer made of it since the CPU last wrote for the GPU.
+    std::pair<const Buffer*, u64> CopyToStream(VAddr device_addr, u32 size);
     u64 rewrite_copy_frame{};
     u64 in_order_stream_frame{};
     u64 in_order_stream_bytes{};

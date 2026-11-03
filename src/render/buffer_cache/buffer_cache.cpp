@@ -105,6 +105,15 @@ static bool WorkerUploadCopyEnabled() {
     return enabled;
 }
 
+/// Workers bind texel buffers no image or metadata lies in (INFAMOUS_WORKER_TEXEL=0: off).
+static bool WorkerTexelEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("INFAMOUS_WORKER_TEXEL");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
 static bool SmallRewriteAlwaysEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("INFAMOUS_SMALL_REWRITE_ALWAYS");
@@ -1154,6 +1163,14 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferWindowForW
     return std::pair{arena, arena->Offset(device_addr)};
 }
 
+bool BufferCache::WorkerTexelPlain(VAddr device_addr, u64 size) {
+    // Stage B would copy an image or metadata that lies there into the buffer first; with
+    // neither, a texel buffer is plain memory. Only looked up: images are made and dropped by
+    // stage B, which is in its own part meanwhile.
+    return WorkerTexelEnabled() && !texture_cache.IsMeta(device_addr) &&
+           !texture_cache.HasImageStartingAt(device_addr, size);
+}
+
 std::optional<std::pair<const Buffer*, u64>> BufferCache::DeferBufferForWorker(
     VAddr device_addr, u64 size) const {
     if (size == 0) {
@@ -1256,7 +1273,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferForWorker(
         }
         return stream_copy();
     }
-    if (is_texel_buffer) {
+    if (is_texel_buffer && !WorkerTexelPlain(device_addr, size)) {
         // An image it aliases may have to be copied in first.
         return std::nullopt;
     }

@@ -157,6 +157,9 @@ public:
     [[nodiscard]] std::optional<std::pair<const Buffer*, u64>> ObtainBufferWindowForWorker(
         VAddr device_addr, u64 size, std::span<const std::pair<u64, u64>> windows,
         std::vector<std::pair<VAddr, u64>>* defer = nullptr);
+    /// Draw workers: whether a texel buffer there is plain memory (no image or metadata that
+    /// stage B would copy into it first), so a worker may bind it as any other buffer.
+    [[nodiscard]] bool WorkerTexelPlain(VAddr device_addr, u64 size);
     /// Draw workers: the arena binding of memory that needs an upload (or to be made resident)
     /// first, which stage B makes before the part is replayed (SyncForWorker); nullopt if
     /// there's no arena there yet or the upload would have to be recorded in order.

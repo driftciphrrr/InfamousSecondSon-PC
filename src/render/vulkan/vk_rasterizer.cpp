@@ -4740,12 +4740,17 @@ constexpr u64 WorkerStreamBytes = 4ULL << 20;
 enum WorkerStop : u32 {
     StopRecord,
     StopNotDrawable,
-    StopState,
+    StopDepthBits,
+    StopDepthAlways,
     StopGeneration,
     StopDma,
     StopSpecialBuffer,
     StopWrittenBuffer,
     StopHugeBuffer,
+    StopUploadTexel,
+    StopUploadInOrderSmall,
+    StopUploadInOrderBig,
+    StopUploadHugeWindow,
     StopBufferUpload,
     StopBufferHazard,
     StopTextureMemo,
@@ -4761,8 +4766,10 @@ enum WorkerStop : u32 {
     NumWorkerStops,
 };
 constexpr std::array<std::string_view, NumWorkerStops> WorkerStopNames = {
-    "bad record",       "not drawn by pipeline", "state",         "memory written",
+    "bad record",       "not drawn by pipeline", "depth enables", "depth always",
+    "memory written",
     "DMA",              "special buffer",        "written buffer", "huge buffer",
+    "upload texel",     "upload in order <=64K", "upload in order >64K", "upload huge window",
     "buffer upload",    "buffer barrier",        "texture set",   "texture lookup",
     "new sampler",
     "vertex buffer",    "index buffer",          "signature size", "no room",
@@ -5359,10 +5366,27 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
         Common::Perf::Count(Common::Perf::Counter::ReflectionDrawsCulled);
         return true;
     }
-    if (((std::bit_cast<u32>(regs.depth_control) ^ stretch.depth_control) & 0x7) != 0 ||
-        // Clears of shadow cascades and other targets: stage B keeps count of those.
-        regs.depth_control.depth_func == AmdGpu::CompareFunc::Always) {
-        WORKER_STOP(StopState);
+    if (const u32 bits = std::bit_cast<u32>(regs.depth_control) & 0x7,
+        stretch_bits = stretch.depth_control & 0x7;
+        bits != stretch_bits) {
+        // Fewer of the stencil, depth and depth write enables than the run's first draw: the
+        // run's depth target and its layout serve it as they are (only dynamic state differs),
+        // as long as it still has that target and clears nothing. More enables may need
+        // another layout or target: stage B's.
+        const auto has_target = [&](u32 b) {
+            return ((b & 2) && regs.depth_buffer.DepthValid()) ||
+                   ((b & 1) && regs.depth_buffer.StencilValid());
+        };
+        if (!depth_subset || (bits & ~stretch_bits) != 0 ||
+            has_target(bits) != has_target(stretch_bits) ||
+            regs.depth_render_control.depth_clear_enable ||
+            regs.depth_render_control.stencil_clear_enable) {
+            WORKER_STOP(StopDepthBits);
+        }
+    }
+    // Clears of shadow cascades and other targets: stage B keeps count of those.
+    if (regs.depth_control.depth_func == AmdGpu::CompareFunc::Always) {
+        WORKER_STOP(StopDepthAlways);
     }
     if (Render::cpu_modified_generation.load(std::memory_order_acquire) !=
             stretch.cpu_generation ||
@@ -5604,7 +5628,7 @@ bool Rasterizer::WorkerBindBuffer(DrawWorker& w, const Shader::Info& stage,
                     vsharp.base_address, size, windows, worker_syncs ? &w.syncs : nullptr);
                 if (!obtained) {
                     w.syncs.resize(syncs_before);
-                    WORKER_STOP(StopBufferUpload);
+                    WORKER_STOP(StopUploadHugeWindow);
                 }
                 const auto [buffer, offset] = *obtained;
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
@@ -5622,7 +5646,9 @@ bool Rasterizer::WorkerBindBuffer(DrawWorker& w, const Shader::Info& stage,
             } else {
             auto obtained = buffer_cache.ObtainBufferForWorker(
                 vsharp.base_address, static_cast<u32>(size), desc.is_formatted, w.stream);
-            if (!obtained && worker_syncs && !desc.is_formatted) {
+            if (!obtained && worker_syncs &&
+                (!desc.is_formatted ||
+                 buffer_cache.WorkerTexelPlain(vsharp.base_address, size))) {
                 // Bound in place, made current by stage B before the part is replayed.
                 obtained = buffer_cache.DeferBufferForWorker(vsharp.base_address, size);
                 if (obtained) {
@@ -5630,6 +5656,12 @@ bool Rasterizer::WorkerBindBuffer(DrawWorker& w, const Shader::Info& stage,
                 }
             }
             if (!obtained) {
+                if (desc.is_formatted && !buffer_cache.WorkerTexelPlain(vsharp.base_address, size)) {
+                    WORKER_STOP(StopUploadTexel);
+                }
+                if (buffer_cache.WorkerSyncInOrder(vsharp.base_address, size)) {
+                    WORKER_STOP(size <= 64_KB ? StopUploadInOrderSmall : StopUploadInOrderBig);
+                }
                 WORKER_STOP(StopBufferUpload);
             }
             const auto [buffer, offset] = *obtained;

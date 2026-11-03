@@ -178,6 +178,14 @@ public:
     /// Retrieves image whose address matches provided
     [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
 
+    /// Whether any image starts at the address (one FindImageFromRange could return), only
+    /// looked up.
+    [[nodiscard]] bool HasImageStartingAt(VAddr address, size_t size) {
+        bool found = false;
+        ForEachImageStartingAt(address, size, [&](ImageId, Image&) { found = true; });
+        return found;
+    }
+
     /// The 2D image of one layer and sample starting at the address with this size, if any.
     /// `prefer`: of several there (memory the game reuses for another format), the one it
     /// accepts; else the first.

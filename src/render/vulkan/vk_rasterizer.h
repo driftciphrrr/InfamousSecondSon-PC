@@ -843,6 +843,12 @@ private:
         const char* env = std::getenv("INFAMOUS_WORKER_SYNCS");
         return !(env && env[0] == '0');
     }();
+    /// INFAMOUS_WORKER_DEPTH_SUBSET=0: workers stop at any change of the depth enables, not only
+    /// at more of them than the run's first draw has.
+    const bool depth_subset = [] {
+        const char* env = std::getenv("INFAMOUS_WORKER_DEPTH_SUBSET");
+        return !(env && env[0] == '0');
+    }();
     struct StretchBase {
         const GraphicsPipeline* pipeline{};
         vk::Pipeline handle{};

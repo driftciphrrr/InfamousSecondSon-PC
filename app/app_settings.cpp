@@ -516,13 +516,20 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
                     "while it was enabled");
     }
     // draw_workers = 1 to 3 (with draw_thread and front_lookup) makes runs of similar draws on
-    // that many more threads; 0 (the default) leaves every draw to the draw thread.
-    if (const auto it = values.find("draw_workers"); it != values.end()) {
-        const std::string value = it->second;
+    // that many more threads; 0 leaves every draw to the draw thread. auto (the default): 1 on
+    // 8 hardware threads or fewer, 3 otherwise (RTX 5060 PC +14-18% with 3; on 4 cores 1 gave
+    // +6%, 2 nothing).
+    if (!std::getenv("INFAMOUS_DRAW_WORKERS")) {
+        const auto it = values.find("draw_workers");
+        std::string value = it != values.end() ? Lower(it->second) : "auto";
+        if (value == "auto") {
+            value = std::thread::hardware_concurrency() <= 8 ? "1" : "3";
+        }
         if (value == "1" || value == "2" || value == "3") {
             _putenv_s("INFAMOUS_DRAW_WORKERS", value.c_str());
         } else if (value != "0") {
-            LOG_WARNING(Config, "settings.ini: draw_workers = {} isn't valid (0 to 3), left 0",
+            LOG_WARNING(Config,
+                        "settings.ini: draw_workers = {} isn't valid (auto or 0 to 3), left 0",
                         value);
         }
     }

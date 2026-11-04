@@ -88,6 +88,8 @@ struct Rasterizer::DrawWorker {
     bool have_last{};
     /// Game write faults seen by this part so far (a fault doesn't end the run, see WorkerDraw).
     bool keep_on_faults{};
+    /// Vertex and index buffers CPU-modified since their upload: bound in place, stage B uploads.
+    bool defer_mesh{};
     u64 seen_cpu_generation{};
     u64 seen_memory_epoch{};
     u64 state_serial{};
@@ -4813,7 +4815,7 @@ constexpr u32 MinStretchDraws = 48;
 constexpr u32 MinPartDraws = 16;
 constexpr u32 MaxStretchDraws = 4096;
 /// Each part's share of the stream buffer, for the memory its draws copy.
-constexpr u64 WorkerStreamBytes = 4ULL << 20;
+constexpr u64 WorkerStreamBytes = 1ULL << 20;
 
 /// Why a worker left a draw to stage B.
 enum WorkerStop : u32 {
@@ -4842,6 +4844,7 @@ enum WorkerStop : u32 {
     StopRoomBufferInfos,
     StopRoomStream,
     StopRoomImageInfos,
+    StopIndirectArgs,
     NumWorkerStops,
 };
 constexpr std::array<std::string_view, NumWorkerStops> WorkerStopNames = {
@@ -4852,7 +4855,7 @@ constexpr std::array<std::string_view, NumWorkerStops> WorkerStopNames = {
     "buffer upload",    "buffer barrier",        "texture set",   "texture lookup",
     "new sampler",
     "vertex buffer",    "index buffer",          "signature size", "no room",
-    "no room (buffer infos)", "no room (stream)", "no room (image infos)",
+    "no room (buffer infos)", "no room (stream)", "no room (image infos)", "indirect arguments",
 };
 
 /// In the worker functions: the draw is left to stage B, for this reason.
@@ -4997,6 +5000,7 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
     w.dynamic_state.Invalidate();
     w.have_last = false;
     w.keep_on_faults = AB_TEST_ON("fault_keep_run");
+    w.defer_mesh = AB_TEST_ON("defer_mesh");
     w.seen_cpu_generation = stretch.cpu_generation;
     w.seen_memory_epoch = stretch.memory_epoch;
     w.pipeline = nullptr;
@@ -5073,6 +5077,7 @@ bool Rasterizer::RunRepeatStretch() {
     }
     stretch_packets.clear();
     stretch_sizes.clear();
+    const bool indirect_too = AB_TEST_ON("worker_indirect");
     u64 end_position = position;
     while (stretch_packets.size() < MaxStretchDraws) {
         u64 next = end_position;
@@ -5086,7 +5091,10 @@ bool Rasterizer::RunRepeatStretch() {
         // Draws of the same render state, with any pipeline drawing into the same targets:
         // a part binds anew where the pipeline changes.
         const auto* packet_pipeline = static_cast<const GraphicsPipeline*>(packet.pipeline);
-        if (static_cast<PipeKind>(packet.kind) != PipeKind::Draw || !packet.front ||
+        const auto packet_kind = static_cast<PipeKind>(packet.kind);
+        if ((packet_kind != PipeKind::Draw &&
+             !(indirect_too && packet_kind == PipeKind::DrawIndirect)) ||
+            !packet.front ||
             packet.nondynamic_serial != last.nondynamic_serial || !packet_pipeline ||
             packet_pipeline->IsCompute() ||
             (packet_pipeline != last.pipeline &&
@@ -5474,10 +5482,16 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
     std::memcpy(&packet, data, sizeof(packet));
     ApplyPacketState(data, *w.regs, w.cb_extent, w.db_extent);
     const auto* pipeline = static_cast<const GraphicsPipeline*>(packet.pipeline);
+    const bool is_indirect = static_cast<PipeKind>(packet.kind) == PipeKind::DrawIndirect;
+    IndirectDraw indirect{};
     // The pipeline's stages get this draw's user data, flattened user data and program base,
     // in this thread's copy of them, as RunPipePacket does.
     {
         const u8* state = data + sizeof(packet) + sizeof(w.cb_extent) + sizeof(w.db_extent);
+        if (is_indirect) {
+            std::memcpy(&indirect, state, sizeof(indirect));
+            state += sizeof(indirect);
+        }
         const u8* record_in = state + packet.blocks_bytes;
         const auto stages = pipeline->GetStages();
         for (u32 i = 0; i < packet.num_stages; ++i) {
@@ -5506,7 +5520,8 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
         const auto [vertex_offset, instance_offset] = GetDrawOffsets(
             regs, pipeline->GetStage(Shader::SwStage::Vertex), pipeline->GetFetchShader());
         w.draw = {
-            .valid = true,
+            // What an indirect draw reads isn't known here: no windows of huge bindings for it.
+            .valid = !is_indirect,
             .indexed = is_indexed,
             .index_offset = packet.index_offset,
             .vertex_offset = vertex_offset,
@@ -5524,11 +5539,11 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
             WORKER_STOP(StopNotDrawable);
         }
     }
-    if (regs.num_indices == 0) {
+    if (!is_indirect && regs.num_indices == 0) {
         Common::Perf::Count(Common::Perf::Counter::EmptyDrawsSkipped);
         return true;
     }
-    if (ReflectionCull() != 0 && IsSmallReflectionDraw(regs)) {
+    if (!is_indirect && ReflectionCull() != 0 && IsSmallReflectionDraw(regs)) {
         Common::Perf::Count(Common::Perf::Counter::ReflectionDrawsCulled);
         return true;
     }
@@ -5574,7 +5589,11 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
         w.seen_memory_epoch = epoch_now;
         w.have_last = false;
     }
-    if (ShadowCullLevel() != 0) {
+    // Each binds all it uses: stage B binds an indirect draw in full, too.
+    if (is_indirect) {
+        w.have_last = false;
+    }
+    if (!is_indirect && ShadowCullLevel() != 0) {
         const ShadowCull cull = CheckShadowDraw(regs, pipeline, false);
         if (cull == ShadowCull::Skip) {
             Common::Perf::Count(Common::Perf::Counter::ShadowCascadeDrawsKept);
@@ -5697,6 +5716,36 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
         return false;
     }
 
+    // The arguments, as DrawIndirectNow gets them: a barrier they would need is stage B's.
+    const auto argument_buffer = [&](VAddr address, u32 size) -> std::optional<std::pair<const Render::Buffer*, u64>> {
+        const auto obtained = buffer_cache.ObtainBufferForWorker(address, size, false, w.stream);
+        if (!obtained) {
+            return std::nullopt;
+        }
+        if (obtained->first != &buffer_cache.GetStreamBuffer()) {
+            if (runtime.IsBufferAccessed(obtained->first, obtained->second, size)) {
+                return std::nullopt;
+            }
+            w.accesses.push_back({obtained->first, obtained->second, size, false});
+        }
+        return obtained;
+    };
+    std::optional<std::pair<const Render::Buffer*, u64>> arguments;
+    std::optional<std::pair<const Render::Buffer*, u64>> draw_count;
+    if (is_indirect) {
+        arguments = argument_buffer(indirect.arg_address + indirect.offset,
+                                    indirect.stride * indirect.max_count);
+        if (!arguments) {
+            WORKER_STOP(StopIndirectArgs);
+        }
+        if (indirect.count_address != 0) {
+            draw_count = argument_buffer(indirect.count_address, 4);
+            if (!draw_count) {
+                WORKER_STOP(StopIndirectArgs);
+            }
+        }
+    }
+
     const auto cmdbuf = scheduler.Cmd();
     if (!w.have_last) {
         w.dynamic_state.BindGraphicsPipeline(cmdbuf, pipeline->Handle());
@@ -5707,7 +5756,21 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
     pipeline->BindResources(w.set_writes, w.push_data);
     const auto [vertex_offset, instance_offset] =
         GetDrawOffsets(regs, pipeline->GetStage(Shader::SwStage::Vertex), pipeline->GetFetchShader());
-    if (is_indexed) {
+    if (is_indirect) {
+        const auto [args, args_offset] = *arguments;
+        if (is_indexed && draw_count) {
+            cmdbuf.drawIndexedIndirectCount(args->Handle(), args_offset, draw_count->first->Handle(),
+                                            draw_count->second, indirect.max_count, indirect.stride);
+        } else if (is_indexed) {
+            cmdbuf.drawIndexedIndirect(args->Handle(), args_offset, indirect.max_count,
+                                       indirect.stride);
+        } else if (draw_count) {
+            cmdbuf.drawIndirectCount(args->Handle(), args_offset, draw_count->first->Handle(),
+                                     draw_count->second, indirect.max_count, indirect.stride);
+        } else {
+            cmdbuf.drawIndirect(args->Handle(), args_offset, indirect.max_count, indirect.stride);
+        }
+    } else if (is_indexed) {
         cmdbuf.drawIndexed(regs.num_indices, instances, 0, s32(vertex_offset), instance_offset);
     } else {
         cmdbuf.draw(regs.num_indices, instances, vertex_offset, instance_offset);
@@ -6081,8 +6144,15 @@ bool Rasterizer::WorkerBindVertexBuffers(DrawWorker& w, const GraphicsPipeline* 
         if (size >= HugeBindingBytes) {
             WORKER_STOP(StopVertexBuffer);
         }
-        const auto obtained =
+        auto obtained =
             buffer_cache.ObtainBufferForWorker(range.base, static_cast<u32>(size), false, w.stream);
+        if (!obtained && worker_syncs && w.defer_mesh) {
+            // Bound in place, made current by stage B before the part is replayed.
+            obtained = buffer_cache.DeferBufferForWorker(range.base, size);
+            if (obtained) {
+                w.syncs.emplace_back(range.base, size);
+            }
+        }
         if (!obtained) {
             WORKER_STOP(StopVertexBuffer);
         }
@@ -6145,8 +6215,15 @@ bool Rasterizer::WorkerBindIndexBuffer(DrawWorker& w, u32 index_offset) {
     const VAddr index_address =
         regs.index_base_address.Address<VAddr>() + u64{index_offset} * index_size;
     const u32 index_buffer_size = regs.num_indices * index_size;
-    const auto obtained =
+    auto obtained =
         buffer_cache.ObtainBufferForWorker(index_address, index_buffer_size, false, w.stream);
+    if (!obtained && worker_syncs && w.defer_mesh) {
+        // Bound in place, made current by stage B before the part is replayed.
+        obtained = buffer_cache.DeferBufferForWorker(index_address, index_buffer_size);
+        if (obtained) {
+            w.syncs.emplace_back(index_address, index_buffer_size);
+        }
+    }
     if (!obtained) {
         WORKER_STOP(StopIndexBuffer);
     }

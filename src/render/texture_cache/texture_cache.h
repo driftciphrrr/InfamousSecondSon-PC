@@ -485,11 +485,20 @@ private:
 
     /// Touch the image in the LRU cache.
     void TouchImage(Image& image) {
+        // An id kept somewhere can outlive the image, whose slot stays until the GPU is done with
+        // it. Touching that would put it back in the LRU list, and the garbage collector would
+        // free it a second time.
+        if (False(image.flags & ImageFlagBits::Registered)) {
+            return;
+        }
         image_lru_cache.Touch(image, gc_tick);
     }
 
     /// Removes image from the cache and schedules it for deletion.
     void FreeImage(ImageId image_id) {
+        if (False(slot_images[image_id].flags & ImageFlagBits::Registered)) {
+            return;
+        }
         {
             std::scoped_lock lk{slot_images[image_id].mutex};
             UntrackImage(image_id);

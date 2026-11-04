@@ -347,8 +347,7 @@ void SetKeyHeld(bool held) {
 }
 
 bool InEngineScene() {
-    const Holds holds = ReadHolds();
-    return holds.hands_off > 0 && holds.hide_ui > 0;
+    return ReadHolds().hands_off > 0;
 }
 
 void NoteChoiceInput() {
@@ -367,9 +366,22 @@ void Draw() {
     // through its story text; without the hook: the movie's file open), or a scene in the engine.
     const bool movie_playing = movie_open && (mb == nullptr || playing != 0);
     const Holds holds = ReadHolds();
-    const bool engine_scene = holds.hands_off > 0 && holds.hide_ui > 0 && !movie_playing;
-    if (g_choice_input.exchange(false, std::memory_order_relaxed) || !engine_scene) {
+    // Control held with the UI showing (after a karma choice, say) offers no prompt by itself, as
+    // gameplay does this for moments too, but Tab held skips it.
+    const bool control_held = holds.hands_off > 0 && !movie_playing;
+    const bool engine_scene = control_held && (holds.hide_ui > 0 || held);
+    if (g_choice_input.exchange(false, std::memory_order_relaxed) || !control_held) {
         st.waits_for_player = false;
+    }
+    if (static bool was_held = false; held != was_held) {
+        was_held = held;
+        if (held) {
+            LOG_INFO(Kernel_Fs,
+                     "Skip key down: movie open {}, playing {:#x}, hands-off {}, hide-UI {}, "
+                     "paused {}, waits for player {}, fade {}",
+                     movie_open, playing, holds.hands_off, holds.hide_ui, paused,
+                     st.waits_for_player, static_cast<int>(st.fade_phase));
+        }
     }
     const bool in_cutscene = (movie_playing || (engine_scene && !st.waits_for_player)) && !paused;
 
@@ -462,8 +474,8 @@ void Draw() {
             st.black_for > (st.engine_scene ? EngineBlackAtMost : BlackAtMost)) {
             set_fast(false);
             st.fade_phase = Fade::In;
-            st.waits_for_player = st.engine_scene && st.ended_for <= BlackAfterEnd &&
-                                  holds.hands_off > 0 && holds.hide_ui > 0;
+            st.waits_for_player =
+                st.engine_scene && st.ended_for <= BlackAfterEnd && holds.hands_off > 0;
             LOG_INFO(Kernel_Fs,
                      "Cutscene skip: black for {:.1f} s, {} movie(s) stopped, {} (hands-off {}, "
                      "hide-UI {})",

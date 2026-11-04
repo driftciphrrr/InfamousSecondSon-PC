@@ -27,7 +27,11 @@
 namespace Render {
 
 static constexpr u32 MAX_IMAGES = std::numeric_limits<u16>::max();
-static constexpr u32 MAX_IMAGE_VIEWS = std::numeric_limits<u16>::max();
+// Running out ends the game: 12k images with 5.5 views each came within a streaming burst of 65535
+// after 5 minutes of play. Reserved address space, committed as it fills.
+static constexpr u32 MAX_IMAGE_VIEWS = 1u << 20;
+// The number of views the garbage collector works towards.
+static constexpr u32 TARGET_IMAGE_VIEWS = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_SAMPLERS = std::numeric_limits<u16>::max();
 
 TextureCache::TextureCache(const Render::Vk::Instance& instance_, Render::Vk::Scheduler& scheduler_,
@@ -1122,7 +1126,7 @@ void TextureCache::CollectImagesForSlots() {
     // Images and their views live in slot vectors of fixed size, so their number alone can call
     // for a collection, however little memory they use. Running out of slots ends emulation.
     const double fill = std::max(static_cast<double>(slot_images.Size()) / MAX_IMAGES,
-                                 static_cast<double>(slot_image_views.Size()) / MAX_IMAGE_VIEWS);
+                                 static_cast<double>(slot_image_views.Size()) / TARGET_IMAGE_VIEWS);
     if (fill < 0.25) {
         return;
     }

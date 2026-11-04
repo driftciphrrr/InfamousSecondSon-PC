@@ -1336,10 +1336,28 @@ void TextureCache::DumpRecentImages() {
     std::ofstream list{folder / "list.txt"};
     u32 total = 0;
     u32 count = 0;
+    static std::unordered_set<u64> seen_addresses;
     image_lru_cache.ForEachItemBelow(gc_tick, [&](Image& image) {
-        if (True(image.flags & ImageFlagBits::GpuModified) || image.info.num_samples > 1 ||
-            image.info.props.is_volume || !has_alpha(image.info.pixel_format) ||
-            image.info.size.width > 2048 || image.info.size.height > 2048) {
+        if (image.info.num_samples > 1 || image.info.props.is_volume ||
+            !has_alpha(image.info.pixel_format) || image.info.size.width > 2048 ||
+            image.info.size.height > 2048 || image.usage.render_target ||
+            image.usage.depth_target || image.usage.storage) {
+            return;
+        }
+        if (True(image.flags & ImageFlagBits::GpuModified)) {
+            // The game loads UI pictures with the GPU's copies (the button atlas is one, so the
+            // first version of this listed none). Reading their guest memory here on the draw
+            // recording thread could fault and wait on itself: named by address instead.
+            const u64 address = image.info.guest_address;
+            list << fmt::format("{:016x} {}x{} {} gpu tick {} of {}\n", address,
+                                image.info.size.width, image.info.size.height,
+                                vk::to_string(image.info.pixel_format), image.tick, gc_tick);
+            ++total;
+            if (image.info.size.width <= 1024 && image.info.size.height <= 1024 &&
+                seen_addresses.insert(address).second &&
+                replacer.DumpForTrace(image, address, folder)) {
+                ++count;
+            }
             return;
         }
         const u64 hash = TextureReplacer::Hash(image);

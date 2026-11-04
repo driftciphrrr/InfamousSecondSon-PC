@@ -926,12 +926,27 @@ u64 TextureCache::HashBindingKey(std::span<const u32> key) {
     return hash;
 }
 
+TextureCache::BindingLookup* TextureCache::FindBindingLookup(std::span<const u32> key) {
+    const u64 set = HashBindingKey(key) % (NumBindingLookups / 2);
+    BindingLookup* const entries = &binding_lookups[set * 2];
+    for (u32 way = 0; way < 2; ++way) {
+        BindingLookup& lookup = entries[way];
+        if (lookup.generation != 0 && lookup.key_size == key.size() &&
+            std::equal(key.begin(), key.end(), lookup.key.begin())) {
+            return &lookup;
+        }
+    }
+    return nullptr;
+}
+
+TextureCache::BindingLookup& TextureCache::BindingLookupToReplace(std::span<const u32> key) {
+    const u64 set = HashBindingKey(key) % (NumBindingLookups / 2);
+    BindingLookup* const entries = &binding_lookups[set * 2];
+    return entries[0].generation <= entries[1].generation ? entries[0] : entries[1];
+}
+
 bool TextureCache::UseBindingLookup(BindingLookup& lookup, std::span<const u32> key,
                                     ImageDesc& desc) {
-    if (lookup.generation == 0 || lookup.key_size != key.size() ||
-        !std::equal(key.begin(), key.end(), lookup.key.begin())) {
-        return false;
-    }
     if (lookup.generation != image_generation) {
         // Images were added or removed since, but it holds unless one was over this memory. The
         // image found overlaps it, so its own removal shows here too.

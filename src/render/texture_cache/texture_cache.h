@@ -140,15 +140,15 @@ public:
     template <typename MakeDesc>
     [[nodiscard]] ImageId FindImageCached(std::span<const u32> key, ImageDesc& desc,
                                           MakeDesc&& make_desc) {
-        auto& lookup = binding_lookups[HashBindingKey(key) % binding_lookups.size()];
+        BindingLookup* lookup = FindBindingLookup(key);
         Common::Perf::Count(Common::Perf::Counter::TextureLookups);
-        if (UseBindingLookup(lookup, key, desc)) {
+        if (lookup && UseBindingLookup(*lookup, key, desc)) {
             Common::Perf::Count(Common::Perf::Counter::TextureLookupsHit);
-            return lookup.image_id;
+            return lookup->image_id;
         }
         make_desc(desc);
         const ImageId image_id = FindImage(desc);
-        RememberBindingLookup(lookup, key, desc, image_id);
+        RememberBindingLookup(lookup ? *lookup : BindingLookupToReplace(key), key, desc, image_id);
         return image_id;
     }
 
@@ -156,11 +156,11 @@ public:
     /// still holds as FindImageCached would take it, without marking anything used.
     [[nodiscard]] std::optional<std::pair<ImageId, ImageDesc>> PeekBindingLookup(
         std::span<const u32> key) {
-        const auto& lookup = binding_lookups[HashBindingKey(key) % binding_lookups.size()];
-        if (lookup.generation == 0 || lookup.key_size != key.size() ||
-            !std::equal(key.begin(), key.end(), lookup.key.begin())) {
+        const BindingLookup* const found = FindBindingLookup(key);
+        if (!found) {
             return std::nullopt;
         }
+        const BindingLookup& lookup = *found;
         if (lookup.generation != image_generation) {
             // As UseBindingLookup checks it: no image added or removed over its memory since.
             bool changed = false;
@@ -521,6 +521,14 @@ private:
 
     /// Fills in the descriptor from the lookup and returns true if it is for the key and still
     /// valid.
+    /// The entry holding a key, if any. Two entries per hash: with one, about 1000 keys in use
+    /// had ~60 sharing an entry, each taking it from the other every frame and stopping the
+    /// draw workers there.
+    [[nodiscard]] BindingLookup* FindBindingLookup(std::span<const u32> key);
+
+    /// The entry a key not held goes in: a free one, else the one found valid longest ago.
+    [[nodiscard]] BindingLookup& BindingLookupToReplace(std::span<const u32> key);
+
     bool UseBindingLookup(BindingLookup& lookup, std::span<const u32> key, ImageDesc& desc);
 
     void RememberBindingLookup(BindingLookup& lookup, std::span<const u32> key,

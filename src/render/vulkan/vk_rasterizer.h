@@ -687,6 +687,8 @@ private:
     bool repeat_draw_verify_push{};
     /// Bumped by game thread faults, DMA and mapping changes: memory a draw reads may differ.
     std::atomic<u64> memory_epoch{};
+    /// As memory_epoch, without game write faults: copies, fills and mapping changes.
+    std::atomic<u64> ordered_epoch{};
     /// Counters of copies that leave memory CPU-writable, before binding a draw.
     std::array<u64, 4> unprotected_copy_counts{};
     std::array<u64, 4> UnprotectedCopyCounts() const;
@@ -869,6 +871,7 @@ private:
         u64 pass{};
         u64 cpu_generation{};
         u64 memory_epoch{};
+        u64 ordered_epoch{};
         u64 image_generation{};
         u64 meta_clear_generation{};
         boost::container::small_vector<Render::ImageId, 9> targets;
@@ -895,6 +898,9 @@ private:
     u64 stretch_skip_until{};
     struct {
         u64 stretches{};
+        std::array<u64, 32> lost_by{};
+        std::array<u64, 32> pass_by{};
+        std::array<u64, 32> memory_by{};
         u64 draws{};
         u64 serial_draws{};
         u64 stopped{};

@@ -86,6 +86,10 @@ struct Rasterizer::DrawWorker {
     std::array<boost::container::small_vector<u32, 320>, 8> sigs;
     std::array<AmdGpu::ShaderProgram, 6> programs{};
     bool have_last{};
+    /// Game write faults seen by this part so far (a fault doesn't end the run, see WorkerDraw).
+    bool keep_on_faults{};
+    u64 seen_cpu_generation{};
+    u64 seen_memory_epoch{};
     u64 state_serial{};
     u32 num_instances{};
     VertexInputs<vk::VertexInputAttributeDescription2EXT> vertex_attributes;
@@ -4170,6 +4174,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
 }
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
+    ordered_epoch.fetch_add(1, std::memory_order_release);
     memory_epoch.fetch_add(1, std::memory_order_release);
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
@@ -4194,6 +4199,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 static constexpr u32 LargeDmaCopy = 64u << 10;
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    ordered_epoch.fetch_add(1, std::memory_order_release);
     memory_epoch.fetch_add(1, std::memory_order_release);
     if (!dst_gds && !buffer_cache.IsRegionGpuModified(dst, num_bytes)) {
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
@@ -4283,6 +4289,7 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
 }
 
 void Rasterizer::OnBackingWritten(VAddr addr, u64 size) {
+    ordered_epoch.fetch_add(1, std::memory_order_release);
     memory_epoch.fetch_add(1, std::memory_order_release);
     buffer_cache.OnBackingWritten(addr, size);
 }
@@ -4303,6 +4310,7 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
 }
 
 void Rasterizer::MapMemory(VAddr addr, u64 size) {
+    ordered_epoch.fetch_add(1, std::memory_order_release);
     memory_epoch.fetch_add(1, std::memory_order_release);
     {
         std::scoped_lock lock{mapped_ranges_mutex};
@@ -4315,6 +4323,7 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
 }
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
+    ordered_epoch.fetch_add(1, std::memory_order_release);
     memory_epoch.fetch_add(1, std::memory_order_release);
     // Game threads free memory here, which deletes the images in it. The draw recording thread
     // first makes the draws handed to it, and makes no new one until the images are gone: it
@@ -4837,7 +4846,7 @@ enum WorkerStop : u32 {
 };
 constexpr std::array<std::string_view, NumWorkerStops> WorkerStopNames = {
     "bad record",       "not drawn by pipeline", "depth enables", "depth always",
-    "memory written",
+    "memory or images changed",
     "DMA",              "special buffer",        "written buffer", "huge buffer",
     "upload texel",     "upload in order <=64K", "upload in order >64K", "upload huge window",
     "buffer upload",    "buffer barrier",        "texture set",   "texture lookup",
@@ -4987,6 +4996,9 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
     w.dynamic_state = {};
     w.dynamic_state.Invalidate();
     w.have_last = false;
+    w.keep_on_faults = AB_TEST_ON("fault_keep_run");
+    w.seen_cpu_generation = stretch.cpu_generation;
+    w.seen_memory_epoch = stretch.memory_epoch;
     w.pipeline = nullptr;
     w.accesses.clear();
     w.images.clear();
@@ -5114,6 +5126,7 @@ bool Rasterizer::RunRepeatStretch() {
         .pass = last.pass,
         .cpu_generation = Render::cpu_modified_generation.load(std::memory_order_acquire),
         .memory_epoch = memory_epoch.load(std::memory_order_acquire),
+        .ordered_epoch = ordered_epoch.load(std::memory_order_acquire),
         .image_generation = texture_cache.ImageGeneration(),
         .meta_clear_generation = texture_cache.MetaClearGeneration(),
         .targets = last.targets,
@@ -5181,6 +5194,7 @@ bool Rasterizer::RunRepeatStretch() {
     // if it doesn't, the rest of the run is B's too.
     u32 applied = 0;
     bool rest_serial = false;
+    u32 rest_cause = 0;
     // Memory the parts bound in place before it was current: uploaded ahead now, before any of
     // their draws is recorded. Should one of those uploads have to go in order instead (it would
     // end the render pass the parts draw in), the whole run is made by stage B.
@@ -5225,6 +5239,7 @@ bool Rasterizer::RunRepeatStretch() {
         for (u32 i = from; i < to; ++i) {
             RunPipePacket(this, stretch_packets[i], stretch_sizes[i]);
             ++worker_stats.serial_draws;
+            ++worker_stats.lost_by[rest_cause];
         }
         applied = to;
     };
@@ -5233,12 +5248,16 @@ bool Rasterizer::RunRepeatStretch() {
     const auto run_holds = [&] {
         if (scheduler.OpenRenderPass() != stretch.pass) {
             ++worker_stats.broken_by_pass;
+            ++worker_stats.pass_by[rest_cause];
             return false;
         }
         // Not the CPU-modified generation: game threads bump it on every write fault (~100 a
         // frame), and the worker draws already checked it against the run's snapshot.
-        if (memory_epoch.load(std::memory_order_acquire) != stretch.memory_epoch) {
+        if (AB_TEST_ON("fault_keep_run")
+                ? ordered_epoch.load(std::memory_order_acquire) != stretch.ordered_epoch
+                : memory_epoch.load(std::memory_order_acquire) != stretch.memory_epoch) {
             ++worker_stats.broken_by_memory;
+            ++worker_stats.memory_by[rest_cause];
             return false;
         }
         if (texture_cache.ImageGeneration() != stretch.image_generation ||
@@ -5313,6 +5332,7 @@ bool Rasterizer::RunRepeatStretch() {
                 ++worker_stats.resumed;
                 ++worker_stats.stop_reasons[std::min<u32>(w.piece_stop_reason[k],
                                                           NumWorkerStops - 1)];
+                rest_cause = std::min<u32>(w.piece_stop_reason[k], NumWorkerStops - 1);
                 lap(worker_stats.ns_replay);
                 make_serially(at, at + 1);
                 lap(worker_stats.ns_handback);
@@ -5343,6 +5363,7 @@ bool Rasterizer::RunRepeatStretch() {
             } else {
                 ++worker_stats.final_other[w.final_kind - 1];
             }
+            rest_cause = std::min<u32>(w.stop_reason, NumWorkerStops - 1);
             lap(worker_stats.ns_replay);
             make_serially(w.stop_at, w.end);
             lap(worker_stats.ns_rest);
@@ -5437,6 +5458,14 @@ void Rasterizer::LogDrawWorkers() {
              static_cast<double>(s.broken_by_pass) / frames,
              static_cast<double>(s.broken_by_memory) / frames,
              static_cast<double>(s.broken_by_images) / frames, reasons.empty() ? "-" : reasons);
+    std::string lost;
+    for (u32 i = 0; i < NumWorkerStops; ++i) {
+        if (s.lost_by[i] != 0 || s.pass_by[i] != 0 || s.memory_by[i] != 0) {
+            lost += fmt::format("{}: {:.0f} draws, pass {:.2f}, memory {:.2f}; ", WorkerStopNames[i],
+                                s.lost_by[i] / frames, s.pass_by[i] / frames,
+                                s.memory_by[i] / frames);
+        }
+    }
     worker_stats = {.log_frame = frame};
 }
 
@@ -5525,12 +5554,25 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
     if (regs.depth_control.depth_func == AmdGpu::CompareFunc::Always) {
         WORKER_STOP(StopDepthAlways);
     }
-    if (Render::cpu_modified_generation.load(std::memory_order_acquire) !=
-            stretch.cpu_generation ||
-        memory_epoch.load(std::memory_order_acquire) != stretch.memory_epoch ||
-        texture_cache.ImageGeneration() != stretch.image_generation ||
-        texture_cache.MetaClearGeneration() != stretch.meta_clear_generation) {
+    const u64 cpu_now = Render::cpu_modified_generation.load(std::memory_order_acquire);
+    const u64 epoch_now = memory_epoch.load(std::memory_order_acquire);
+    const bool cpu_moved = !w.keep_on_faults && cpu_now != stretch.cpu_generation;
+    const bool epoch_moved = w.keep_on_faults
+                                 ? ordered_epoch.load(std::memory_order_acquire) != stretch.ordered_epoch
+                                 : epoch_now != stretch.memory_epoch;
+    const bool image_moved = texture_cache.ImageGeneration() != stretch.image_generation ||
+                             texture_cache.MetaClearGeneration() != stretch.meta_clear_generation;
+    if (cpu_moved || epoch_moved || image_moved) {
         WORKER_STOP(StopGeneration);
+    }
+    // A game thread wrote memory (a fault): that doesn't touch what the run is drawing with, but
+    // what this part kept from its last draw may be out of date. This draw binds everything
+    // anew, from what memory and the caches say now, as a draw of stage B's would.
+    if (w.keep_on_faults &&
+        (cpu_now != w.seen_cpu_generation || epoch_now != w.seen_memory_epoch)) {
+        w.seen_cpu_generation = cpu_now;
+        w.seen_memory_epoch = epoch_now;
+        w.have_last = false;
     }
     if (ShadowCullLevel() != 0) {
         const ShadowCull cull = CheckShadowDraw(regs, pipeline, false);

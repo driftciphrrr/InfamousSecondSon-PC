@@ -3,6 +3,7 @@
 
 - 4ef27c92d2ac27c3 256x256: a hand holding the controller sideways -> the Z key
 - 2fa57e32ce736e63 1024x256: Delsin shaking the controller, three frames -> a Delete key in his hand
+- 7cfb3ffaa637b81f 128x128: Subdue's blue triangle in a black disc -> G
 
 usage: py -I make_paint_replacements.py <dump dir> <out dir>
 Writes <hash>_kbm.dds (DX10 BC3, the dump's mip count) for <user dir>/textures/replace.
@@ -78,15 +79,27 @@ def shake(dump: Path) -> Image.Image:
     return img.transpose(Image.FLIP_TOP_BOTTOM)
 
 
+def subdue(dump: Path) -> Image.Image:
+    img = Image.open(dump).convert("RGBA").transpose(Image.FLIP_TOP_BOTTOM)
+    draw = ImageDraw.Draw(img)
+    cx, cy, r = 64, 63, 39
+    blue = (64, 140, 225, 255)
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(4, 6, 10, 255))
+    draw.text((cx, cy), "G", font=font(62), fill=blue, anchor="mm")
+    return img.transpose(Image.FLIP_TOP_BOTTOM)
+
+
 def main() -> None:
     dump, out = Path(sys.argv[1]), Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
     for key, stem, make in [
         ("4ef27c92d2ac27c3", "4ef27c92d2ac27c3_256x256_Bc3UnormBlock", sideways),
         ("2fa57e32ce736e63", "2fa57e32ce736e63_1024x256_Bc3UnormBlock", shake),
+        ("7cfb3ffaa637b81f", "7cfb3ffaa637b81f_128x128_Bc3UnormBlock", subdue),
     ]:
-        img = make(dump / f"{stem}.png")
-        mips = dump_mips(dump / f"{stem}.dds")
+        folder = dump if (dump / f"{stem}.png").exists() else dump.parent / "prompts"
+        img = make(folder / f"{stem}.png")
+        mips = dump_mips(folder / f"{stem}.dds")
         img.transpose(Image.FLIP_TOP_BOTTOM).save(out / f"{key}_preview.png")
         write_dds(img, mips, out / f"{key}_kbm.dds")
         print(key, img.size, mips)

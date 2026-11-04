@@ -874,6 +874,8 @@ private:
         const u32 quarters = env ? static_cast<u32>(std::atoi(env)) : 5;
         return quarters == 0 ? 4u : std::min(quarters, 16u);
     }();
+    /// The open render pass when the run began, without its clears (RunRepeatStretch).
+    RenderState stretch_state{};
     struct StretchBase {
         const GraphicsPipeline* pipeline{};
         vk::Pipeline handle{};
@@ -924,6 +926,8 @@ private:
         /// later pieces were dropped after one.
         u64 resumed{};
         u64 pieces_dropped{};
+        /// Render passes a draw of stage B's ended, begun again for the run to go on.
+        u64 passes_resumed{};
         /// Why the rest of a run went to stage B after one of its draws: the render pass
         /// ended, memory or images changed.
         u64 broken_by_pass{};

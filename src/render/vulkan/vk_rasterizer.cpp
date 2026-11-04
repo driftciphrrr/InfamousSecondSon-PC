@@ -5195,6 +5195,13 @@ bool Rasterizer::RunRepeatStretch() {
         .meta_clear_generation = texture_cache.MetaClearGeneration(),
         .targets = last.targets,
     };
+    // To begin the pass again if a draw of stage B's ends it: its clears are done by now.
+    stretch_state = scheduler.GetRenderState();
+    for (auto& color : stretch_state.color_attachments) {
+        color.is_clear = 0;
+    }
+    stretch_state.depth_stencil_attachment.depth_clear = false;
+    stretch_state.depth_stencil_attachment.stencil_clear = false;
     if (const auto id = db_desc.first; id && std::ranges::find(last.targets, id) != last.targets.end()) {
         const auto& image = texture_cache.GetImage(id);
         stretch.depth_writable =
@@ -5316,11 +5323,6 @@ bool Rasterizer::RunRepeatStretch() {
     // Whether the pieces after one of stage B's draws between them still hold: the same render
     // pass open, and no memory or image changed under the run.
     const auto run_holds = [&] {
-        if (scheduler.OpenRenderPass() != stretch.pass) {
-            ++worker_stats.broken_by_pass;
-            ++worker_stats.pass_by[rest_cause];
-            return false;
-        }
         // Not the CPU-modified generation: game threads bump it on every write fault (~100 a
         // frame), and the worker draws already checked it against the run's snapshot.
         if (AB_TEST_ON("fault_keep_run")
@@ -5334,6 +5336,35 @@ bool Rasterizer::RunRepeatStretch() {
             texture_cache.MetaClearGeneration() != stretch.meta_clear_generation) {
             ++worker_stats.broken_by_images;
             return false;
+        }
+        if (scheduler.OpenRenderPass() != stretch.pass) {
+            // Stage B's draw ended the pass, mostly to upload a texture coming in (the city seen
+            // from high up: ~860 draws a frame went to stage B, what the workers had made for
+            // them thrown away). The pieces only need their targets: the pass is begun again as
+            // it was, loading what it drew, if the targets are still in its layouts.
+            static const bool resume_passes = [] {
+                const char* env = std::getenv("INFAMOUS_RESUME_PASS");
+                return !(env && env[0] == '0');
+            }();
+            const auto in_pass_layout = [&](Render::ImageId id) {
+                const auto layout = texture_cache.GetImage(id).backing->state.layout;
+                for (u32 i = 0; i < stretch_state.num_color_attachments; ++i) {
+                    if (stretch_state.color_attachments[i].image_layout == layout) {
+                        return true;
+                    }
+                }
+                return stretch_state.depth_stencil_attachment.image_layout == layout;
+            };
+            if (!resume_passes || !std::ranges::all_of(stretch.targets, in_pass_layout)) {
+                ++worker_stats.broken_by_pass;
+                ++worker_stats.pass_by[rest_cause];
+                return false;
+            }
+            scheduler.EndRendering();
+            runtime.FlushBarriers();
+            scheduler.BeginRendering(stretch_state);
+            stretch.pass = scheduler.OpenRenderPass();
+            ++worker_stats.passes_resumed;
         }
         return true;
     };
@@ -5528,6 +5559,8 @@ void Rasterizer::LogDrawWorkers() {
              static_cast<double>(s.broken_by_pass) / frames,
              static_cast<double>(s.broken_by_memory) / frames,
              static_cast<double>(s.broken_by_images) / frames, reasons.empty() ? "-" : reasons);
+    LOG_INFO(Render_Vulkan, "Draw workers: {:.1f} render passes a frame begun again for a run",
+             static_cast<double>(s.passes_resumed) / frames);
     std::string lost;
     for (u32 i = 0; i < NumWorkerStops; ++i) {
         if (s.lost_by[i] != 0 || s.pass_by[i] != 0 || s.memory_by[i] != 0) {

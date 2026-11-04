@@ -510,7 +510,9 @@ private:
     void GarbageCollectImages();
 
     static constexpr size_t MaxBindingKeyDwords = 24;
-    static constexpr size_t NumBindingLookups = 16384;
+    /// Was 16384: the view down from the Space Needle has thousands of textures, and three keys on
+    /// one pair of entries take them from each other every frame (~120 worker stops a frame).
+    static constexpr size_t NumBindingLookups = 65536;
 
     /// What a binding's key found, see FindImageCached.
     struct BindingLookup {

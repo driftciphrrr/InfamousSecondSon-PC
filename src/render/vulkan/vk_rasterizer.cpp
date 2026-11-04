@@ -3245,48 +3245,6 @@ void Rasterizer::BindBuffer(const Shader::Info& stage, const Shader::BufferResou
                             ? fmt::format(" format {}/{}", magic_enum::enum_name(vsharp.GetDataFmt()),
                                           magic_enum::enum_name(vsharp.GetNumberFmt()))
                             : "");
-                    // The stream most world meshes read their baked light from (dark patches):
-                    // how much of the part this draw reads is zero in guest memory.
-                    if (desc.is_formatted && !desc.is_written && current_draw.valid &&
-                        stage.sw_stage == Shader::SwStage::Vertex && vsharp.GetStride() == 8 &&
-                        vsharp.GetDataFmt() == AmdGpu::DataFormat::Format16_16_16_16 &&
-                        !buffer_cache.IsRegionGpuModified(vsharp.base_address, size)) {
-                        const u64 num_vertices = size / 8;
-                        const auto zero_share = [&](u64 first, u64 last, u64 step) {
-                            u64 zero = 0;
-                            u64 seen = 0;
-                            for (u64 v = first; v <= last && v < num_vertices; v += step) {
-                                u64 value = 0;
-                                std::memcpy(&value,
-                                            std::bit_cast<const void*>(vsharp.base_address + v * 8),
-                                            sizeof(value));
-                                zero += value == 0 ? 1 : 0;
-                                ++seen;
-                            }
-                            return std::pair{zero, seen};
-                        };
-                        const auto [whole_zero, whole_seen] =
-                            zero_share(0, num_vertices ? num_vertices - 1 : 0, 16);
-                        std::optional<std::pair<u32, u32>> range;
-                        if (current_draw.indexed) {
-                            range = DrawIndexRange(current_draw);
-                        } else {
-                            const auto& draw_regs = liverpool->ActiveRegs();
-                            range = std::pair<u32, u32>{0u, draw_regs.num_indices - 1};
-                        }
-                        if (range) {
-                            const u64 lo = u64{range->first} + current_draw.vertex_offset;
-                            const u64 hi = u64{range->second} + current_draw.vertex_offset;
-                            const auto [zero, seen] = zero_share(lo, hi, 1);
-                            trace_resources += fmt::format(
-                                " | baked vertices {}-{}: {} of {} zero, whole buffer {} of {}", lo,
-                                hi, zero, seen, whole_zero, whole_seen);
-                        } else {
-                            trace_resources += fmt::format(
-                                " | baked index range unknown, whole buffer {} of {} zero",
-                                whole_zero, whole_seen);
-                        }
-                    }
                 }
                 if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
@@ -4944,15 +4902,6 @@ constexpr std::array<std::string_view, NumWorkerStops> WorkerStopNames = {
 /// Why WorkerResolveTextures gave up: no lookup, the image's state, no view, its layout.
 static std::array<std::atomic<u64>, 4> g_texture_peek_fails{};
 
-/// A game write fault doesn't end a run (INFAMOUS_FAULT_KEEP_RUN=0: it does).
-static bool FaultKeepRun() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("INFAMOUS_FAULT_KEEP_RUN");
-        return !(env && env[0] == '0');
-    }();
-    return enabled;
-}
-
 void Rasterizer::StartDrawWorkers(u32 count) {
     count = std::min(count, Shader::MaxDrawWorkers);
     const auto make = [&](u32 index) {
@@ -5082,12 +5031,8 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
     w.dynamic_state = {};
     w.dynamic_state.Invalidate();
     w.have_last = false;
-    w.keep_on_faults = FaultKeepRun();
-    static const bool defer_mesh = [] {
-        const char* env = std::getenv("INFAMOUS_DEFER_MESH");
-        return !(env && env[0] == '0');
-    }();
-    w.defer_mesh = defer_mesh && AB_TEST_ON("defer_mesh");
+    w.keep_on_faults = AB_TEST_ON("fault_keep_run");
+    w.defer_mesh = AB_TEST_ON("defer_mesh");
     w.seen_cpu_generation = stretch.cpu_generation;
     w.seen_memory_epoch = stretch.memory_epoch;
     w.pipeline = nullptr;
@@ -5164,11 +5109,7 @@ bool Rasterizer::RunRepeatStretch() {
     }
     stretch_packets.clear();
     stretch_sizes.clear();
-    static const bool worker_indirect = [] {
-        const char* env = std::getenv("INFAMOUS_WORKER_INDIRECT");
-        return !(env && env[0] == '0');
-    }();
-    const bool indirect_too = worker_indirect && AB_TEST_ON("worker_indirect");
+    const bool indirect_too = AB_TEST_ON("worker_indirect");
     u64 end_position = position;
     while (stretch_packets.size() < MaxStretchDraws) {
         u64 next = end_position;
@@ -5245,11 +5186,7 @@ bool Rasterizer::RunRepeatStretch() {
         DrawWorker& w = part_worker(part);
         // Its set must have been recorded before it is filled again: the one the last run didn't
         // use mostly has been by now.
-        static const bool piece_sets = [] {
-            const char* env = std::getenv("INFAMOUS_PIECE_SETS");
-            return !(env && env[0] == '0');
-        }();
-        if (piece_sets) {
+        if (AB_TEST_ON("piece_sets")) {
             w.piece_set ^= 1;
             w.pieces = w.piece_sets[w.piece_set].data();
         }
@@ -5362,7 +5299,7 @@ bool Rasterizer::RunRepeatStretch() {
         }
         // Not the CPU-modified generation: game threads bump it on every write fault (~100 a
         // frame), and the worker draws already checked it against the run's snapshot.
-        if (FaultKeepRun()
+        if (AB_TEST_ON("fault_keep_run")
                 ? ordered_epoch.load(std::memory_order_acquire) != stretch.ordered_epoch
                 : memory_epoch.load(std::memory_order_acquire) != stretch.memory_epoch) {
             ++worker_stats.broken_by_memory;

@@ -20,6 +20,7 @@
 #include "common/io_file.h"
 #include "common/logging/formatter.h"
 #include "common/scope_exit.h"
+#include "core/cutscene_skip.h"
 #include "core/debug_state.h"
 #include "core/devtools/layer.h"
 #include "core/emulator_settings.h"
@@ -765,6 +766,27 @@ void WindowSDL::WaitEvent() {
     if (Common::IsInfamousSecondSonTitle(Common::ElfInfo::Instance().GameSerial()) &&
         Input::HandleTouchpadMouseEvent(controllers[0], event)) {
         return;
+    }
+
+    // The karma choices (scenes that hold the player's control) show left click for R2, but left
+    // click alone is Square in gameplay and R2 only with right click held, which is L2 as well:
+    // that side could not be picked. In such a scene left click is R2 too. Released with the
+    // button, even after the scene ended.
+    if (Common::IsInfamousSecondSonTitle(Common::ElfInfo::Instance().GameSerial())) {
+        static bool left_is_r2 = false;
+        const bool button_event = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                                  event.type == SDL_EVENT_MOUSE_BUTTON_UP;
+        const bool down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+        if ((button_event && down && !menu_cursor) ||
+            (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_R && !event.key.repeat)) {
+            Core::CutsceneSkip::NoteChoiceInput();
+        }
+        if (button_event && event.button.button == SDL_BUTTON_LEFT &&
+            (left_is_r2 || (down && !menu_cursor && Core::CutsceneSkip::InEngineScene()))) {
+            left_is_r2 = down;
+            controllers[0]->Axis(Input::Axis::TriggerRight, down ? 255 : 0, false);
+            controllers[0]->Button(Libraries::Pad::OrbisPadButtonDataOffset::R2, down);
+        }
     }
 
     if (Libraries::Mouse::PushSDLEvent(event)) {

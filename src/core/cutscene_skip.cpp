@@ -47,6 +47,7 @@ constexpr float FastForward = 32.0f;
 std::atomic<int> g_movies_open{0};
 std::atomic<bool> g_reads_ended{false};
 std::atomic<bool> g_key_held{false};
+std::atomic<bool> g_choice_input{false};
 std::atomic<Clock::rep> g_opened_at{0};
 std::atomic<Clock::rep> g_closed_at{0};
 /// Bumped on each open, so the ImGui thread starts each movie's ring from empty.
@@ -200,6 +201,9 @@ struct State {
     bool engine_scene = false; ///< This skip is of a scene in the engine (fast-forwarded).
     bool fast_forward = false;
     float saved_speed = 1.0f;  ///< Time scale slot 0 before the fast-forward.
+    /// A skip ran out of time with the scene still holding control: it waits for the player (a
+    /// karma choice), so no prompt until something was pressed or the scene ended.
+    bool waits_for_player = false;
 } g_state;
 
 float SecondsSince(Clock::rep then) {
@@ -342,6 +346,15 @@ void SetKeyHeld(bool held) {
     g_key_held.store(held, std::memory_order_relaxed);
 }
 
+bool InEngineScene() {
+    const Holds holds = ReadHolds();
+    return holds.hands_off > 0 && holds.hide_ui > 0;
+}
+
+void NoteChoiceInput() {
+    g_choice_input.store(true, std::memory_order_relaxed);
+}
+
 void Draw() {
     auto& st = g_state;
     const float dt = std::min(ImGui::GetIO().DeltaTime, 0.1f);
@@ -355,7 +368,10 @@ void Draw() {
     const bool movie_playing = movie_open && (mb == nullptr || playing != 0);
     const Holds holds = ReadHolds();
     const bool engine_scene = holds.hands_off > 0 && holds.hide_ui > 0 && !movie_playing;
-    const bool in_cutscene = (movie_playing || engine_scene) && !paused;
+    if (g_choice_input.exchange(false, std::memory_order_relaxed) || !engine_scene) {
+        st.waits_for_player = false;
+    }
+    const bool in_cutscene = (movie_playing || (engine_scene && !st.waits_for_player)) && !paused;
 
     // Each cutscene (and each movie in one) starts with an empty ring and shows the prompt.
     if (const u32 opens = g_open_count.load(std::memory_order_relaxed); opens != st.seen_opens) {
@@ -446,6 +462,8 @@ void Draw() {
             st.black_for > (st.engine_scene ? EngineBlackAtMost : BlackAtMost)) {
             set_fast(false);
             st.fade_phase = Fade::In;
+            st.waits_for_player = st.engine_scene && st.ended_for <= BlackAfterEnd &&
+                                  holds.hands_off > 0 && holds.hide_ui > 0;
             LOG_INFO(Kernel_Fs,
                      "Cutscene skip: black for {:.1f} s, {} movie(s) stopped, {} (hands-off {}, "
                      "hide-UI {})",

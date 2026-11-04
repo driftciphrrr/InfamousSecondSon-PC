@@ -29,6 +29,14 @@ bool ReadsEnded();
 /// hotkey_skip_cutscene (Tab) down / up.
 void SetKeyHeld(bool held);
 
+/// A scene in the engine holds the player's control with the UI hidden. The karma choices show
+/// their prompts in such a scene, and it waits there for the choice.
+bool InEngineScene();
+
+/// A mouse button or the R key was pressed in gameplay: it may have been a scene's choice, so
+/// the scene can be skipped again.
+void NoteChoiceInput();
+
 /// Every frame, on the ImGui thread: the prompt, its ring and the fade (picture and sound).
 void Draw();
 

@@ -552,11 +552,13 @@ public:
     /// of the game's commands are recorded, instead of idling until all of them are, and work
     /// the game waits for, such as readbacks, is done that much sooner.
     void SubmitIfWorkPiledUp(const RenderState& next_state) {
-        // INFAMOUS_PILED_UP_WORK=N: the draws and dispatches that count as a lot (1024).
+        // INFAMOUS_PILED_UP_WORK=N: the draws and dispatches that count as a lot (2048). Was 1024:
+        // with the host GPU the limit in 82% of frames (11-04 log), each of ~10 command buffers a
+        // frame fitted as 220+ us of GPU time of its own, and the GPU never idles between them.
         static const u32 PiledUpWork = [] {
             const char* env = std::getenv("INFAMOUS_PILED_UP_WORK");
             const int value = env ? std::atoi(env) : 0;
-            return value > 0 ? static_cast<u32>(value) : 1024u;
+            return value > 0 ? static_cast<u32>(value) : 2048u;
         }();
         if (work_since_submit >= PiledUpWork && !(is_rendering && render_state == next_state)) {
             Flush();

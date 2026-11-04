@@ -748,15 +748,48 @@ void WindowSDL::WaitEvent() {
         return;
     }
 
-    // The move-car prompt requires two simultaneous touch contacts, one on
-    // each side of the DS4 touchpad. Hold B to reproduce that gesture.
+    // Q and B press the touchpad. A press is one finger, as the upgrade prompt ("Press the touchpad
+    // to go to the Power Upgrade screen") takes it: two fingers did nothing there. Held on, a second
+    // finger joins, for the prompts that want both thumbs (moving a car).
     if (Common::IsInfamousSecondSonTitle(Common::ElfInfo::Instance().GameSerial()) &&
         (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
-        event.key.key == SDLK_B) {
+        (event.key.key == SDLK_B || event.key.key == SDLK_Q)) {
+        static std::mutex touch_mutex;
+        static bool touch_held = false;
+        static SDL_TimerID both_thumbs = 0;
+        static std::array<bool, 2> keys_down{};
+        if (event.key.repeat) {
+            return;
+        }
         const bool pressed = event.type == SDL_EVENT_KEY_DOWN;
-        controllers[0]->SetTouchpadState(0, pressed, 0.25f, 0.5f);
-        controllers[0]->SetTouchpadState(1, pressed, 0.75f, 0.5f);
-        controllers[0]->Button(Libraries::Pad::OrbisPadButtonDataOffset::TouchPad, pressed);
+        auto* controller = controllers[0];
+        std::scoped_lock lock{touch_mutex};
+        const bool was_held = keys_down[0] || keys_down[1];
+        keys_down[event.key.key == SDLK_B ? 0 : 1] = pressed;
+        const bool held = keys_down[0] || keys_down[1];
+        if (held && !was_held) {
+            touch_held = true;
+            controller->SetTouchpadState(0, true, 0.5f, 0.5f);
+            controller->Button(Libraries::Pad::OrbisPadButtonDataOffset::TouchPad, true);
+            both_thumbs = SDL_AddTimer(
+                150,
+                [](void* userdata, SDL_TimerID, Uint32) -> Uint32 {
+                    std::scoped_lock timer_lock{touch_mutex};
+                    if (touch_held) {
+                        auto* pad = static_cast<Input::GameController*>(userdata);
+                        pad->SetTouchpadState(0, true, 0.25f, 0.5f);
+                        pad->SetTouchpadState(1, true, 0.75f, 0.5f);
+                    }
+                    return 0;
+                },
+                controller);
+        } else if (!held && was_held) {
+            touch_held = false;
+            SDL_RemoveTimer(both_thumbs);
+            controller->SetTouchpadState(0, false, 0.5f, 0.5f);
+            controller->SetTouchpadState(1, false, 0.75f, 0.5f);
+            controller->Button(Libraries::Pad::OrbisPadButtonDataOffset::TouchPad, false);
+        }
         return;
     }
 

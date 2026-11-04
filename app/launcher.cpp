@@ -648,6 +648,13 @@ std::vector<Page> MakePages(int refresh) {
               "FSR 3 makes a frame between each two of the game's: about twice the frames shown, "
               "on any graphics card. Best from 50 fps up.",
               Kind::Bool, {}, {}, "false"},
+             {"Advanced", "frames_in_flight", "Frames in flight",
+              "The game builds the next frame while the last one is still being turned into "
+              "GPU work, instead of each waiting for the other. May help on weak CPUs.",
+              Kind::Choice,
+              {"0", "1", "2"},
+              {"Off", "1", "2"},
+              "0"},
              {"Graphics", "render_resolution", "Render resolution",
               "Share of 1080p the game draws without DLSS. Lower: much faster on slower "
               "graphics cards, softer picture (FSR sharpens it back).",

@@ -28,6 +28,10 @@ using LockType = std::mutex;
 /// pages comes into use, so uploading all of it again can be skipped when nothing changed since.
 inline std::atomic<u64> cpu_modified_generation{};
 
+/// Changes each time pages stop being GPU modified (copied back, dropped) or a copy back is
+/// recorded: what BufferCache's written binding memo depends on besides the CPU side.
+inline std::atomic<u64> gpu_cleared_generation{};
+
 /// Pages newly marked modified from the CPU are kept as rewritten for this many frames, and up to
 /// twice as many.
 constexpr u64 REWRITE_PERIOD_FRAMES = 16;
@@ -457,6 +461,11 @@ private:
             }
             SetWordBit(gpu_words, index, gpu[index] != 0);
             read_prot[index] = (gpu[index] ^ prev) & mask;
+            if constexpr (gpu_op == StateOp::Clear) {
+                if (read_prot[index] != 0) {
+                    gpu_cleared_generation.fetch_add(1, std::memory_order_release);
+                }
+            }
         }
     }
 

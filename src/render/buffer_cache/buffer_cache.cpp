@@ -514,13 +514,7 @@ std::shared_ptr<BufferCache::Readback> BufferCache::StartReadback(VAddr device_a
     // recorded. Waiting for it below (joined, or settled first) waits on the semaphore directly,
     // which never signals a tick not submitted: the GPU thread and the faulting game thread hung
     // with the draw threads idle (11-02, 4-core mode). This runs after the draw pipe drained.
-    const u64 open_tick = scheduler.CurrentTick();
-    if (std::ranges::any_of(readbacks, [&](const auto& readback) {
-            return !readback->Done() && readback->tick >= open_tick &&
-                   readback->end > window_start && window_end > readback->start;
-        })) {
-        scheduler.Flush();
-    }
+    SubmitOpenReadbacks(window_start, window_end);
 
     for (const auto& readback : readbacks) {
         if (readback->Done() || readback->end <= window_start || window_end <= readback->start) {
@@ -571,7 +565,17 @@ std::shared_ptr<BufferCache::Readback> BufferCache::RecordReadback(const Buffer*
     readback->tick = scheduler.CurrentTick();
     runtime.CopyBuffer(arena, readback->staging.buffer, readback->copies);
     readbacks.push_back(readback);
+    // Bindings for writing over it must mark it stale (WrittenMemo).
+    gpu_cleared_generation.fetch_add(1, std::memory_order_release);
     return readback;
+}
+
+static std::chrono::microseconds PrefetchFlushGap() {
+    static const std::chrono::microseconds gap{[] {
+        const char* env = std::getenv("INFAMOUS_PREFETCH_FLUSH_US");
+        return env ? std::atoi(env) : 1000;
+    }()};
+    return gap;
 }
 
 void BufferCache::PrefetchReadbacks() {
@@ -629,7 +633,6 @@ void BufferCache::PrefetchReadbacks() {
         }
     }
     if (!prefetched.empty()) {
-        scheduler.Flush();
         // Written back by a thread of their own once the GPU is done with them, instead of by
         // the GPU thread on a later fence: that was hundreds of megabytes a second to copy.
         {
@@ -638,6 +641,14 @@ void BufferCache::PrefetchReadbacks() {
                                       prefetched.end());
         }
         finished_readbacks_cv.notify_one();
+        prefetch_flush_tick = scheduler.CurrentTick();
+    }
+    // Submitted at most every PrefetchFlushGap (each submit starts recording state over): a game
+    // thread touching the memory sooner flushes for itself (see the fault path above).
+    if (prefetch_flush_tick == scheduler.CurrentTick() &&
+        (now - last_prefetch_flush >= PrefetchFlushGap() || !AB_TEST_ON("prefetch_flush_gap"))) {
+        last_prefetch_flush = now;
+        scheduler.Flush();
     }
 
     if (now - last_readback_report >= std::chrono::seconds{10}) {
@@ -740,6 +751,7 @@ void BufferCache::DiscardDeadGpuData(VAddr device_addr, u64 size) {
         });
         // All of it: pages the game wrote meanwhile were unmarked in the tracker already.
         gpu_modified_ranges.Subtract(device_addr, size);
+        gpu_cleared_generation.fetch_add(1, std::memory_order_release);
         memory_tracker->UnmarkRegionAsGpuModifiedIf(device_addr, size, [] { return true; });
         g_arena_discard_bytes += bytes;
         if (++g_arena_discards % 1800 == 0) {
@@ -846,7 +858,18 @@ void BufferCache::RecoverReadback(Readback& readback) {
     readback.recovered.store(true, std::memory_order_release);
 }
 
+void BufferCache::SubmitOpenReadbacks(VAddr start, VAddr end) {
+    const u64 open_tick = scheduler.CurrentTick();
+    if (std::ranges::any_of(readbacks, [&](const auto& readback) {
+            return !readback->Done() && readback->tick >= open_tick && readback->end > start &&
+                   end > readback->start;
+        })) {
+        scheduler.Flush();
+    }
+}
+
 void BufferCache::SettleReadbacks(VAddr start, VAddr end) {
+    SubmitOpenReadbacks(start, end);
     // Copies back of overlapping memory are finished first, so one doesn't unmark memory the
     // other hasn't written back yet.
     for (const auto& readback : readbacks) {
@@ -923,6 +946,7 @@ u64 BufferCache::CollectDownloads(const Buffer* arena, VAddr device_addr, u64 si
         };
         gpu_modified_ranges.ForEachInRange(address, size, add_download);
         gpu_modified_ranges.Subtract(address, size);
+        gpu_cleared_generation.fetch_add(1, std::memory_order_release);
     });
     return total_size_bytes;
 }
@@ -1061,6 +1085,25 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
+    // A buffer bound for writing again with nothing changed since (WrittenMemo).
+    WrittenMemo* memo = nullptr;
+    u64 memo_gpu_generation{};
+    if (is_written && size != 0 && !tolerant_writer && AB_TEST_ON("written_memo")) {
+        memo_gpu_generation = gpu_cleared_generation.load(std::memory_order_acquire);
+        memo = &written_memo[((device_addr >> 8) ^ (device_addr >> 20) ^ size) %
+                             written_memo.size()];
+        // Not the CPU-modified generation: game write faults anywhere bump it ~100 times a
+        // frame. Whether a page of this binding is CPU modified is a look at summary words.
+        if (memo->addr == device_addr && memo->size == size && memo->texel == is_texel_buffer &&
+            memo->gpu_generation == memo_gpu_generation &&
+            !memory_tracker->IsRegionCpuModified(device_addr, size)) {
+            MarkBlocksUsed(first_block, last_block);
+            if (track_written_bindings) {
+                NoteWrittenBinding(device_addr, size);
+            }
+            return {memo->arena, memo->arena->Offset(device_addr)};
+        }
+    }
     const auto* arena = GetArena(first_block, last_block);
     // Read-only memory the CPU modified that this command buffer already used would be uploaded
     // in order, ending the render pass; it is copied for the draw instead, within the frame's
@@ -1104,6 +1147,15 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
 
         if (track_written_bindings) {
             NoteWrittenBinding(device_addr, size);
+        }
+        // The generations were taken before any of the above: a change while it ran leaves the
+        // memo stale, and the next binding takes the long way again.
+        if (memo) {
+            *memo = {.addr = device_addr,
+                     .size = size,
+                     .texel = is_texel_buffer,
+                     .arena = arena,
+                     .gpu_generation = memo_gpu_generation};
         }
     }
     return {arena, arena->Offset(device_addr)};

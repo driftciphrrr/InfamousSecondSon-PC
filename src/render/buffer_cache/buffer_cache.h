@@ -260,6 +260,10 @@ private:
     /// Makes the memory of a copy back that won't be used GPU modified again. GPU thread.
     void RecoverReadback(Readback& readback);
 
+    /// Copies back of this memory still in the command buffer being recorded go to the GPU, as a
+    /// wait on the semaphore never ends for a tick not submitted.
+    void SubmitOpenReadbacks(VAddr start, VAddr end);
+
     /// Finishes or recovers the copies back overlapping a range. GPU thread.
     void SettleReadbacks(VAddr start, VAddr end);
 
@@ -372,6 +376,24 @@ private:
 
 
     std::chrono::steady_clock::time_point last_readback_report{};
+
+    /// The tick copies made ahead were last recorded in, and when they last caused a submit.
+    u64 prefetch_flush_tick{};
+    std::chrono::steady_clock::time_point last_prefetch_flush{};
+
+    /// Buffers bound for writing, as ObtainBuffer last made them ready: the same binding again
+    /// with none of its pages CPU modified, none stopped being GPU modified and no copy back
+    /// recorded since (gpu_cleared_generation) finds them as it left them, and only marks its
+    /// blocks used. Dispatches bind ~1400 a frame, mostly the same few, at
+    /// ~0.7 us each the long way. INFAMOUS_AB=written_memo.
+    struct WrittenMemo {
+        VAddr addr{};
+        u32 size{};
+        bool texel{};
+        const Buffer* arena{};
+        u64 gpu_generation{~0ULL};
+    };
+    std::array<WrittenMemo, 32> written_memo{};
 
     /// Buffers shaders bound for writing lately, and the game thread faults that read back
     /// memory inside them, for the readback summary: a binding marks all of its memory GPU

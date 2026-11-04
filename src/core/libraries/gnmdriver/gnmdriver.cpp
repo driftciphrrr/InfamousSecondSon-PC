@@ -87,6 +87,14 @@ static void ResetSubmissionLock(Platform::InterruptId irq) {
 
 static void WaitGpuIdle() {
     HLE_TRACE;
+    // Frames in flight (Liverpool::FramesInFlight): the frame that many before the one being
+    // submitted is retired, not every frame before it.
+    if (const u32 in_flight = Liverpool::FramesInFlight(); in_flight > 0) {
+        if (frames_submitted > in_flight) {
+            liverpool->WaitFramesRetired(frames_submitted - in_flight);
+        }
+        return;
+    }
     std::unique_lock lock{m_wait_idle};
     cv_lock.wait(lock, [] { return submission_lock == 0; });
 }
@@ -2364,7 +2372,9 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     LOG_DEBUG(Lib_GnmDriver, "called");
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
-    if (!liverpool->IsGpuIdle()) {
+    // With frames in flight the next submission waits for an earlier frame (WaitGpuIdle), and
+    // sceGnmAreSubmitsAllowed keeps saying yes.
+    if (Liverpool::FramesInFlight() == 0 && !liverpool->IsGpuIdle()) {
         submission_lock = true;
     }
     liverpool->SubmitDone();

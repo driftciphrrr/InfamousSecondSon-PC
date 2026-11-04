@@ -5,6 +5,7 @@
 
 #include <condition_variable>
 #include <coroutine>
+#include <deque>
 #include <exception>
 #include <mutex>
 #include <semaphore>
@@ -103,6 +104,10 @@ public:
     void SubmitAsc(u32 gnm_vqid, std::span<const u32> acb);
 
     void SubmitDone() noexcept {
+        if (FramesInFlight() > 0) {
+            std::scoped_lock lk{frame_ends_mutex};
+            frame_ends.push_back(gfx_submits_queued.load(std::memory_order_acquire));
+        }
         std::scoped_lock lk{submit_mutex};
         mapped_queues[GfxQueueId].ccb_buffer_offset = 0;
         mapped_queues[GfxQueueId].dcb_buffer_offset = 0;
@@ -118,6 +123,20 @@ public:
     bool IsGpuIdle() const {
         return num_submits == 0;
     }
+
+    /// INFAMOUS_FRAMES_IN_FLIGHT=<n> (settings.ini frames_in_flight): after sceGnmSubmitDone the
+    /// guest's next submission waits only until the frame n before is retired (decoded, and its
+    /// draws, fences and labels made in order on the draw recording thread), not for the GPU to
+    /// be idle. The GPU command thread decodes frame N+1 while the game builds N+2 instead of
+    /// each waiting for the other. 0: the old wait for idle. Off with copied command buffers,
+    /// which start over at each SubmitDone.
+    static u32 FramesInFlight() noexcept;
+    [[nodiscard]] u64 FramesRetired() const noexcept {
+        return frames_retired.load(std::memory_order_acquire);
+    }
+    /// Waits until `count` frames are retired. Lets the guest go on when the graphics queue
+    /// makes no progress (it may wait on something the guest writes after this point).
+    void WaitFramesRetired(u64 count);
 
     void SetVoPort(Libraries::VideoOut::VideoOutPort* port) {
         vo_port = port;
@@ -332,6 +351,18 @@ private:
     std::atomic<u32> num_submits{};
     std::atomic<u32> num_commands{};
     std::atomic<bool> submit_done{};
+    /// Frames in flight: graphics submissions queued and decoded, gfx_submits_queued at each
+    /// sceGnmSubmitDone not yet decoded (frame_ends_mutex), frames decoded and retired.
+    std::atomic<u64> gfx_submits_queued{0};
+    std::atomic<u64> gfx_submits_done{0};
+    std::mutex frame_ends_mutex;
+    std::deque<u64> frame_ends;
+    u64 frames_decoded{};
+    std::atomic<u64> frames_retired{0};
+    std::mutex retired_mutex;
+    std::condition_variable retired_cv;
+    void RetireDecodedFrames();
+    void MarkFrameRetired(u64 frame);
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
     std::queue<Common::UniqueFunction<void>> command_queue{};

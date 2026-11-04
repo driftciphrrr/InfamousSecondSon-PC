@@ -71,6 +71,9 @@ struct Rasterizer::DrawWorker {
     /// Where each piece's entries end in `accesses` and `images`, reported piece by piece.
     std::array<u32, MaxPieces> piece_accesses_end{};
     std::array<u32, MaxPieces> piece_images_end{};
+    /// Whether each piece's entries were sorted and made unique by the worker (else stage B does
+    /// it after the join; INFAMOUS_AB=piece_sort).
+    bool sorted_pieces{};
     Render::BufferCache::WorkerStream stream{};
 
     /// What the draw before in this part bound, as stage B keeps it for repeats.
@@ -4933,6 +4936,35 @@ void Rasterizer::ApplyPacketState(const u8* data, AmdGpu::Regs& regs,
     ApplyPackedBlocks(state + state_bytes, packet.num_blocks, regs.reg_array.data());
 }
 
+/// Ends the worker's current piece in `accesses` and `images`: its entries are sorted and made
+/// unique here, on the worker, so stage B only walks them after the join (sorting them there
+/// took ~2% of stage B).
+template <typename Worker>
+static void ClosePieceAccesses(Worker& w) {
+    const u32 piece = w.num_pieces - 1;
+    if (!w.sorted_pieces) {
+        w.piece_accesses_end[piece] = static_cast<u32>(w.accesses.size());
+        w.piece_images_end[piece] = static_cast<u32>(w.images.size());
+        return;
+    }
+    const u32 accesses_begin = piece ? w.piece_accesses_end[piece - 1] : 0;
+    const u32 images_begin = piece ? w.piece_images_end[piece - 1] : 0;
+    const auto access_key = [](const auto& b) {
+        return std::tuple{reinterpret_cast<uintptr_t>(b.buffer), b.offset, b.size};
+    };
+    const auto accesses = std::span{w.accesses}.subspan(accesses_begin);
+    std::ranges::sort(accesses, {}, access_key);
+    const auto accesses_end = std::ranges::unique(accesses, {}, access_key).begin();
+    w.accesses.resize(accesses_begin + static_cast<size_t>(accesses_end - accesses.begin()));
+    const auto image_key = [](Render::ImageId id) { return id.index; };
+    const auto images = std::span{w.images}.subspan(images_begin);
+    std::ranges::sort(images, {}, image_key);
+    const auto images_end = std::ranges::unique(images, {}, image_key).begin();
+    w.images.resize(images_begin + static_cast<size_t>(images_end - images.begin()));
+    w.piece_accesses_end[piece] = static_cast<u32>(w.accesses.size());
+    w.piece_images_end[piece] = static_cast<u32>(w.images.size());
+}
+
 void Rasterizer::RunWorkerPart(DrawWorker& w) {
     // This thread's view of the draw: its registers, segment, dynamic state and per-draw fields.
     const auto* saved_state = AmdGpu::Liverpool::draw_state;
@@ -4958,6 +4990,7 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
     w.pipeline = nullptr;
     w.accesses.clear();
     w.images.clear();
+    w.sorted_pieces = AB_TEST_ON("piece_sort");
     w.syncs.clear();
     w.draws = 0;
     w.made = 0;
@@ -4988,8 +5021,7 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
         w.pieces[w.num_pieces - 1].Finish();
         w.piece_stop_at[w.num_pieces - 1] = i;
         w.piece_stop_reason[w.num_pieces - 1] = w.stop_reason;
-        w.piece_accesses_end[w.num_pieces - 1] = static_cast<u32>(w.accesses.size());
-        w.piece_images_end[w.num_pieces - 1] = static_cast<u32>(w.images.size());
+        ClosePieceAccesses(w);
         CommandSegment& next = w.pieces[w.num_pieces++];
         next.Arm();
         t_record_segment = &next;
@@ -4997,8 +5029,7 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
         w.pipeline = nullptr;
         w.dynamic_state.Invalidate();
     }
-    w.piece_accesses_end[w.num_pieces - 1] = static_cast<u32>(w.accesses.size());
-    w.piece_images_end[w.num_pieces - 1] = static_cast<u32>(w.images.size());
+    ClosePieceAccesses(w);
     w.pieces[w.num_pieces - 1].Finish();
 
     t_record_segment = nullptr;
@@ -5217,10 +5248,6 @@ bool Rasterizer::RunRepeatStretch() {
         }
         return true;
     };
-    const auto access_key = [](const BoundBuffer& b) {
-        return std::tuple{reinterpret_cast<uintptr_t>(b.buffer), b.offset, b.size};
-    };
-    const auto image_key = [](Render::ImageId id) { return id.index; };
     for (u32 part = 0; part < parts; ++part) {
         DrawWorker& w = part_worker(part);
         if (rest_serial) {
@@ -5248,14 +5275,28 @@ bool Rasterizer::RunRepeatStretch() {
             repeat_draw.valid = false;
             // Its draws mostly read the same buffers and images: each is reported once, before
             // anything stage B records after the piece.
-            const auto accesses = std::span{w.accesses}.subspan(
+            // Sorted and made unique by the worker as it closed the piece (ClosePieceAccesses),
+            // or here.
+            auto unique_accesses = std::span{w.accesses}.subspan(
                 accesses_begin, w.piece_accesses_end[k] - accesses_begin);
             accesses_begin = w.piece_accesses_end[k];
-            std::ranges::sort(accesses, {}, access_key);
-            const auto unique_accesses =
-                accesses.first(static_cast<size_t>(std::ranges::unique(accesses, {}, access_key)
-                                                       .begin() -
-                                                   accesses.begin()));
+            auto unique_images =
+                std::span{w.images}.subspan(images_begin, w.piece_images_end[k] - images_begin);
+            images_begin = w.piece_images_end[k];
+            if (!w.sorted_pieces) {
+                const auto access_key = [](const BoundBuffer& b) {
+                    return std::tuple{reinterpret_cast<uintptr_t>(b.buffer), b.offset, b.size};
+                };
+                std::ranges::sort(unique_accesses, {}, access_key);
+                unique_accesses = unique_accesses.first(static_cast<size_t>(
+                    std::ranges::unique(unique_accesses, {}, access_key).begin() -
+                    unique_accesses.begin()));
+                const auto image_key = [](Render::ImageId id) { return id.index; };
+                std::ranges::sort(unique_images, {}, image_key);
+                unique_images = unique_images.first(static_cast<size_t>(
+                    std::ranges::unique(unique_images, {}, image_key).begin() -
+                    unique_images.begin()));
+            }
             for (const auto& [buffer, offset, size, is_written] : unique_accesses) {
                 if (buffer != stream_vk) {
                     runtime.AccessBuffer(buffer, offset, size,
@@ -5263,12 +5304,6 @@ bool Rasterizer::RunRepeatStretch() {
                                          vk::AccessFlagBits2::eShaderRead, false);
                 }
             }
-            const auto images =
-                std::span{w.images}.subspan(images_begin, w.piece_images_end[k] - images_begin);
-            images_begin = w.piece_images_end[k];
-            std::ranges::sort(images, {}, image_key);
-            const auto unique_images = images.first(static_cast<size_t>(
-                std::ranges::unique(images, {}, image_key).begin() - images.begin()));
             for (const auto image_id : unique_images) {
                 texture_cache.UpdateImage(image_id);
             }

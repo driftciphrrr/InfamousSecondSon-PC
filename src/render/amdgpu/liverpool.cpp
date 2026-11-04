@@ -137,7 +137,14 @@ DrainStats drain_stats;
     FIBER_ENTER(name);
 
 #define YIELD_CE() YIELD(ccb_task_name)
-#define YIELD_GFX() YIELD(dcb_task_name)
+// Frames in flight (Liverpool::WaitFramesRetired): how often the graphics queue gave way
+// waiting on a condition.
+static std::atomic<u64> g_gfx_yields{0};
+static std::atomic<bool> g_gfx_vo_wait{false}; ///< asleep in a video out label wait
+
+#define YIELD_GFX()                                                                                \
+    g_gfx_yields.fetch_add(1, std::memory_order_relaxed);                                          \
+    YIELD(dcb_task_name)
 #define YIELD_ASC(id) YIELD(acb_task_name[id])
 
 #define RESUME(task, name)                                                                         \
@@ -344,8 +351,14 @@ void Liverpool::Process(std::stop_token stoken) {
                 }
                 drain_stats.Report(rasterizer);
 
-                std::scoped_lock lock{queue.m_access};
-                queue.submits.pop();
+                {
+                    std::scoped_lock lock{queue.m_access};
+                    queue.submits.pop();
+                }
+                if (curr_qid == GfxQueueId) {
+                    gfx_submits_done.fetch_add(1, std::memory_order_release);
+                    RetireDecodedFrames();
+                }
 
                 --num_submits;
                 std::scoped_lock lock2{submit_mutex};
@@ -371,8 +384,111 @@ void Liverpool::Process(std::stop_token stoken) {
             }
             submit_done = false;
         }
+        // A frame whose last graphics submission was decoded before its sceGnmSubmitDone. After
+        // submit_done is cleared: a SubmitDone that set it before queued its frame end already,
+        // a later one wakes this thread again.
+        RetireDecodedFrames();
 
         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+    }
+}
+
+u32 Liverpool::FramesInFlight() noexcept {
+    static const u32 frames = [] {
+        const char* env = std::getenv("INFAMOUS_FRAMES_IN_FLIGHT");
+        if (!env || EmulatorSettings.IsCopyGpuBuffers()) {
+            return 0u;
+        }
+        const u32 n = std::min<u32>(static_cast<u32>(std::strtoul(env, nullptr, 10)), 2u);
+        LOG_INFO(Render, "Frames in flight: {}", n);
+        return n;
+    }();
+    return frames;
+}
+
+void Liverpool::RetireDecodedFrames() {
+    if (FramesInFlight() == 0) {
+        return;
+    }
+    const u64 decoded = gfx_submits_done.load(std::memory_order_acquire);
+    std::unique_lock lk{frame_ends_mutex};
+    while (!frame_ends.empty() && frame_ends.front() <= decoded) {
+        frame_ends.pop_front();
+        struct Retire {
+            Liverpool* liverpool;
+            u64 frame;
+        } retire{this, ++frames_decoded};
+        lk.unlock();
+        // The frame's draws, fences and labels may still be with the draw recording thread:
+        // retired after them, in order.
+        if (rasterizer) {
+            rasterizer->RunInOrder(
+                [](Render::Vk::Rasterizer&, const u8* data, u32) {
+                    Retire r;
+                    std::memcpy(&r, data, sizeof(r));
+                    r.liverpool->MarkFrameRetired(r.frame);
+                },
+                &retire, sizeof(retire));
+        } else {
+            MarkFrameRetired(retire.frame);
+        }
+        lk.lock();
+    }
+}
+
+void Liverpool::MarkFrameRetired(u64 frame) {
+    {
+        std::scoped_lock lk{retired_mutex};
+        frames_retired.store(frame, std::memory_order_release);
+    }
+    retired_cv.notify_all();
+}
+
+void Liverpool::WaitFramesRetired(u64 count) {
+    if (FramesRetired() >= count) {
+        return;
+    }
+    using Clock = std::chrono::steady_clock;
+    std::unique_lock lk{retired_mutex};
+    // The guest goes on regardless when the graphics queue has decoded nothing for 50 ms while
+    // it waits on a condition (yields): that may be memory the guest writes after this
+    // submission, which a wait here would never let it write. A queue busy without yielding (a
+    // pipeline compile inside a draw) is waited for up to 0.5 s.
+    const auto start = Clock::now();
+    u64 last_yields = g_gfx_yields.load(std::memory_order_relaxed);
+    u64 stuck_decoded = gfx_submits_done.load(std::memory_order_acquire);
+    auto stuck_since = start;
+    u64 progress_decoded = stuck_decoded;
+    auto progress_since = start;
+    while (!retired_cv.wait_for(lk, std::chrono::milliseconds{5},
+                                [&] { return FramesRetired() >= count; })) {
+        const auto now = Clock::now();
+        const u64 decoded = gfx_submits_done.load(std::memory_order_acquire);
+        const u64 yields = g_gfx_yields.load(std::memory_order_relaxed);
+        const bool waiting =
+            g_gfx_vo_wait.load(std::memory_order_acquire) || yields != last_yields;
+        last_yields = yields;
+        if (decoded != progress_decoded) {
+            progress_decoded = decoded;
+            progress_since = now;
+        }
+        if (!waiting || decoded != stuck_decoded) {
+            stuck_decoded = decoded;
+            stuck_since = now;
+        }
+        const bool stuck = now - stuck_since >= std::chrono::milliseconds{50};
+        if (stuck || now - progress_since >= std::chrono::milliseconds{500}) {
+            static std::atomic<u64> releases{0};
+            if (const u64 n = ++releases; n <= 20 || n % 1000 == 0) {
+                LOG_WARNING(Render,
+                            "Frame wait: guest let go after {:.0f} ms (frame {} wanted, {} "
+                            "retired), the graphics queue {} ({} so far)",
+                            std::chrono::duration<double, std::milli>(now - start).count(), count,
+                            FramesRetired(), stuck ? "waiting on a condition" : "not progressing",
+                            n);
+            }
+            return;
+        }
     }
 }
 
@@ -1316,7 +1432,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // instead and allow other tasks to run.
                 if (vo_port->IsVoLabel(wait_addr) &&
                     num_submits == mapped_queues[GfxQueueId].submits.size()) {
+                    g_gfx_vo_wait.store(true, std::memory_order_release);
                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
+                    g_gfx_vo_wait.store(false, std::memory_order_release);
                     break;
                 }
                 const auto pending =
@@ -1755,6 +1873,8 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
         std::tie(dcb, ccb) = CopyCmdBuffers(dcb, ccb);
     }
 
+    // Counted before it can be decoded, so a frame's end never runs ahead of its submissions.
+    gfx_submits_queued.fetch_add(1, std::memory_order_release);
     auto task = ProcessGraphics(dcb, ccb);
     {
         std::scoped_lock lock{queue.m_access};

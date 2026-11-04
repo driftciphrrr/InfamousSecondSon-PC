@@ -797,11 +797,11 @@ void Runtime::FlushBarriers() {
         return;
     }
 
-    // What the barriers wait for (the writes made since the last one, by kind), and whether they
-    // ended a render pass, every 10 s. INFAMOUS_PASS_STATS=0 turns it off.
+    // INFAMOUS_PASS_STATS=1: what the barriers wait for (the writes made since the last one, by
+    // kind), and whether they ended a render pass, every 10 s.
     static const bool pass_stats = [] {
         const char* env = std::getenv("INFAMOUS_PASS_STATS");
-        return !(env && env[0] == '0');
+        return env && env[0] == '1';
     }();
     if (pass_stats) {
         static std::map<std::tuple<bool, u64, u64, bool>, u64> kinds;

@@ -483,6 +483,9 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
           // particle_late_read = false: the game reads its particle results mid-frame again
           // (slower; for telling whether a particle glitch comes from reading them a frame late).
           std::tuple{"particle_late_read", "INFAMOUS_PARTICLE_LATE_READ", true},
+          // game_shaders = false: the translated shaders instead of our rewrites of the particle
+          // and debris vertex shaders (for telling whether an effect problem comes from them).
+          std::tuple{"game_shaders", "INFAMOUS_GAME_SHADERS", true},
           std::tuple{"exposure_stale_read", "INFAMOUS_EXPOSURE_STALE_READ", true},
           // static_cpu_patch = false: the AMD-only instructions too short to patch trap again
           // (slower on Intel; for telling whether a crash comes from relocating them).

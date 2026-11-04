@@ -83,7 +83,10 @@ public:
     /// Returns whether the draw recording thread was still busy and had to be waited for.
     bool DrainDrawPipe() {
         if (draw_pipe && !DrawPipe::OnStageB()) {
-            return draw_pipe->Drain();
+            const bool waited = draw_pipe->Drain();
+            // What comes next may read memory those draws and dispatches wrote.
+            page_manager.FlushDeferredProtects();
+            return waited;
         }
         return false;
     }

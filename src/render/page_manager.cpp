@@ -4,6 +4,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
+#include <mutex>
+#include <thread>
+#include <vector>
+#include <immintrin.h>
 #include <utility>
 #include <boost/container/small_vector.hpp>
 #include "common/adaptive_mutex.h"
@@ -206,6 +211,140 @@ struct PageManager::Impl {
         UnlockGroups(locked);
     }
 
+    /// Read protection of memory the GPU is about to write, made by a thread of its own: the draw
+    /// recording thread spent ~0.5 ms a frame in those calls. The watchers change at once and the
+    /// page's protection follows from them, whatever they are by then.
+    /// Only for pages that are write protected already, so a game write in between still faults
+    /// and isn't lost. A game read in between sees memory as it was before the GPU work, which it
+    /// can't tell apart until a fence says the work is done: FlushDeferred before that.
+    /// INFAMOUS_PROTECT_HELPER=0 turns it off.
+    struct DeferredRange {
+        u64 page;
+        u64 pages;
+    };
+    std::mutex deferred_mutex;
+    std::vector<DeferredRange> deferred;
+    std::vector<DeferredRange> deferred_batch;
+    alignas(64) std::atomic<u64> deferred_pushed{0};
+    alignas(64) std::atomic<u64> deferred_done{0};
+    std::atomic<bool> deferred_sleeping{false};
+    std::jthread deferred_thread;
+    bool deferred_enabled = false;
+
+    void StartDeferredProtects() {
+        const char* env = std::getenv("INFAMOUS_PROTECT_HELPER");
+        if (env && env[0] == '0') {
+            return;
+        }
+        deferred_enabled = true;
+        deferred_thread = std::jthread{[this](std::stop_token token) { DeferredLoop(token); }};
+    }
+
+    void StopDeferredProtects() {
+        if (deferred_thread.joinable()) {
+            deferred_thread.request_stop();
+            deferred_pushed.fetch_add(1, std::memory_order_seq_cst);
+            deferred_pushed.notify_one();
+            deferred_thread.join();
+        }
+    }
+
+    void PushDeferred(u64 page, u64 pages) {
+        {
+            std::scoped_lock lock{deferred_mutex};
+            deferred.push_back({page, pages});
+        }
+        deferred_pushed.fetch_add(1, std::memory_order_seq_cst);
+        if (deferred_sleeping.load(std::memory_order_seq_cst)) {
+            deferred_pushed.notify_one();
+        }
+    }
+
+    void FlushDeferred() {
+        const u64 target = deferred_pushed.load(std::memory_order_seq_cst);
+        for (u32 spins = 0; deferred_done.load(std::memory_order_acquire) < target; ++spins) {
+            if (spins < 4096) {
+                _mm_pause();
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    }
+
+    void DeferredLoop(std::stop_token token) {
+        Common::SetCurrentThreadName("InfamousSecondSon:PageProtect");
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
+        u64 done = 0;
+        while (!token.stop_requested()) {
+            u64 pushed = deferred_pushed.load(std::memory_order_seq_cst);
+            for (u32 spins = 0; pushed == done && !token.stop_requested(); ++spins) {
+                if (spins < 2048) {
+                    _mm_pause();
+                } else {
+                    deferred_sleeping.store(true, std::memory_order_seq_cst);
+                    deferred_pushed.wait(done, std::memory_order_seq_cst);
+                    deferred_sleeping.store(false, std::memory_order_seq_cst);
+                }
+                pushed = deferred_pushed.load(std::memory_order_seq_cst);
+            }
+            if (token.stop_requested()) {
+                break;
+            }
+            {
+                std::scoped_lock lock{deferred_mutex};
+                std::swap(deferred, deferred_batch);
+            }
+            // In address order and joined up where they touch, to make fewer calls.
+            std::ranges::sort(deferred_batch, {}, &DeferredRange::page);
+            for (size_t i = 0; i < deferred_batch.size();) {
+                const u64 begin = deferred_batch[i].page;
+                u64 end = begin + deferred_batch[i].pages;
+                for (++i; i < deferred_batch.size() && deferred_batch[i].page <= end; ++i) {
+                    end = std::max(end, deferred_batch[i].page + deferred_batch[i].pages);
+                }
+                ApplyPagePermissions(begin, end);
+            }
+            deferred_batch.clear();
+            done = pushed;
+            deferred_done.store(done, std::memory_order_release);
+        }
+        // Nothing waits for more once stopped.
+        deferred_done.store(~u64{0}, std::memory_order_release);
+    }
+
+    /// Protects pages as their watchers say now.
+    void ApplyPagePermissions(u64 page_begin, u64 page_end) {
+        Core::MemoryPermission perms{};
+        u64 run_begin = 0;
+        u64 run_pages = 0;
+        const auto release = [&] {
+            if (run_pages != 0) {
+                Protect(run_begin << PM_PAGE_BITS, run_pages << PM_PAGE_BITS, perms);
+                run_pages = 0;
+            }
+        };
+        LockedGroups locked;
+        for (u64 page = page_begin; page != page_end; ++page) {
+            PageState* state = cached_pages.find(page);
+            if (!state) {
+                release();
+                continue;
+            }
+            LockGroup(page, locked);
+            const auto page_perms = state->Perms();
+            if (run_pages != 0 && page_perms != perms) {
+                release();
+            }
+            if (run_pages == 0) {
+                run_begin = page;
+                perms = page_perms;
+            }
+            ++run_pages;
+        }
+        release();
+        UnlockGroups(locked);
+    }
+
     void UpdatePageWatchersForRegion(VAddr base_addr, const Bounds& bounds,
                                      const RegionBits& write_mask, const RegionBits& read_mask,
                                      PageOp write_op, PageOp read_op) {
@@ -217,10 +356,16 @@ struct PageManager::Impl {
         u64 range_begin = base_page + page_start;
         u64 range_pages = 0;
         u64 potential_pages = 0;
+        bool range_deferred = false;
+        const bool may_defer = deferred_enabled && read_op == PageOp::Track;
 
         const auto release_pending = [&] {
             if (range_pages > 0) {
-                Protect(range_begin << PM_PAGE_BITS, range_pages << PM_PAGE_BITS, perms);
+                if (range_deferred) {
+                    PushDeferred(range_begin, range_pages);
+                } else {
+                    Protect(range_begin << PM_PAGE_BITS, range_pages << PM_PAGE_BITS, perms);
+                }
                 range_pages = 0;
                 potential_pages = 0;
             }
@@ -259,10 +404,16 @@ struct PageManager::Impl {
 
             // If the page must be (un)protected
             if (new_perms != old_perms) {
+                const bool page_deferred = may_defer && update_read &&
+                                           False(old_perms & Core::MemoryPermission::Write);
+                if (range_pages != 0 && page_deferred != range_deferred) {
+                    release_pending();
+                }
                 if (range_pages == 0) {
                     // Start a new potential range
                     range_begin = base_page + page;
                     potential_pages = 1;
+                    range_deferred = page_deferred;
                 }
                 // Extend current rango up to potential range
                 range_pages = potential_pages;
@@ -307,6 +458,12 @@ struct SignalImpl : public PageManager::Impl {
         constexpr auto priority = std::numeric_limits<u32>::min();
         Core::Signals::Instance()->RegisterAccessViolationHandler(GuestFaultSignalHandler,
                                                                   priority);
+        StartDeferredProtects();
+    }
+
+    ~SignalImpl() override {
+        // Its thread calls Protect, which is this class's.
+        StopDeferredProtects();
     }
 
     void Protect(VAddr address, size_t size, Core::MemoryPermission perms) override {
@@ -448,6 +605,10 @@ void PageManager::OnGpuMap(VAddr address, size_t size) {
 
 void PageManager::OnGpuUnmap(VAddr address, size_t size) {
     impl->OnUnmap(address, size);
+}
+
+void PageManager::FlushDeferredProtects() const {
+    impl->FlushDeferred();
 }
 
 void PageManager::UpdatePageWatchers(VAddr addr, u64 size, PageOp write_op) const {

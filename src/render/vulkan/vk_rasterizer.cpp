@@ -2715,6 +2715,8 @@ void Rasterizer::OnSubmit() {
 }
 
 void Rasterizer::OnFence() {
+    // The game is about to learn the work before this is done, and may read what it wrote.
+    page_manager.FlushDeferredProtects();
     texture_cache.ProcessDownloadImages();
     buffer_cache.PrefetchReadbacks();
 }
@@ -4333,6 +4335,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     // the GPU command thread for a copy back, which waits for the draw recording thread, so the
     // lock is only taken for the texture cache.
     DrainDrawPipe();
+    page_manager.FlushDeferredProtects();
     buffer_cache.InvalidateMemory(addr, size);
     {
         const auto cache_lock = LockCacheForGameThread();

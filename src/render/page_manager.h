@@ -38,6 +38,10 @@ public:
     /// Unregister a range of gpu memory that was unmapped.
     void OnGpuUnmap(VAddr address, size_t size);
 
+    /// Waits for the read protections made ahead by the helper thread to be in place: before the
+    /// game can learn GPU work is done, and before memory is unmapped.
+    void FlushDeferredProtects() const;
+
     /// Updates watches in the pages touching the specified region.
     void UpdatePageWatchers(VAddr addr, u64 size, PageOp write_op) const;
 

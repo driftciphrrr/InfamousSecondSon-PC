@@ -202,7 +202,8 @@ struct State {
     bool fast_forward = false;
     float saved_speed = 1.0f;  ///< Time scale slot 0 before the fast-forward.
     /// A skip ran out of time with the scene still holding control: it waits for the player (a
-    /// karma choice), so no prompt until something was pressed or the scene ended.
+    /// karma choice) or is just long, which can't be told apart. No prompt by itself until
+    /// something was pressed or the scene ended; Tab held again still skips on.
     bool waits_for_player = false;
 } g_state;
 
@@ -369,10 +370,11 @@ void Draw() {
     // Control held with the UI showing (after a karma choice, say) offers no prompt by itself, as
     // gameplay does this for moments too, but Tab held skips it.
     const bool control_held = holds.hands_off > 0 && !movie_playing;
-    const bool engine_scene = control_held && (holds.hide_ui > 0 || held);
     if (g_choice_input.exchange(false, std::memory_order_relaxed) || !control_held) {
         st.waits_for_player = false;
     }
+    const bool engine_scene =
+        control_held && ((holds.hide_ui > 0 && !st.waits_for_player) || held);
     if (static bool was_held = false; held != was_held) {
         was_held = held;
         if (held) {
@@ -383,7 +385,7 @@ void Draw() {
                      st.waits_for_player, static_cast<int>(st.fade_phase));
         }
     }
-    const bool in_cutscene = (movie_playing || (engine_scene && !st.waits_for_player)) && !paused;
+    const bool in_cutscene = (movie_playing || engine_scene) && !paused;
 
     // Each cutscene (and each movie in one) starts with an empty ring and shows the prompt.
     if (const u32 opens = g_open_count.load(std::memory_order_relaxed); opens != st.seen_opens) {

@@ -327,11 +327,12 @@ void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_
     };
     static Switch s;
     // The hub: "Spc Details" bottom left and its prompt bar ("[G] Options and Saves" ...) bottom
-    // right; the card pages have "[E] Back" where Details is and no bar.
+    // right; the card pages have "[E] Back" where Details is and no bar. Not by the Back zone:
+    // "[Q] Upgrades Available" shows there on the hub, and every card click then did nothing
+    // (user's log 11-04: back true in all 295 probes of the hub).
     const bool hub = ::Core::GameUi::OnPauseScreen() && !g_tree.load() &&
                      layout.zones[static_cast<int>(Probe::Zone::Details)] &&
-                     !layout.bar_runs.empty() &&
-                     !layout.zones[static_cast<int>(Probe::Zone::Back)];
+                     !layout.bar_runs.empty();
     int card = -1;
     if (hub && !over_prompt) {
         for (int c = 2; c >= 0 && card < 0; --c) {
@@ -503,8 +504,14 @@ public:
         g_over_value.store(over_value);
         g_over_selected.store(hovered >= 0 && hovered == layout->selected);
         int zone = -1;
+        // On the hub what shows in the Back zone is the upgrades notice, not a back button.
+        const bool hub_bar =
+            layout->zones[static_cast<int>(Probe::Zone::Details)] && !layout->bar_runs.empty();
         for (int z = 0; z < static_cast<int>(Probe::Zone::Count); ++z) {
             const auto& r = Probe::ZoneRects[z];
+            if (hub_bar && z == static_cast<int>(Probe::Zone::Back)) {
+                continue;
+            }
             if (layout->zones[z] && mouse.x >= r.x0 && mouse.x < r.x1 && mouse.y >= r.y0 &&
                 mouse.y < r.y1) {
                 zone = z;

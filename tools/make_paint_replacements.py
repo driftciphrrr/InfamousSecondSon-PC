@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Makes this app's replacements for the stencil painting prompts' pictures from their dumps.
 
-- 4ef27c92d2ac27c3 256x256: a hand holding the controller sideways -> mouse and Delete key
+- 4ef27c92d2ac27c3 256x256: a hand holding the controller sideways -> the Z key
 - 2fa57e32ce736e63 1024x256: Delsin shaking the controller, three frames -> a Delete key in his hand
 
 usage: py -I make_paint_replacements.py <dump dir> <out dir>
@@ -18,8 +18,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).parent))
-from make_kbm_icons import mouse  # noqa: E402
-from make_prompt_replacements import tinted, write_dds  # noqa: E402
+from make_prompt_replacements import write_dds  # noqa: E402
 
 INK = (14, 12, 10)
 PAPER = (245, 242, 238)
@@ -64,11 +63,10 @@ def sideways(dump: Path) -> Image.Image:
                 px[x, y] = rng.choice(yellow)
             elif px[x, y][3] > 0 and max(px[x, y][:3]) - min(px[x, y][:3]) < 70:
                 px[x, y] = px[x, y][:3] + (0,)
-    icon = tinted(mouse(100, 100, "move"), INK)  # The can is aimed by moving the mouse.
-    img.alpha_composite(icon, (x0 + 8, (y0 + y1) // 2 - 50))
+    # Z tilts the virtual controller sideways (motion_tilt_left); Delete only shakes it.
     draw = ImageDraw.Draw(img)
-    key_cap(draw, (x0 + 110, (y0 + y1) // 2 - 28, x1 - 8, (y0 + y1) // 2 + 28), "DEL", 34, INK,
-            (250, 180, 20))
+    cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+    key_cap(draw, (cx - 56, cy - 56, cx + 56, cy + 56), "Z", 84, INK, (250, 180, 20))
     return img.transpose(Image.FLIP_TOP_BOTTOM)
 
 

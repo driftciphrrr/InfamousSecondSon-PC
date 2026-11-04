@@ -49,19 +49,19 @@ CONTEXT_LABELS = {
 # A glyph that is the whole string: u_btn_dpad_down is U+F094, as the karma bomb is in sentences.
 ALONE_LABELS = {0xF094: "Nm2"}
 
-# Whole strings about holding the controller. Delete turns graffiti aim on and, held, shakes; the
-# mouse aims the can; left click sprays (src/sdl_window.cpp, src/input/input_mouse.cpp).
+# Whole strings about holding the controller. Z tilts it sideways and Delete shakes it (user's play,
+# 11-04); the mouse aims the can and left click sprays (src/input/input_mouse.cpp).
 KBM_STRINGS = {
     "Use a one-handed vertical grip on your wireless controller":
-        "Press Delete to hold the can, then aim it with the mouse",
-    "Hold out your spray-paint can": "Press Delete to hold your can",
+        "Hold Z to turn the can, then aim it with the mouse",
+    "Hold out your spray-paint can": "Hold Z to hold out your can",
     "Shake": "[Del]",
     "Rattle Spraypaint Can": "Hold Delete to Rattle",
     "Rattle Spray Can": "Hold Delete Key",
     "Rattle Controller": "Hold Del to Shake",
-    "Hold Sideways": "Press Delete",
-    "Hold Spray Can Sideways": "Press Delete, Aim Mouse",
-    "Hold Wireless Controller Sideways": "Press Delete, Then Aim With Mouse",
+    "Hold Sideways": "Hold Z",
+    "Hold Spray Can Sideways": "Hold Z to Turn the Can",
+    "Hold Wireless Controller Sideways": "Hold Z to Turn the Can Sideways",
 }
 
 # Sticks and buttons named in words next to the glyph's label (these run after the labels).

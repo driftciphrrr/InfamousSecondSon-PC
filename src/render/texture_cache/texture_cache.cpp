@@ -1341,7 +1341,7 @@ void TextureCache::DumpRecentImages() {
         if (image.info.num_samples > 1 || image.info.props.is_volume ||
             !has_alpha(image.info.pixel_format) || image.info.size.width > 2048 ||
             image.info.size.height > 2048 || image.usage.render_target ||
-            image.usage.depth_target || image.usage.storage) {
+            image.usage.depth_target) {
             return;
         }
         if (True(image.flags & ImageFlagBits::GpuModified)) {

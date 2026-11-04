@@ -463,6 +463,7 @@ struct DynamicState {
     }
 };
 
+using SubmitNeedsQueueFunc = Common::UniqueFunction<bool>;
 using SessionFunc = Common::UniqueFunction<void>;
 using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&>;
 
@@ -514,7 +515,7 @@ public:
     }
 
     /// Starts a new session.
-    void BeginSession();
+    void BeginSession(bool on_recording_thread = false);
 
     /// Returns the command buffer for uploads, which runs before the current one, between
     /// barriers that order it after all work before and before all work after.
@@ -528,6 +529,12 @@ public:
     /// Sets a function to be called on every scheduler submission.
     void SetSubmitCallback(SubmitFunc&& on_submit) {
         this->on_submit = std::move(on_submit);
+    }
+
+    /// Sets a function telling that the submit callback has to use the queue itself this time, so
+    /// the submit can't be left to the recording thread.
+    void SetSubmitNeedsQueueCallback(SubmitNeedsQueueFunc&& needs_queue) {
+        submit_needs_queue = std::move(needs_queue);
     }
 
     /// Returns the current render state.
@@ -581,8 +588,11 @@ public:
 
     /// The current command buffer to record into, through the recording thread when it is on.
     RecordCmd Cmd() {
-        return RecordCmd{direct_recording ? nullptr : recorder.get(), sessions.back().primary,
-                         this};
+        // Not sessions.back() with the recording thread on: it may be changing them (DeferSubmit).
+        if (recorder && !direct_recording) {
+            return RecordCmd{recorder.get(), vk::CommandBuffer{}, this};
+        }
+        return RecordCmd{nullptr, sessions.back().primary, this};
     }
 
     /// Told when a draw or dispatch begins: no one holds the command buffer from
@@ -720,6 +730,20 @@ private:
 
     void SubmitExecution(SubmitInfo& info);
 
+    /// Whether this submit can be handed to the recording thread: nothing waited on or signalled
+    /// but the timeline, and no profiling that reads the sessions from this thread.
+    [[nodiscard]] bool CanDeferSubmit(const SubmitInfo& info) const;
+
+    /// On the recording thread, in order with the commands: ends the command buffer, submits it
+    /// and begins the next. The thread that submits doesn't wait for the driver or the ring.
+    void RotateSession(u64 signal_value);
+
+    /// Ends the current session's command buffers, once everything was recorded into them.
+    void FinishSession();
+
+    /// Submits the ended sessions, signalling signal_value. With the queue's lock held.
+    void SubmitSessions(SubmitInfo& info, u64 signal_value);
+
     void PriorityPendingOpsThread(std::stop_token stoken);
 
     /// Counts the time the GPU spent on submitted command buffers that are done, from timestamps
@@ -747,6 +771,12 @@ private:
     DynamicState dynamic_state;
     SessionFunc on_session{};
     SubmitFunc on_submit{};
+    mutable SubmitNeedsQueueFunc submit_needs_queue{};
+    /// INFAMOUS_ASYNC_SUBMIT=0: submits stay on the thread that makes them.
+    const bool async_submit = [] {
+        const char* env = std::getenv("INFAMOUS_ASYNC_SUBMIT");
+        return !(env && env[0] == '0');
+    }();
     struct Session {
         vk::CommandBuffer upload{};
         vk::CommandBuffer primary{};

@@ -90,6 +90,8 @@ struct Rasterizer::DrawWorker {
     std::array<boost::container::small_vector<u32, 320>, 8> sigs;
     std::array<AmdGpu::ShaderProgram, 6> programs{};
     bool have_last{};
+    /// All of `regs` was copied once: later parts copy pipe_regs_touched only.
+    bool regs_copied{};
     /// Game write faults seen by this part so far (a fault doesn't end the run, see WorkerDraw).
     bool keep_on_faults{};
     /// Vertex and index buffers CPU-modified since their upload: bound in place, stage B uploads.
@@ -246,6 +248,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
+    scheduler.SetSubmitNeedsQueueCallback([this] { return buffer_cache.HasPendingArenaBinds(); });
 
     // settings.ini [Advanced] draw_workers (see RunRepeatStretch).
     const char* workers_env = std::getenv("INFAMOUS_DRAW_WORKERS");
@@ -1782,11 +1785,15 @@ struct PackedBlock {
 };
 
 /// Applies a packet's register blocks to a copy of the registers.
-inline void ApplyPackedBlocks(const u8* in, u32 num_blocks, u32* reg_words) {
+inline void ApplyPackedBlocks(const u8* in, u32 num_blocks, u32* reg_words,
+                              u64* touched = nullptr) {
     for (u32 i = 0; i < num_blocks; ++i) {
         PackedBlock header;
         std::memcpy(&header, in, sizeof(header));
         in += sizeof(header);
+        if (touched) {
+            touched[header.block / 64] |= u64{1} << (header.block % 64);
+        }
         u32* dst = reg_words + header.block * AmdGpu::RegDirty::BlockWords;
         for (u32 bits = header.changed; bits != 0; bits &= bits - 1) {
             std::memcpy(dst + std::countr_zero(bits), in, sizeof(u32));
@@ -2033,7 +2040,8 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
     }
     const u8* words = state + state_bytes;
     auto& regs = *rasterizer->pipe_regs;
-    ApplyPackedBlocks(words, packet.num_blocks, regs.reg_array.data());
+    ApplyPackedBlocks(words, packet.num_blocks, regs.reg_array.data(),
+                      rasterizer->pipe_regs_touched.data());
 
     // A pipeline looked up ahead: its stages' info gets the per-draw fields stage A's lookup
     // set, in this thread's copy of them.
@@ -4959,7 +4967,7 @@ void Rasterizer::DrawWorkerLoop(DrawWorker& w, std::stop_token token) {
 
 void Rasterizer::ApplyPacketState(const u8* data, AmdGpu::Regs& regs,
                                   std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS>& cb,
-                                  AmdGpu::CbDbExtent& db) {
+                                  AmdGpu::CbDbExtent& db, u64* touched) {
     PipePacket packet;
     std::memcpy(&packet, data, sizeof(packet));
     const u8* state = data + sizeof(packet);
@@ -4977,7 +4985,7 @@ void Rasterizer::ApplyPacketState(const u8* data, AmdGpu::Regs& regs,
     } else {
         return;
     }
-    ApplyPackedBlocks(state + state_bytes, packet.num_blocks, regs.reg_array.data());
+    ApplyPackedBlocks(state + state_bytes, packet.num_blocks, regs.reg_array.data(), touched);
 }
 
 /// Ends the worker's current piece in `accesses` and `images`: its entries are sorted and made
@@ -5021,7 +5029,23 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
 
     // The registers as of the first packet of the part: stage B's (left alone until the
     // workers are done) and the blocks of the packets before it.
-    std::memcpy(w.regs.get(), pipe_regs.get(), sizeof(AmdGpu::Regs));
+    // Packets only write registers: every block the worker's last part wrote reached pipe_regs
+    // too by the end of that run, so the copies differ only in touched blocks.
+    if (!w.regs_copied) {
+        std::memcpy(w.regs.get(), pipe_regs.get(), sizeof(AmdGpu::Regs));
+        w.regs_copied = true;
+    } else {
+        const u32* from = pipe_regs->reg_array.data();
+        u32* to = w.regs->reg_array.data();
+        for (u32 word = 0; word < pipe_regs_touched.size(); ++word) {
+            for (u64 bits = pipe_regs_touched[word]; bits != 0; bits &= bits - 1) {
+                const u32 block = word * 64 + static_cast<u32>(std::countr_zero(bits));
+                std::memcpy(to + block * AmdGpu::RegDirty::BlockWords,
+                            from + block * AmdGpu::RegDirty::BlockWords,
+                            AmdGpu::RegDirty::BlockWords * sizeof(u32));
+            }
+        }
+    }
     w.cs_regs = pipe_cs_regs;
     w.cb_extent = pipe_cb_extent;
     w.db_extent = pipe_db_extent;
@@ -5267,7 +5291,7 @@ bool Rasterizer::RunRepeatStretch() {
     const auto apply_to = [&](u32 to) {
         for (; applied < to; ++applied) {
             ApplyPacketState(stretch_packets[applied], *pipe_regs, pipe_cb_extent,
-                             pipe_db_extent);
+                             pipe_db_extent, pipe_regs_touched.data());
         }
         if (to != 0) {
             PipePacket packet;

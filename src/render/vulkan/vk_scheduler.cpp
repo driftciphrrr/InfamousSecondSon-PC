@@ -796,7 +796,7 @@ void Scheduler::PopPendingOperations() {
     num_pending_ops.store(pending_ops.size(), std::memory_order_release);
 }
 
-void Scheduler::BeginSession() {
+void Scheduler::BeginSession(bool on_recording_thread) {
     EndSession();
 
     auto& session = sessions.emplace_back();
@@ -836,8 +836,11 @@ void Scheduler::BeginSession() {
 
     Checkpoint(static_cast<u8>(CheckpointKind::CommandBuffer), session_id);
 
-    // Invalidate dynamic state so it gets applied to the new command buffer.
-    dynamic_state.Invalidate();
+    // Invalidate dynamic state so it gets applied to the new command buffer. The thread that
+    // deferred the submit did, as its state is what comes after it in the ring.
+    if (!on_recording_thread) {
+        dynamic_state.Invalidate();
+    }
 
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();
@@ -860,7 +863,10 @@ void Scheduler::EndSession() {
     EndRendering();
     // Everything handed to the recording thread goes in this command buffer, before it ends.
     SyncRecorder();
+    FinishSession();
+}
 
+void Scheduler::FinishSession() {
     const auto& session = sessions.back();
     if (session.upload) {
         // The work recorded after the uploads reads and writes what they copied to.
@@ -877,7 +883,6 @@ void Scheduler::EndSession() {
         Check(session.upload.end());
     }
 
-    EndRendering();
     if (session.timestamp_pair != NoTimestamps) {
         session.primary.writeTimestamp2(vk::PipelineStageFlagBits2::eBottomOfPipe, *timestamp_pool,
                                         session.timestamp_pair * 2 + 1);
@@ -885,8 +890,32 @@ void Scheduler::EndSession() {
     Check(session.primary.end());
 }
 
-void Scheduler::SubmitExecution(SubmitInfo& info) {
+bool Scheduler::CanDeferSubmit(const SubmitInfo& info) const {
+#if TRACY_GPU_ENABLED
+    return false;
+#else
+    return recorder && async_submit && !direct_recording && !work_profile && !checkpoints &&
+           info.num_wait_semas == 0 && info.num_signal_semas == 0 && !info.fence &&
+           !(submit_needs_queue && submit_needs_queue());
+#endif
+}
+
+void Scheduler::RotateSession(u64 signal_value) {
     std::scoped_lock lk{queue_mutex};
+    FinishSession();
+    SubmitInfo info{};
+    SubmitSessions(info, signal_value);
+    BeginSession(true);
+}
+
+void Scheduler::SubmitExecution(SubmitInfo& info) {
+    std::unique_lock lk{queue_mutex, std::defer_lock};
+    bool defer = CanDeferSubmit(info);
+    if (!defer) {
+        // A submit left to the recording thread goes first, and it takes this lock.
+        SyncRecorder();
+        lk.lock();
+    }
     const u64 signal_value = work_semaphore.NextTick();
     work_since_submit = 0;
     Common::Perf::Count(Common::Perf::Counter::Submits);
@@ -903,8 +932,34 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         on_submit(info);
     }
 
-    EndSession();
+    // The callback recorded through the ring, as nothing asked for the command buffer directly.
+    if (defer && direct_recording) {
+        defer = false;
+        SyncRecorder();
+        lk.lock();
+    }
+    if (defer) {
+        if (on_session) {
+            on_session();
+        }
+        EndRendering();
+        // What is recorded after this goes in the next command buffer.
+        dynamic_state.Invalidate();
+        recorder->Push([this, signal_value](RecordContext&) { RotateSession(signal_value); });
+        recorder->PublishAll();
+        PopPendingOperations();
+        return;
+    }
 
+    EndSession();
+    SubmitSessions(info, signal_value);
+    BeginSession();
+
+    // Apply pending operations
+    PopPendingOperations();
+}
+
+void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value) {
     std::vector<vk::CommandBuffer> cmd_buffers;
     cmd_buffers.reserve(sessions.size() * 2);
 
@@ -984,10 +1039,6 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     if (work_profile) {
         CollectWorkTimes();
     }
-    BeginSession();
-
-    // Apply pending operations
-    PopPendingOperations();
 }
 
 void Scheduler::RecordCheckpoint(u8 kind, u64 detail, u64 extra) {

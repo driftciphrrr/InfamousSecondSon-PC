@@ -742,6 +742,9 @@ private:
     /// The draw recording thread's copy of what a draw or dispatch reads, and the view of it
     /// that thread installs (AmdGpu::Liverpool::draw_state).
     std::unique_ptr<AmdGpu::Regs> pipe_regs;
+    /// The blocks of pipe_regs ever written by a packet: what a draw worker's copy can differ in
+    /// from it, so a part copies these instead of all 208 KB (a few MB a frame otherwise).
+    std::array<u64, AmdGpu::RegDirty::NumMaskWords> pipe_regs_touched{};
     /// Stage A: the registers as its packets left stage B's copy, so a packet carries only the
     /// words of a written block that changed (pipe_regs comes out the same).
     std::unique_ptr<AmdGpu::Regs> pipe_sent;
@@ -971,7 +974,7 @@ private:
     /// Applies a packet's register blocks and render target extents to a register copy.
     static void ApplyPacketState(const u8* data, AmdGpu::Regs& regs,
                                  std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS>& cb,
-                                 AmdGpu::CbDbExtent& db);
+                                 AmdGpu::CbDbExtent& db, u64* touched = nullptr);
     void LogDrawWorkers();
 
     /// Declared last: its thread is stopped before the state above goes.

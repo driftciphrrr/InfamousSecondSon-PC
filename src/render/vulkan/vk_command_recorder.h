@@ -101,6 +101,13 @@ public:
     /// recording thread waits for the worker to finish it if need be.
     void Replay(CommandSegment* segment);
 
+    /// Makes every command written so far visible to the recording thread, without waiting.
+    void PublishAll() {
+        if (published_pos != write_pos) {
+            PublishNow();
+        }
+    }
+
     /// Waits until every command written so far was recorded. Only then may the command buffer
     /// be used directly, or the target changed.
     void Sync();

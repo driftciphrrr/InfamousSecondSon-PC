@@ -191,6 +191,11 @@ public:
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Render::Vk::SubmitInfo& info);
 
+    /// Whether SubmitPendingArenaBinds has binds to make at the queue.
+    [[nodiscard]] bool HasPendingArenaBinds() const noexcept {
+        return !pending_binds.empty();
+    }
+
 private:
     using DownloadCopies = boost::container::small_vector<vk::BufferCopy, 8>;
 

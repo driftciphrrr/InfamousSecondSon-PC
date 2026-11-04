@@ -63,7 +63,11 @@ struct Rasterizer::DrawWorker {
     /// The part's commands, in pieces: a draw the worker can't make is left to stage B, which
     /// makes it between the piece before and the piece after (resumable parts).
     static constexpr u32 MaxPieces = 64;
-    std::array<CommandSegment, MaxPieces> pieces;
+    /// Two sets, a run using the one the last run didn't: a set can only be filled again once
+    /// the recording thread replayed it, and stage B waited for that when each run started.
+    std::array<std::array<CommandSegment, MaxPieces>, 2> piece_sets;
+    u32 piece_set{};
+    CommandSegment* pieces = piece_sets[0].data();
     u32 num_pieces{};
     /// The packet index each piece but the last ended at, left to stage B, and why.
     std::array<u32, MaxPieces> piece_stop_at{};
@@ -5155,9 +5159,14 @@ bool Rasterizer::RunRepeatStretch() {
     };
     for (u32 part = 0; part < parts; ++part) {
         DrawWorker& w = part_worker(part);
-        // Its segment of the last run must have been recorded before it is filled again.
-        for (auto& piece : w.pieces) {
-            piece.Reset();
+        // Its set must have been recorded before it is filled again: the one the last run didn't
+        // use mostly has been by now.
+        if (AB_TEST_ON("piece_sets")) {
+            w.piece_set ^= 1;
+            w.pieces = w.piece_sets[w.piece_set].data();
+        }
+        for (u32 k = 0; k < DrawWorker::MaxPieces; ++k) {
+            w.pieces[k].Reset();
         }
         w.pieces[0].Arm();
         // Stage B's own part is weighted (own_part_quarters / 4 of a worker's): it starts at

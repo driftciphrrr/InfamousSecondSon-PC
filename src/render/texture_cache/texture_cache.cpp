@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <unordered_set>
 #include <xxhash.h>
 #include "common/path_util.h"
 
@@ -1288,18 +1292,68 @@ void TextureCache::DumpRecentImages() {
     std::strftime(stamp, sizeof(stamp), "frame_%Y%m%d_%H%M%S", &local);
     const auto folder =
         Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "textures" / stamp;
-    // Submissions of the last few frames.
-    constexpr u64 RecentTicks = 16;
+    // Pictures with alpha now in the cache, whenever last used: remembered texture lookups don't
+    // touch an image, so "used in the last few frames" missed nearly all of what is on screen
+    // (13 textures, none of the UI, 11-04). Only hashes no earlier dump has are written, so a
+    // press takes a moment and the folder holds what's new; list.txt names them all.
+    const auto textures = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "textures";
+    static std::unordered_set<u64> seen = [&textures] {
+        std::unordered_set<u64> set;
+        std::error_code error;
+        for (const auto& dir : std::filesystem::directory_iterator{textures, error}) {
+            std::error_code inner;
+            if (!dir.is_directory(inner)) {
+                continue;
+            }
+            for (const auto& entry : std::filesystem::directory_iterator{dir.path(), inner}) {
+                const auto name = entry.path().filename().string();
+                if (name.size() >= 16) {
+                    set.insert(std::strtoull(name.substr(0, 16).c_str(), nullptr, 16));
+                }
+            }
+        }
+        return set;
+    }();
+    const auto has_alpha = [](vk::Format format) {
+        switch (format) {
+        case vk::Format::eBc2UnormBlock:
+        case vk::Format::eBc2SrgbBlock:
+        case vk::Format::eBc3UnormBlock:
+        case vk::Format::eBc3SrgbBlock:
+        case vk::Format::eBc7UnormBlock:
+        case vk::Format::eBc7SrgbBlock:
+        case vk::Format::eR8G8B8A8Unorm:
+        case vk::Format::eR8G8B8A8Srgb:
+        case vk::Format::eB8G8R8A8Unorm:
+        case vk::Format::eB8G8R8A8Srgb:
+            return true;
+        default:
+            return false;
+        }
+    };
+    std::error_code error;
+    std::filesystem::create_directories(folder, error);
+    std::ofstream list{folder / "list.txt"};
+    u32 total = 0;
     u32 count = 0;
     image_lru_cache.ForEachItemBelow(gc_tick, [&](Image& image) {
-        if (image.tick + RecentTicks < gc_tick || True(image.flags & ImageFlagBits::GpuModified) ||
-            image.info.num_samples > 1 || image.info.props.is_volume) {
+        if (True(image.flags & ImageFlagBits::GpuModified) || image.info.num_samples > 1 ||
+            image.info.props.is_volume || !has_alpha(image.info.pixel_format) ||
+            image.info.size.width > 2048 || image.info.size.height > 2048) {
             return;
         }
-        replacer.DumpToFolder(image, TextureReplacer::Hash(image), folder);
-        ++count;
+        const u64 hash = TextureReplacer::Hash(image);
+        list << fmt::format("{:016x} {}x{} {} tick {} of {}\n", hash, image.info.size.width,
+                            image.info.size.height, vk::to_string(image.info.pixel_format),
+                            image.tick, gc_tick);
+        ++total;
+        if (seen.insert(hash).second) {
+            replacer.DumpToFolder(image, hash, folder);
+            ++count;
+        }
     });
-    LOG_INFO(Render_Vulkan, "Frame dump: {} textures to {}", count, folder.string());
+    LOG_INFO(Render_Vulkan, "Frame dump: {} of {} pictures with alpha are new, to {}", count, total,
+             folder.string());
 }
 
 void TextureCache::RunGarbageCollector() {

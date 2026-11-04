@@ -29,10 +29,14 @@ LABELS = {
     0xF087: "LMB",  # R2: shoot
     0xF089: "[Q]",  # Touchpad: power upgrades (Q and B both press it; the icons show Q)
     0xF08A: "WSD",  # Left stick: move
+    0xF08B: "[C]",  # L3: photo mode start and exit
     0xF08C: "Mse",  # Right stick: look
+    0xF08D: "[V]",  # R3: photo mode reset
     0xF08E: "Spc",  # Cross in menus: confirm
     0xF08F: "[E]",  # Circle in menus: back
+    0xF091: "Nm6",  # D-pad right (u_btn_dpad_right)
     0xF092: "Nm8",  # D-pad up (u_btn_dpad_up): phone -> numpad 8
+    0xF093: "Nm4",  # D-pad left (u_btn_dpad_left)
     0xF094: "C+V",  # L3 + R3: karma bomb (C is L3, V a second R3 key)
     0xF09B: "RMB",  # Zoom
 }
@@ -41,6 +45,33 @@ LABELS = {
 CONTEXT_LABELS = {
     0xF081: [("drop down", "Ctl"), ("climb down", "Ctl")],
 }
+
+# A glyph that is the whole string: u_btn_dpad_down is U+F094, as the karma bomb is in sentences.
+ALONE_LABELS = {0xF094: "Nm2"}
+
+# Whole strings about holding the controller. Delete turns graffiti aim on and, held, shakes; the
+# mouse aims the can; left click sprays (src/sdl_window.cpp, src/input/input_mouse.cpp).
+KBM_STRINGS = {
+    "Use a one-handed vertical grip on your wireless controller":
+        "Press Delete to hold the can, then aim it with the mouse",
+    "Hold out your spray-paint can": "Press Delete to hold your can",
+    "Shake": "[Del]",
+    "Rattle Spraypaint Can": "Hold Delete to Rattle",
+    "Rattle Spray Can": "Hold Delete Key",
+    "Rattle Controller": "Hold Del to Shake",
+    "Hold Sideways": "Press Delete",
+    "Hold Spray Can Sideways": "Press Delete, Aim Mouse",
+    "Hold Wireless Controller Sideways": "Press Delete, Then Aim With Mouse",
+}
+
+# Sticks and buttons named in words next to the glyph's label (these run after the labels).
+KBM_PHRASES = [
+    ("pull back on the Left Stick WSD", "hold S"),
+    ("the Left Stick WSD", "W A S D"),
+    ("Left Stick WSD", "W A S D"),
+    ("Right Stick Mse", "the mouse"),
+    ("press L3 button", "press C"),
+]
 
 # Prompts that name the touchpad in words. Whole strings shown centered on screen are reworded to
 # their exact length; elsewhere the phrase is swapped and the string ends in spaces, which don't
@@ -79,6 +110,8 @@ def patch(data: bytes) -> tuple[bytes, dict[int, int]]:
         for ch in text:
             size = len(ch.encode("utf-8"))
             label = LABELS.get(ord(ch))
+            if text == ch:
+                label = ALONE_LABELS.get(ord(ch), label)
             for phrase, context_label in CONTEXT_LABELS.get(ord(ch), []):
                 if phrase in text.lower():
                     label = context_label
@@ -101,14 +134,17 @@ def rewrite_touchpad_text(out: bytearray) -> int:
             text = run.group().decode("utf-8")
         except UnicodeDecodeError:
             continue
-        if "Touch Pad" not in text:
+        new = KBM_STRINGS.get(text, text)
+        if "Touch Pad" in new:
+            for old, replacement in WHOLE_STRINGS.items():
+                assert len(old) == len(replacement), (old, replacement)
+                new = new.replace(old, replacement)
+            for old, replacement in PHRASES:
+                new = new.replace(old, replacement)
+        for old, replacement in KBM_PHRASES:
+            new = new.replace(old, replacement)
+        if new == text:
             continue
-        new = text
-        for old, replacement in WHOLE_STRINGS.items():
-            assert len(old) == len(replacement), (old, replacement)
-            new = new.replace(old, replacement)
-        for old, replacement in PHRASES:
-            new = new.replace(old, replacement)
         size = len(run.group())
         encoded = new.encode("utf-8")
         assert len(encoded) <= size, new

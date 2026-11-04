@@ -58,6 +58,7 @@ struct DrainStats {
     std::array<std::array<u32, 2>, 8> label_waits_by_kind{};
     std::array<std::array<u64, 2>, 8> label_wait_ns_by_kind{};
     std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
+    std::array<u32, 256> between_draws{};
 
     void Report(Render::Vk::Rasterizer* rasterizer) {
         const auto now = std::chrono::steady_clock::now();
@@ -84,6 +85,25 @@ struct DrainStats {
         }
         if (submit_done != 0) {
             counts.emplace_back(submit_done, "submissions done");
+        }
+        {
+            std::vector<std::pair<u32, std::string>> between;
+            for (u32 op = 0; op < between_draws.size(); ++op) {
+                if (between_draws[op] != 0) {
+                    const auto name = magic_enum::enum_name(static_cast<PM4ItOpcode>(op));
+                    between.emplace_back(between_draws[op], name.empty()
+                                                                ? fmt::format("{:#x}", op)
+                                                                : std::string{name});
+                }
+            }
+            std::ranges::sort(between, std::greater{}, &std::pair<u32, std::string>::first);
+            std::string listed;
+            for (size_t i = 0; i < std::min<size_t>(between.size(), 10); ++i) {
+                listed += fmt::format("{}{} x{}", i == 0 ? "" : ", ", between[i].second,
+                                      between[i].first);
+            }
+            LOG_INFO(Render, "Graphics packets other than draws and registers over 10 s: {}",
+                     listed);
         }
         std::ranges::sort(counts, std::greater{}, &std::pair<u32, std::string>::first);
         std::string text;
@@ -575,6 +595,40 @@ bool UnorderedOpcode(PM4ItOpcode opcode) {
     }
 }
 
+/// Draws neither wait nor flush caches: only other packets can make what a draw wrote visible
+/// to the texture reads of the next (Liverpool::GuestFlushEpoch).
+bool DrawOpcode(PM4ItOpcode opcode) {
+    switch (opcode) {
+    case PM4ItOpcode::DrawIndex2:
+    case PM4ItOpcode::DrawIndexOffset2:
+    case PM4ItOpcode::DrawIndexAuto:
+    case PM4ItOpcode::DrawIndirect:
+    case PM4ItOpcode::DrawIndirectMulti:
+    case PM4ItOpcode::DrawIndexIndirect:
+    case PM4ItOpcode::DrawIndexIndirectMulti:
+    case PM4ItOpcode::DrawIndexIndirectCountMulti:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// Packets that can flush the colour caches, which makes what a draw wrote visible to the
+/// texture reads of the next (Liverpool::GuestFlushEpoch).
+bool CacheOpcode(PM4ItOpcode opcode) {
+    switch (opcode) {
+    case PM4ItOpcode::SurfaceSync:
+    case PM4ItOpcode::AcquireMem:
+    case PM4ItOpcode::EventWrite:
+    case PM4ItOpcode::EventWriteEop:
+    case PM4ItOpcode::EventWriteEos:
+    case PM4ItOpcode::ReleaseMem:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // Fences, labels and DMA run in order with the draws and dispatches before them
 // (Rasterizer::RunInOrder): on the draw recording thread when the draw pipeline is in use, so
 // the guest sees a fence only once the work before it was recorded, as it did when the GPU
@@ -856,6 +910,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             const PM4ItOpcode opcode = header->type3.opcode;
             if (!UnorderedOpcode(opcode)) {
                 ++guest_sync_epoch;
+                if (!DrawOpcode(opcode)) {
+                    ++drain_stats.between_draws[static_cast<u32>(opcode) & 0xFF];
+                    if (CacheOpcode(opcode)) {
+                        ++guest_flush_epoch;
+                    }
+                }
             }
             if (rasterizer && !PipelinedOpcode(opcode, header, guest_markers_enabled) &&
                 rasterizer->DrainDrawPipe()) {

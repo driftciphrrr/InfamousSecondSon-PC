@@ -463,6 +463,12 @@ private:
     bool unordered_dispatch{};
     bool unordered_dispatches_allowed{true};
     u64 last_dispatch_sync_epoch{~0ULL};
+    /// A draw sampling its own target needs no barrier from the last such draw of it if the game
+    /// flushed nothing since: it couldn't rely on seeing that draw's writes on the console, and
+    /// the barriers ended ~130 render passes a frame. INFAMOUS_FEEDBACK_KEEP=0 turns it off.
+    [[nodiscard]] bool FeedbackKept(const Render::Image& image);
+    u64 feedback_kept{};
+    u64 feedback_barriers{};
 
     s32 last_dispatch_queue{-1};
     u32 last_dispatch_groups{~0u};
@@ -748,6 +754,7 @@ private:
     /// Stage A's queue and sync epoch for the packet stage B is running (IsUnorderedDispatch).
     s32 pipe_queue{};
     u64 pipe_sync_epoch{};
+    u64 pipe_flush_epoch{};
     std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS> pipe_cb_extent{};
     AmdGpu::CbDbExtent pipe_db_extent{};
     AmdGpu::Liverpool::DrawState pipe_state{};

@@ -1762,6 +1762,7 @@ struct PipePacket {
     u16 front;
     u16 num_stages;
     u64 sync_epoch;
+    u64 flush_epoch;
     /// The pipeline looked up ahead, or null.
     const Pipeline* pipeline;
     /// Stage A's register state serials at the draw.
@@ -1906,6 +1907,7 @@ void Rasterizer::HandOver(PipeKind kind, bool is_indexed, u32 index_offset,
         .front = static_cast<u16>(front),
         .num_stages = static_cast<u16>(num_stages),
         .sync_epoch = liverpool->GuestSyncEpoch(),
+        .flush_epoch = liverpool->GuestFlushEpoch(),
         .pipeline = looked_up,
         .state_serial = dirty.state_serial,
         .nondynamic_serial = dirty.nondynamic_serial,
@@ -2067,6 +2069,7 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
 
     rasterizer->pipe_queue = packet.queue;
     rasterizer->pipe_sync_epoch = packet.sync_epoch;
+    rasterizer->pipe_flush_epoch = packet.flush_epoch;
     rasterizer->pipe_serials = {packet.state_serial, packet.nondynamic_serial,
                                 packet.pipeline_serial, packet.last_bump_word};
     if (kind == PipeKind::Draw) {
@@ -2927,6 +2930,17 @@ void Rasterizer::ResetBindings(bool is_compute) {
     needs_barrier = false;
 }
 
+bool Rasterizer::FeedbackKept(const Render::Image& image) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("INFAMOUS_FEEDBACK_KEEP");
+        return !(env && env[0] == '0');
+    }();
+    const u64 epoch = DrawPipe::OnStageB() ? pipe_flush_epoch : liverpool->GuestFlushEpoch();
+    return enabled && image.feedback_epoch == epoch && Render::FastPaths::Enabled() &&
+           AB_TEST_ON("feedback_keep") && image.backing->subresource_states.empty() &&
+           image.backing->state.layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT;
+}
+
 bool Rasterizer::IsUnorderedDispatch(u32 groups) {
     // On the draw recording thread, where stage A was when it handed the dispatch over.
     const bool on_b = DrawPipe::OnStageB();
@@ -3670,9 +3684,15 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             // storage and feedback loop doesn't make sense for them
             if ((binding.force_general || binding.is_target) && !image.info.props.is_depth) {
                 if (instance.IsAttachmentFeedbackLoopLayoutSupported() && image.binding.is_target) {
-                    needs_barrier |= runtime.Transit(
-                        &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
-                        vk::PipelineStageFlagBits2::eAllGraphics, vk::AccessFlagBits2::eShaderRead);
+                    if (FeedbackKept(image)) {
+                        ++feedback_kept;
+                    } else {
+                        ++feedback_barriers;
+                        needs_barrier |= runtime.Transit(
+                            &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
+                            vk::PipelineStageFlagBits2::eAllGraphics,
+                            vk::AccessFlagBits2::eShaderRead);
+                    }
                 } else {
                     needs_barrier |= runtime.Transit(
                         &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
@@ -4004,6 +4024,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         if (image->binding.is_bound) {
             ASSERT_MSG(!image->binding.force_general,
                        "Having image both as storage and render target is unsupported");
+            const bool kept = FeedbackKept(*image);
+            if (!kept) {
             runtime.FlushBarriers();
             // Sampled and attached but not written (write mask 0): only reads, which share the
             // feedback layout without a barrier between the draws.
@@ -4017,6 +4039,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                                     ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
                                     : vk::ImageLayout::eGeneral,
                                 vk::PipelineStageFlagBits2::eColorAttachmentOutput, access);
+            }
+            image->feedback_epoch =
+                DrawPipe::OnStageB() ? pipe_flush_epoch : liverpool->GuestFlushEpoch();
             attachment_feedback_loop = true;
         } else {
             needs_barrier |= runtime.Transit(image, vk::ImageLayout::eColorAttachmentOptimal,
@@ -5249,6 +5274,7 @@ bool Rasterizer::RunRepeatStretch() {
             std::memcpy(&packet, stretch_packets[to - 1], sizeof(packet));
             pipe_queue = packet.queue;
             pipe_sync_epoch = packet.sync_epoch;
+            pipe_flush_epoch = packet.flush_epoch;
 
             pipe_serials = {packet.state_serial, packet.nondynamic_serial, packet.pipeline_serial,
                             packet.last_bump_word};
@@ -5486,6 +5512,12 @@ void Rasterizer::LogDrawWorkers() {
                                 s.memory_by[i] / frames);
         }
     }
+    LOG_INFO(Render_Vulkan,
+             "Draw workers: stage B's draws by the stop before them: {}", lost);
+    LOG_INFO(Render_Vulkan,
+             "Feedback draws a frame: {:.1f} kept the render pass (nothing flushed since the last), "
+             "{:.1f} with barriers",
+             std::exchange(feedback_kept, 0) / frames, std::exchange(feedback_barriers, 0) / frames);
     worker_stats = {.log_frame = frame};
 }
 

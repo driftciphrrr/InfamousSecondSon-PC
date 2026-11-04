@@ -170,6 +170,8 @@ public:
     SmallVector<BackingImage, 2> backing_images;
     BackingImage* backing{};
     u64 image_uid{};
+    /// Liverpool::GuestFlushEpoch of its last barrier as a target sampled by its own draw.
+    u64 feedback_epoch{~u64{0}};
     u64 lru_id{};
     u64 tick_accessed_last{};
     u64 hash{};

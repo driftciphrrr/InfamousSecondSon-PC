@@ -227,6 +227,13 @@ public:
     u64 GuestSyncEpoch() const {
         return guest_sync_epoch;
     }
+
+    /// As GuestSyncEpoch for the graphics queue, without its draws: what a draw wrote to a target
+    /// isn't visible to a draw sampling it with no such packet between them on the console, as
+    /// its colour caches aren't coherent with its texture reads. GPU command thread only.
+    u64 GuestFlushEpoch() const {
+        return guest_flush_epoch;
+    }
     s32 CurrentQueue() const {
         return curr_qid;
     }
@@ -370,6 +377,7 @@ private:
     std::thread::id gpu_id;
     s32 curr_qid{-1};
     u64 guest_sync_epoch{};
+    u64 guest_flush_epoch{};
 
     /// Set right before an indirect buffer's ProcessGraphics starts, which then doesn't count as
     /// a new submission for hot pages.

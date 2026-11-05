@@ -5916,8 +5916,11 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
     Common::Perf::Count(Common::Perf::Counter::Draws);
     Common::Perf::Count(Common::Perf::Counter::RepeatDraws);
     ++w.draws;
+    // A stage without its bit compared equal above.
     for (u32 i = 0; i < w.programs.size(); ++i) {
-        std::memcpy(&w.programs[i], regs.ProgramForStage(i), sizeof(AmdGpu::ShaderProgram));
+        if (changed >> i & 1) {
+            std::memcpy(&w.programs[i], regs.ProgramForStage(i), sizeof(AmdGpu::ShaderProgram));
+        }
     }
     w.num_instances = instances;
     w.state_serial = packet.state_serial;

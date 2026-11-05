@@ -362,9 +362,12 @@ void Scheduler::CollectGpuTimes() {
             LOG_INFO(Render_Vulkan, "VRAM: {} MB used of a {} MB budget ({} MB at startup)",
                      instance.GetDeviceMemoryUsage() >> 20, instance.GetLiveMemoryBudget() >> 20,
                      instance.GetTotalMemoryBudget() >> 20);
-            if (const auto state = NvidiaGpuState(); !state.empty()) {
-                LOG_INFO(Render_Vulkan, "{}", state);
-            }
+            // NVML's six driver queries: not on a thread the frame waits for.
+            Common::Perf::RunInBackground([] {
+                if (const auto state = NvidiaGpuState(); !state.empty()) {
+                    LOG_INFO(Render_Vulkan, "{}", state);
+                }
+            });
         }
     }
     while (!submitted_timestamps.empty() &&

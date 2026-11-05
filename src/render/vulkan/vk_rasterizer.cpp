@@ -45,6 +45,10 @@ struct Rasterizer::DrawWorker {
     u32 end{};
     u32 made{};
     bool stopped{};
+    /// The part ending the run keeps which register blocks its packets wrote, all of the run's:
+    /// stage B takes the state after the run from it (see RunRepeatStretch).
+    bool ends_run{};
+    std::array<u64, AmdGpu::RegDirty::NumMaskWords> run_touched{};
     /// The packet the part stopped at (`end` if it didn't).
     u32 stop_at{};
     /// Why it stopped for good: a reason it can't go on after (0), no piece left (1), its last draw (2).
@@ -794,10 +798,16 @@ constexpr std::array<std::string_view, NumRepeatReasons> RepeatReasonNames = {
 /// Whether draws of either pipeline begin the same rendering from the same registers: the
 /// attachments BeginRendering makes come from the targets and these key fields only.
 bool RenderCompatible(const GraphicsPipelineKey& a, const GraphicsPipelineKey& b) {
+    // Write masks are dynamic state. Only a target written by one and not the other may change
+    // how it is attached (layouts, access).
+    for (size_t cb = 0; cb < a.write_masks.size(); ++cb) {
+        if (!a.write_masks[cb] != !b.write_masks[cb]) {
+            return false;
+        }
+    }
     return a.mrt_mask == b.mrt_mask && a.color_samples == b.color_samples &&
-           a.write_masks == b.write_masks && a.num_samples == b.num_samples &&
-           a.depth_samples == b.depth_samples && a.z_format == b.z_format &&
-           a.stencil_format == b.stencil_format;
+           a.num_samples == b.num_samples && a.depth_samples == b.depth_samples &&
+           a.z_format == b.z_format && a.stencil_format == b.stencil_format;
 }
 
 /// Whether a draw of this pipeline can be the draw before of a repeat (RememberRepeatDraw).
@@ -5049,8 +5059,13 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
     w.cs_regs = pipe_cs_regs;
     w.cb_extent = pipe_cb_extent;
     w.db_extent = pipe_db_extent;
+    w.ends_run = w.end == stretch_packets.size();
+    if (w.ends_run) {
+        w.run_touched = {};
+    }
+    u64* const run_touched = w.ends_run ? w.run_touched.data() : nullptr;
     for (u32 i = 0; i < w.begin; ++i) {
-        ApplyPacketState(stretch_packets[i], *w.regs, w.cb_extent, w.db_extent);
+        ApplyPacketState(stretch_packets[i], *w.regs, w.cb_extent, w.db_extent, run_touched);
     }
     w.dynamic_state = {};
     w.dynamic_state.Invalidate();
@@ -5472,6 +5487,26 @@ bool Rasterizer::RunRepeatStretch() {
         }
     }
     lap(worker_stats.ns_replay);
+    // The registers after the run: the part ending it holds them, having gone through all its
+    // packets, so only the blocks they wrote are copied instead of every packet applied again
+    // (~10k a frame). A part that stopped didn't get to the end.
+    if (DrawWorker& tail = part_worker(parts - 1);
+        applied < count && tail.ends_run && !tail.stopped && AB_TEST_ON("run_regs_copy")) {
+        const u32* from = tail.regs->reg_array.data();
+        u32* to = pipe_regs->reg_array.data();
+        for (u32 word = 0; word < tail.run_touched.size(); ++word) {
+            pipe_regs_touched[word] |= tail.run_touched[word];
+            for (u64 bits = tail.run_touched[word]; bits != 0; bits &= bits - 1) {
+                const u32 block = word * 64 + static_cast<u32>(std::countr_zero(bits));
+                std::memcpy(to + block * AmdGpu::RegDirty::BlockWords,
+                            from + block * AmdGpu::RegDirty::BlockWords,
+                            AmdGpu::RegDirty::BlockWords * sizeof(u32));
+            }
+        }
+        pipe_cb_extent = tail.cb_extent;
+        pipe_db_extent = tail.db_extent;
+        applied = count;
+    }
     apply_to(count);
     ++worker_stats.stretches;
     // The segments set their own state in the command buffer.
@@ -5581,7 +5616,8 @@ void Rasterizer::LogDrawWorkers() {
 bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
     PipePacket packet;
     std::memcpy(&packet, data, sizeof(packet));
-    ApplyPacketState(data, *w.regs, w.cb_extent, w.db_extent);
+    ApplyPacketState(data, *w.regs, w.cb_extent, w.db_extent,
+                     w.ends_run ? w.run_touched.data() : nullptr);
     const auto* pipeline = static_cast<const GraphicsPipeline*>(packet.pipeline);
     const bool is_indirect = static_cast<PipeKind>(packet.kind) == PipeKind::DrawIndirect;
     IndirectDraw indirect{};

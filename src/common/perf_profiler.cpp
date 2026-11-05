@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <fmt/format.h>
@@ -363,6 +365,38 @@ u64 Total(Counter counter) {
     return SumThreadCounters(static_cast<size_t>(counter));
 }
 
+void RunInBackground(std::function<void()> work) {
+    struct Queue {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::deque<std::function<void()>> jobs;
+    };
+    // Never freed, and its thread never joined: logging at exit may still post here.
+    static Queue* const queue = [] {
+        auto* q = new Queue;
+        std::thread([q] {
+            SetCurrentThreadName("InfamousSecondSon:PerfReports");
+            SetCurrentThreadPriority(ThreadPriority::Low);
+            while (true) {
+                std::function<void()> job;
+                {
+                    std::unique_lock lock{q->mutex};
+                    q->cv.wait(lock, [q] { return !q->jobs.empty(); });
+                    job = std::move(q->jobs.front());
+                    q->jobs.pop_front();
+                }
+                job();
+            }
+        }).detach();
+        return q;
+    }();
+    {
+        std::scoped_lock lock{queue->mutex};
+        queue->jobs.push_back(std::move(work));
+    }
+    queue->cv.notify_one();
+}
+
 void OnFlip() {
     auto& state = flip_state;
     const auto now = Clock::now();
@@ -606,7 +640,11 @@ void OnFlip() {
         LOG_INFO(Render, "Perf: host GPU the limit in {:.0f}% of frames (busy {:.0f}% of the time)",
                  static_cast<double>(gpu_bound_frames) * 100.0 / frames, gpu_load_ema * 100.0);
         gpu_bound_frames = 0;
-        {
+        // The thread snapshot walks all threads of the PC, and on this thread it held the next
+        // flip: one frame of ~50 ms in every 10 s window of the 11-04 log, right after this line,
+        // 30 ms of it the GPU thread waiting to get a frame back. Timed where it runs, as it may
+        // wait in the queue.
+        RunInBackground([] {
             static Clock::time_point last_threads{};
             const auto now_threads = Clock::now();
             if (last_threads != Clock::time_point{}) {
@@ -617,7 +655,7 @@ void OnFlip() {
                 ThreadCpuReport(1.0);
             }
             last_threads = now_threads;
-        }
+        });
         if (const char* ab = std::getenv("INFAMOUS_AB")) {
             // The window just summed ran in this phase; the next runs in the other.
             const bool was_b = AbTest::phase_b.load(std::memory_order_relaxed);

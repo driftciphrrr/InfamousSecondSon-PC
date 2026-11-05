@@ -992,6 +992,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 
                 const bool changed = std::memcmp(&regs.reg_array[reg_addr], payload,
                                                  (count - 1) * sizeof(u32)) != 0;
+                // Write masks changing with the same targets written to (~40 a frame): a run
+                // of draws goes on with another pipeline. INFAMOUS_MASK_KEEP_RUN=0 off.
+                static const bool mask_keep_run = [] {
+                    const char* env = std::getenv("INFAMOUS_MASK_KEEP_RUN");
+                    return !(env && env[0] == '0');
+                }();
+                const bool keeps_targets =
+                    mask_keep_run && reg_addr >> 1 == RegDirty::TargetMaskWord >> 1 &&
+                    RegDirty::KeepsTargets(reg_addr, count - 1,
+                                           regs.reg_array[RegDirty::TargetMaskWord], payload);
                 std::memcpy(&regs.reg_array[reg_addr], payload, (count - 1) * sizeof(u32));
                 // VGT_INDX_OFFSET (the base vertex) set alone is per draw: nothing worked out
                 // from the state serial reads it (GetDrawOffsets reads it for each draw), and
@@ -1000,6 +1010,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     static_cast<u32>(offsetof(Regs, index_offset) / sizeof(u32));
                 if (count - 1 == 1 && reg_addr == IndexOffsetWord) {
                     pipe_dirty.MarkBlocks(reg_addr, 1);
+                } else if (keeps_targets) {
+                    pipe_dirty.MarkPipelineOnly(reg_addr, count - 1, changed);
                 } else {
                     pipe_dirty.Mark(reg_addr, count - 1, changed);
                 }

@@ -243,14 +243,26 @@ struct RegDirty {
     static constexpr u32 BlendControlFirstWord =
         static_cast<u32>(offsetof(Regs, blend_control) / sizeof(u32));
     static constexpr u32 BlendControlEndWord = BlendControlFirstWord + NUM_COLOR_BUFFERS;
+    /// DB_DEPTH_BOUNDS_MIN/MAX, DB_STENCIL_CONTROL and PA_SC_WINDOW_SCISSOR_TL/BR: only read for
+    /// dynamic state (UpdateDepthStencilState, UpdateViewportScissorState). Written ~60 times a
+    /// frame at the low end of the 11-04 log, each ending a repeat chain and a worker run.
+    static constexpr u32 DepthBoundsWord =
+        static_cast<u32>(offsetof(Regs, depth_bounds_min) / sizeof(u32));
+    static constexpr u32 StencilControlWord =
+        static_cast<u32>(offsetof(Regs, stencil_control) / sizeof(u32));
+    static constexpr u32 WindowScissorWord =
+        static_cast<u32>(offsetof(Regs, window_scissor) / sizeof(u32));
+    static constexpr bool OnlyDynamicStateReads(u32 word, u32 count) {
+        return (word >= DepthBoundsWord && word + count <= DepthBoundsWord + 2) ||
+               (word >= WindowScissorWord && word + count <= WindowScissorWord + 2) ||
+               // Up to the stencil references after it.
+               (word >= StencilControlWord && word + count <= StencilRefWord + 2);
+    }
     static constexpr bool PipelineIrrelevant(u32 word, u32 count) {
-        return (word == StencilRefWord && count <= 2) ||
-               (word == StencilRefWord + 1 && count == 1) ||
-               (word == DepthControlWord && count == 1);
+        return OnlyDynamicStateReads(word, count) || (word == DepthControlWord && count == 1);
     }
     static constexpr bool DynamicOnly(u32 word, u32 count) {
-        return (word == StencilRefWord && count <= 2) ||
-               (word == StencilRefWord + 1 && count == 1) ||
+        return OnlyDynamicStateReads(word, count) ||
                (word == PolygonControlWord && count == 1) ||
                (word >= PsInputsFirstWord && word + count <= PsInputsEndWord) ||
                (word == DepthShaderControlWord && count == 1) ||
@@ -273,6 +285,36 @@ struct RegDirty {
                 ++nondynamic_serial;
                 last_bump_word = word;
             }
+        }
+    }
+
+    /// CB_TARGET_MASK and CB_SHADER_MASK, written alone, with every target that was written to
+    /// still written to and none added: the same attachments, another pipeline. See
+    /// RenderCompatible.
+    static constexpr u32 TargetMaskWord =
+        static_cast<u32>(offsetof(Regs, color_target_mask) / sizeof(u32));
+    static constexpr bool KeepsTargets(u32 word, u32 count, u32 old_mask, const u32* values) {
+        if (word == TargetMaskWord + 1 && count == 1) {
+            return true;
+        }
+        if (word != TargetMaskWord || count == 0 || count > 2) {
+            return false;
+        }
+        const u32 now = values[0];
+        for (u32 cb = 0; cb < NUM_COLOR_BUFFERS; ++cb) {
+            if ((((old_mask >> (cb * 4)) & 0xF) == 0) != (((now >> (cb * 4)) & 0xF) == 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// A write of registers only the pipeline key reads, the render targets staying as they are.
+    void MarkPipelineOnly(u32 word, u32 count, bool changed) {
+        MarkBlocks(word, count);
+        if (changed && count != 0) {
+            ++state_serial;
+            ++pipeline_serial;
         }
     }
 

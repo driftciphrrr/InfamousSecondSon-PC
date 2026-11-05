@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <functional>
 
 #include "common/types.h"
 
@@ -167,6 +168,10 @@ u64 Total(Counter counter);
 
 /// Called once per presented guest frame.
 void OnFlip();
+
+/// Runs slow reporting (system calls, driver queries) on a thread of its own at low priority,
+/// in order, so the flip and recording threads never wait for it.
+void RunInBackground(std::function<void()> work);
 
 /// Number of the guest frame being made, counted from the first flip.
 u64 FrameNumber();

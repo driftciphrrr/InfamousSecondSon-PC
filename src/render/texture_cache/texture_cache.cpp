@@ -1166,7 +1166,9 @@ void TextureCache::CollectImagesForSlots() {
 }
 
 void TextureCache::GarbageCollectImages() {
-    if (instance.CanReportMemoryUsage()) {
+    // Asking the driver goes down to the OS, twice, at each submission done on stage B. The sum
+    // kept by image allocations does in between.
+    if (instance.CanReportMemoryUsage() && gc_tick % 16 == 0) {
         total_used_memory = instance.GetDeviceMemoryUsage();
         // The limits below come from the budget at startup. Memory other programs took since,
         // like a browser, counts as used: an 8 GB card overflowed into system memory in a

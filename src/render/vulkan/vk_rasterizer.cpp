@@ -2948,6 +2948,24 @@ void Rasterizer::ResetBindings(bool is_compute) {
     needs_barrier = false;
 }
 
+/// Draws marking stencil and draws sampling the depth of the same target took turns between the
+/// two read-only depth layouts: ~53 barriers a frame each way (11-05 log), each ending the render
+/// pass. The stencil attachment layout allows both, depth being read-only in it and sampled by
+/// depth aspect views, so a target in it stays there while it is the target.
+/// INFAMOUS_DEPTH_STENCIL_KEEP=0 off.
+static bool DepthStencilKeep() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("INFAMOUS_DEPTH_STENCIL_KEEP");
+        return !(env && env[0] == '0');
+    }();
+    return enabled && Render::FastPaths::Enabled() && AB_TEST_ON("depth_stencil_keep");
+}
+
+static bool InStencilAttachmentLayout(const Render::Image& image) {
+    return image.info.props.has_stencil && image.backing->subresource_states.empty() &&
+           image.backing->state.layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal;
+}
+
 bool Rasterizer::FeedbackKept(const Render::Image& image) {
     static const bool enabled = [] {
         const char* env = std::getenv("INFAMOUS_FEEDBACK_KEEP");
@@ -3723,6 +3741,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                         &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
                         vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
                         desc.view_info.range);
+                } else if (image.info.props.is_depth && binding.is_target &&
+                           InStencilAttachmentLayout(image) && DepthStencilKeep() &&
+                           LiverpoolToVK::IsFormatDepthCompatible(image_view.info.format)) {
+                    // Its own depth, read-only in this layout: visible to shaders since the
+                    // barrier into it (BeginRendering).
                 } else {
                     // The read-only depth layout is the one BeginRendering gives a depth target
                     // it doesn't write, so a draw sampling its own depth needs no barrier.
@@ -3883,6 +3906,11 @@ bool Rasterizer::RenderMemoMatches(const GraphicsPipeline* pipeline) {
         return false;
     }
     if (depth_id && (depth_desc.view_info != render_memo.depth_view || !usable(depth_id))) {
+        return false;
+    }
+    // A depth target may have stayed in or gone to another layout since (DepthStencilKeep).
+    if (depth_id && texture_cache.GetImage(depth_id).backing->state.layout !=
+                        render_memo.state.depth_stencil_attachment.image_layout) {
         return false;
     }
     // Images added or removed since only matter over the targets' memory: a target freed and
@@ -4113,8 +4141,13 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         // the render pass each time.
         const bool keep_writable = shared_reads && !image.binding.is_bound &&
                                    image.backing->state.layout == writable_layout;
+        const bool stencil_keep_on = shared_reads && DepthStencilKeep();
+        const bool keep_stencil_layout = stencil_keep_on && !desc.view_info.is_storage &&
+                                         !is_depth_clear && !is_stencil_clear &&
+                                         InStencilAttachmentLayout(image);
+        constexpr auto StencilLayout = vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal;
         const auto new_layout = desc.view_info.is_storage || keep_writable ? writable_layout
-                          : stencil_write ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
+                          : stencil_write || keep_stencil_layout ? StencilLayout
                           : has_stencil   ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                           : vk::ImageLayout::eDepthReadOnlyOptimal;
         const bool read_only = new_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
@@ -4123,10 +4156,24 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         if (!read_only || !shared_reads) {
             access |= vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
         }
-        needs_barrier |= runtime.Transit(&image, new_layout,
-                                         vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                                             vk::PipelineStageFlagBits2::eLateFragmentTests,
-                                         access, desc.view_info.range);
+        vk::PipelineStageFlags2 stages = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                         vk::PipelineStageFlagBits2::eLateFragmentTests;
+        if (stencil_keep_on && new_layout == StencilLayout) {
+            // Draws sample its depth in this layout without a barrier of their own.
+            stages |= vk::PipelineStageFlagBits2::eAllGraphics;
+            access |= vk::AccessFlagBits2::eShaderRead;
+        }
+        // Still the attachment of the open pass, in this layout: only the stencil is written, and
+        // draws of a pass see each other's in order. A barrier (write access is never current)
+        // would end the pass at every full draw.
+        const auto& open_depth = scheduler.GetRenderState().depth_stencil_attachment;
+        const bool open_in_layout = keep_stencil_layout && scheduler.OpenRenderPass() != 0 &&
+                                    open_depth.image_view == *image_view.image_view &&
+                                    open_depth.image_layout == StencilLayout;
+        if (!open_in_layout) {
+            needs_barrier |= runtime.Transit(&image, new_layout, stages, access,
+                                             desc.view_info.range);
+        }
 
         state.width = std::min<u32>(state.width, image.info.size.width);
         state.height = std::min<u32>(state.height, image.info.size.height);

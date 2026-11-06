@@ -145,6 +145,8 @@ public:
         u64 base_offset{};
         u64 size{};
         u64 used{};
+        /// Pages found rewritten in this run: their small bindings are just copied.
+        std::array<u64, 128> copy_pages{};
     };
 
     /// Written bindings found ready by the memo and not, since the last call.

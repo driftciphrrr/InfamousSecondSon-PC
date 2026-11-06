@@ -1318,6 +1318,21 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferForWorker(
         stream.used = at + size;
         return std::pair{static_cast<const Buffer*>(&stream_buffer), stream.base_offset + at};
     };
+    // The game's constants: ~10300 bindings a frame, 92% on a page already found rewritten in the
+    // frame (11-06 log). Each went through five tracker walks and a lock all parts share to reach
+    // the same copy. A page found so stays so for this run: nothing in a run marks memory GPU
+    // written (a written binding stops the part), and a copy is current whatever else changed.
+    // INFAMOUS_AB=rewrite_page_memo.
+    const u64 memo_page = device_addr >> 12;
+    const bool memo_fits = !is_texel_buffer && size != 0 &&
+                           size <= SMALL_REWRITE_ALWAYS_THRESHOLD &&
+                           ((device_addr + size - 1) >> 12) == memo_page;
+    u64& memo_slot = stream.copy_pages[memo_page % stream.copy_pages.size()];
+    if (memo_fits && memo_slot == memo_page && AB_TEST_ON("rewrite_page_memo")) {
+        Common::Perf::Count(Common::Perf::Counter::SmallBuffers);
+        Common::Perf::Count(Common::Perf::Counter::SmallBuffersRewritten);
+        return stream_copy();
+    }
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + std::max<u32>(size, 1) - 1) >> block_shift;
     // Arenas are only looked up: making one is for the draw recording thread.
@@ -1349,6 +1364,9 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferForWorker(
                         }
                     }
                     if (copy) {
+                        if (memo_fits && SmallRewriteAlwaysEnabled()) {
+                            memo_slot = memo_page;
+                        }
                         Common::Perf::Count(Common::Perf::Counter::SmallBuffersRewritten);
                         return stream_copy();
                     }

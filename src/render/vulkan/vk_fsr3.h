@@ -19,14 +19,28 @@
 
 namespace Render::Vk::Fsr3 {
 
-/// settings.ini fsr3 picked FSR 3 (INFAMOUS_UPSCALER = fsr3).
+/// settings.ini fsr3 picked FSR 3 at start (INFAMOUS_UPSCALER = fsr3).
 bool Wanted();
-/// ...and its frame generation (INFAMOUS_FSR3_FG = 1).
-bool FrameGenWanted();
 
-/// Instance creation: loads the DLL. False = not there or not loadable (DLSS path stays off).
+/// The upscaler in use is FSR 3, not DLSS (Dlss::g_user_on says whether either is on). PC settings
+/// switches it while playing.
+inline std::atomic<bool> g_active{false};
+inline bool Active() {
+    return g_active.load(std::memory_order_relaxed);
+}
+/// False while FSR 3 isn't loaded.
+void SetActive(bool active);
+/// The DLL loaded and the device is known.
+bool Ready();
+/// Generated frames are wanted now: FFX's swapchain has to be the one in use.
+bool FrameGenOn();
+/// Before a swapchain of FFX's is replaced by another's: generation off, so its present thread
+/// stops. Its contexts stay for the next time.
+void BeforeSwapchainChange();
+
+/// Instance creation: loads the DLL. False = not there or not loadable.
 bool Startup();
-/// The queues frame generation needs of the graphics family besides ours.
+/// The queues frame generation needs of the graphics family besides ours and Streamline's.
 Dlss::ExtraQueues RequiredQueues();
 /// After the device and its queues exist; true when FSR 3 can run.
 bool DeviceCreated(vk::Instance instance, vk::PhysicalDevice physical_device, vk::Device device,
@@ -45,9 +59,8 @@ void TagFrameGenInputs(vk::CommandBuffer cmdbuf, const Dlss::EvalImage& depth,
 void BeforePresent(u64 ready_tick);
 
 bool FrameGenAvailable();
-/// PC settings fsr3_fg while playing: generated frames shown or not (frame generation loaded at
-/// start).
-inline std::atomic<bool> g_fg_user{true};
+/// settings.ini / PC settings fsr3_fg: generated frames wanted while FSR 3 runs.
+inline std::atomic<bool> g_fg_user{false};
 /// FFX's swapchain functions while frame generation runs; null members = the driver's.
 const Dlss::SwapchainFunctions& Swapchain();
 /// FFX's present while frame generation runs, else null.

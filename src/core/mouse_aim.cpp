@@ -110,14 +110,29 @@ public:
 
 } // namespace
 
+namespace {
+/// settings.ini / PC settings mouse_aim. The hook stays in either way: with no motion handed to
+/// it the camera is the game's own, stick and all.
+std::atomic<int> g_on{-1};
+} // namespace
+
 bool Enabled() {
-    static const bool enabled = [] {
-        // On unless turned off (settings.ini mouse_aim = false): the hook only goes in when the
-        // game's camera code is the one it was made for.
+    int on = g_on.load(std::memory_order_relaxed);
+    if (on < 0) {
+        // On unless turned off (settings.ini mouse_aim = false).
         const char* v = std::getenv("INFAMOUS_MOUSE_AIM");
-        return v == nullptr || v[0] != '0';
-    }();
-    return enabled;
+        on = v == nullptr || v[0] != '0' ? 1 : 0;
+        g_on.store(on, std::memory_order_relaxed);
+    }
+    return on != 0;
+}
+
+void SetEnabled(bool on) {
+    g_on.store(on ? 1 : 0, std::memory_order_relaxed);
+    LOG_INFO(Core, "Mouse aim: {}", on ? "on" : "off");
+    if (Mailbox* const mb = g_mailbox.load(std::memory_order_acquire)) {
+        std::atomic_ref<u64>{mb->delta}.store(0, std::memory_order_relaxed);
+    }
 }
 
 bool Installed() {
@@ -126,7 +141,8 @@ bool Installed() {
 
 void InstallCameraHook(VAddr eboot_base, u64 eboot_size) {
 #ifdef MOUSE_AIM_SUPPORTED
-    if (!Enabled() || Installed()) {
+    // Goes in only when the game's camera code is the one it was made for, on or off for now.
+    if (Installed()) {
         return;
     }
     if (eboot_size < InvertYOffset + 1) {
@@ -264,7 +280,7 @@ void Tick() {
 void OnMouseMotion(float xrel, float yrel) {
     Mailbox* const mb = g_mailbox.load(std::memory_order_acquire);
     if (mb == nullptr || (xrel == 0.0f && yrel == 0.0f) ||
-        !g_live.load(std::memory_order_relaxed)) {
+        !g_live.load(std::memory_order_relaxed) || !Enabled()) {
         return;
     }
     g_last_motion_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(

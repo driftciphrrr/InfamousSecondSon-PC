@@ -391,12 +391,29 @@ bool Wanted() {
     return wanted;
 }
 
-bool FrameGenWanted() {
-    static const bool wanted = [] {
-        const char* v = std::getenv("INFAMOUS_FSR3_FG");
-        return Wanted() && v && v[0] == '1';
-    }();
-    return wanted;
+void SetActive(bool active) {
+    active = active && g_ready;
+    if (g_active.exchange(active, std::memory_order_relaxed) != active) {
+        Dlss::g_history_reset.store(true, std::memory_order_relaxed);
+        LOG_INFO(Render_Vulkan, "Upscaler: {}", active ? "FSR 3" : "not FSR 3");
+    }
+}
+
+bool Ready() {
+    return g_ready;
+}
+
+bool FrameGenOn() {
+    return g_fg_ok && Active() && g_fg_user.load(std::memory_order_relaxed);
+}
+
+void BeforeSwapchainChange() {
+    std::scoped_lock lock{g_fg_mutex};
+    if (g_fg_was_on) {
+        ConfigureFrameGen(false, g_fg_id);
+    }
+    g_prepared.clear();
+    g_fg_misses = 0;
 }
 
 bool Startup() {
@@ -405,9 +422,11 @@ bool Startup() {
         return g_loaded;
     }
     tried = true;
-    if (!Wanted() || !Dlss::Enabled()) {
+    if (!Dlss::Enabled()) {
         return false;
     }
+    const char* fg_env = std::getenv("INFAMOUS_FSR3_FG");
+    g_fg_user.store(fg_env && fg_env[0] == '1', std::memory_order_relaxed);
     const auto dll = ExeDir() / "amd_fidelityfx_vk.dll";
     std::error_code ec;
     if (!std::filesystem::is_regular_file(dll, ec)) {
@@ -431,15 +450,15 @@ bool Startup() {
         return false;
     }
     g_loaded = true;
-    LOG_INFO(Render_Vulkan, "FSR 3: {} loaded (frame generation {})", dll.string(),
-             FrameGenWanted() ? "asked for" : "off");
+    LOG_INFO(Render_Vulkan, "FSR 3: {} loaded (frame generation {} at start)", dll.string(),
+             g_fg_user.load(std::memory_order_relaxed) ? "on" : "off");
     return true;
 }
 
 Dlss::ExtraQueues RequiredQueues() {
     // FFX's swapchain: an async compute queue, a present queue and one that acquires images, all
     // of them used from its own threads.
-    return FrameGenWanted() ? Dlss::ExtraQueues{.graphics = 3} : Dlss::ExtraQueues{};
+    return g_loaded ? Dlss::ExtraQueues{.graphics = 3} : Dlss::ExtraQueues{};
 }
 
 bool DeviceCreated(vk::Instance instance, vk::PhysicalDevice physical_device, vk::Device device,
@@ -457,7 +476,7 @@ bool DeviceCreated(vk::Instance instance, vk::PhysicalDevice physical_device, vk
     }
     g_ready = true;
     LOG_INFO(Render_Vulkan, "FSR 3: ready");
-    if (FrameGenWanted()) {
+    if (queues.fsr3_first != 0) {
         const auto queue = [&](u32 index) {
             return VkQueueInfoFFXAPI{
                 .queue = static_cast<VkQueue>(device.getQueue(queues.family, index)),
@@ -466,16 +485,18 @@ bool DeviceCreated(vk::Instance instance, vk::PhysicalDevice physical_device, vk
             };
         };
         g_game_queue = {static_cast<VkQueue>(present_queue), queues.family, &GameQueueSubmit};
-        g_compute_queue = queue(queues.extra_first);
-        g_present_queue = queue(queues.extra_first + 1);
-        g_acquire_queue = queue(queues.extra_first + 2);
+        g_compute_queue = queue(queues.fsr3_first);
+        g_present_queue = queue(queues.fsr3_first + 1);
+        g_acquire_queue = queue(queues.fsr3_first + 2);
         g_swapchain_fns.create = &CreateSwapchain;
         g_swapchain_fns.destroy = &DestroySwapchain;
         g_swapchain_fns.get_images = &GetSwapchainImages;
         g_swapchain_fns.acquire = &AcquireNextImage;
         g_fg_ok = true;
         LOG_INFO(Render_Vulkan, "FSR 3: frame generation ready (queues {}..{} of family {})",
-                 queues.extra_first, queues.extra_first + 2, queues.family);
+                 queues.fsr3_first, queues.fsr3_first + 2, queues.family);
+    } else {
+        LOG_INFO(Render_Vulkan, "FSR 3: no frame generation, its queues don't fit this GPU's");
     }
     return true;
 }
@@ -558,8 +579,8 @@ void TagFrameGenInputs(vk::CommandBuffer cmdbuf, const Dlss::EvalImage& depth,
         return;
     }
     std::scoped_lock lock{g_fg_mutex};
-    if (!g_swapchain_ctx) {
-        return; // The swapchain isn't FFX's (yet).
+    if (!g_swapchain_ctx || !g_ffx_swapchain) {
+        return; // The swapchain isn't FFX's (yet, or now).
     }
     const u64 window = Dlss::g_window_extent.load(std::memory_order_relaxed);
     const VkExtent2D size{static_cast<u32>(window >> 32), static_cast<u32>(window & 0xFFFFFFFF)};
@@ -631,6 +652,9 @@ void BeforePresent(u64 ready_tick) {
         return;
     }
     std::scoped_lock lock{g_fg_mutex};
+    if (!g_ffx_swapchain) {
+        return; // Not FFX's swapchain now: Swapchain::ApplyLiveChanges makes it when wanted.
+    }
     // The newest frame prepared in this frame's work; older ones were never presented.
     u64 id = 0;
     while (ready_tick != 0 && !g_prepared.empty() && g_prepared.front().first <= ready_tick) {
@@ -643,7 +667,7 @@ void BeforePresent(u64 ready_tick) {
     // on again for each, FFX freed what the GPU still wrote to and the device was lost (11-02).
     // So a miss keeps things as they are, and only 10 in a row switch it off.
     const bool paused = Render::GameMenu::pause_mode.load(std::memory_order_relaxed);
-    const bool user_on = Dlss::g_user_on.load(std::memory_order_relaxed) &&
+    const bool user_on = Dlss::g_user_on.load(std::memory_order_relaxed) && Active() &&
                          g_fg_user.load(std::memory_order_relaxed);
     if (id != 0) {
         g_fg_misses = 0;
@@ -713,7 +737,7 @@ const Dlss::SwapchainFunctions& Swapchain() {
 }
 
 PFN_vkQueuePresentKHR PresentFunction() {
-    return g_fg_ok && g_swapchain_ctx ? &QueuePresent : nullptr;
+    return g_swapchain_ctx ? &QueuePresent : nullptr;
 }
 
 void SetPresentQueueMutex(std::mutex* mutex) {
@@ -730,7 +754,7 @@ PresentQueueHeld::~PresentQueueHeld() {
 
 void FrameGenFailed() {
     LOG_ERROR(Render_Vulkan, "FSR 3: frame generation off for this session");
-    g_swapchain_fns = {};
+    // Not cleared: Swapchain::Destroy goes by its own copy, and FrameGenOn is false from here.
     g_fg_ok = false;
 }
 

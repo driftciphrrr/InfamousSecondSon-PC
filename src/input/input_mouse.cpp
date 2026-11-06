@@ -89,7 +89,8 @@ void SetFingerHeld(bool held) {
 }
 
 bool MouseAimActive() {
-    return Core::MouseAim::Installed() && mouse_mode == MouseMode::Joystick &&
+    return Core::MouseAim::Installed() && Core::MouseAim::Enabled() &&
+           mouse_mode == MouseMode::Joystick &&
            mouse_joystick_binding != 1;
 }
 

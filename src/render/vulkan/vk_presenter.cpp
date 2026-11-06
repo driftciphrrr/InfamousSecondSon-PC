@@ -1089,6 +1089,8 @@ void Presenter::PresentNow(Frame* frame, bool is_reusing_frame, bool is_game_fra
         return;
     }
 
+    swapchain.ApplyLiveChanges();
+
     // Recreate the swapchain if the window was resized.
     if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
@@ -1320,10 +1322,8 @@ void Presenter::PresentNow(Frame* frame, bool is_reusing_frame, bool is_game_fra
     {
         std::scoped_lock submit_lock{Scheduler::PresentQueueMutex(instance)};
         const Fsr3::PresentQueueHeld held; // FFX's present submits under this lock too.
-        if (Fsr3::Wanted()) {
-            // Frame generation for this frame: configured as it is presented.
-            Fsr3::BeforePresent(frame->dlss_frame != 0 ? frame->ready_tick : 0);
-        }
+        // Frame generation for this frame: configured as it is presented.
+        Fsr3::BeforePresent(frame->dlss_frame != 0 ? frame->ready_tick : 0);
         locked = PresentClock::now();
         if (frame->dlss_frame != 0) {
             Dlss::PresentMarker(frame->dlss_frame, true);

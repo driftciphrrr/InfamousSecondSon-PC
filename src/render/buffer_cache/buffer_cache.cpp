@@ -1121,6 +1121,36 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             }
         }
         ++written_memo_misses;
+        // Not the same binding, as with the particle updates' moving ranges: 1150-1420 a frame went
+        // the long way in the 11-06 log, ~1 ms of the dispatches' 1.6 ms binding. The long way does
+        // nothing for one that's resident, not CPU modified and already all marked, so that's all
+        // that is asked of it: no upload walk and no marking. INFAMOUS_AB=written_ranges_fast.
+        if (!is_texel_buffer && AB_TEST_ON("written_ranges_fast")) {
+            const u64 first_page = first_block >> blocks_per_arena_page_shift;
+            const u64 last_page = last_block >> blocks_per_arena_page_shift;
+            const Buffer* const known = address_space[first_page];
+            if (known && known == address_space[last_page] && IsResident(first_block, last_block) &&
+                !memory_tracker->IsRegionCpuModified(device_addr, size) &&
+                gpu_modified_ranges.Contains(device_addr, size)) {
+                for (const auto& readback : readbacks) {
+                    if (readback->start < device_addr + size && device_addr < readback->end) {
+                        readback->stale.store(true);
+                    }
+                }
+                --written_memo_misses;
+                ++written_memo_hits;
+                MarkBlocksUsed(first_block, last_block);
+                if (track_written_bindings) {
+                    NoteWrittenBinding(device_addr, size);
+                }
+                *memo = {.addr = device_addr,
+                         .size = size,
+                         .texel = false,
+                         .arena = known,
+                         .gpu_generation = memo_gpu_generation};
+                return {known, known->Offset(device_addr)};
+            }
+        }
     }
     const auto* arena = GetArena(first_block, last_block);
     // Read-only memory the CPU modified that this command buffer already used would be uploaded

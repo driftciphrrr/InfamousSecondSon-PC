@@ -17,6 +17,8 @@
 namespace Core::MouseAim {
 
 bool Enabled();
+/// PC settings' Mouse Aim row: off, the mouse tilts the right stick as with the hook left out.
+void SetEnabled(bool on);
 
 /// Patches the eboot (base address) once all modules are loaded, before the game's entry.
 void InstallCameraHook(VAddr eboot_base, u64 eboot_size);

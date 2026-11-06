@@ -14,6 +14,7 @@
 #include "render/deferred_free.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/vulkan/vk_dlss.h"
+#include "render/vulkan/vk_fsr3.h"
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_platform.h"
 
@@ -638,10 +639,17 @@ bool Instance::CreateDevice() {
         LOG_WARNING(Render_Vulkan, "DLSS: {} more queues don't fit the family's {}", dlss_extra,
                     family_queues);
     }
+    // FSR 3 frame generation's three, after Streamline's: both load at start, as PC settings
+    // switches between them while playing. Without room FSR 3 still upscales.
+    const u32 sl_extra = dlss_queues_fit ? dlss_extra : 0;
+    const u32 fsr3_extra = dlss_device ? Fsr3::RequiredQueues().graphics : 0;
+    const bool fsr3_queues_fit = fsr3_extra != 0 &&
+                                 num_queues + sl_extra + fsr3_extra <= family_queues &&
+                                 num_queues + sl_extra + fsr3_extra <= queue_priorities.size();
     std::array<vk::DeviceQueueCreateInfo, 2> queue_infos{};
     queue_infos[0] = vk::DeviceQueueCreateInfo{
         .queueFamilyIndex = queue_family_index,
-        .queueCount = num_queues + (dlss_queues_fit ? dlss_extra : 0),
+        .queueCount = num_queues + sl_extra + (fsr3_queues_fit ? fsr3_extra : 0),
         .pQueuePriorities = queue_priorities.data(),
     };
     u32 queue_info_count = 1;
@@ -649,7 +657,10 @@ bool Instance::CreateDevice() {
         .family = queue_family_index,
         .own_index = 0,
         .extra_first = num_queues,
+        .fsr3_first = fsr3_queues_fit ? num_queues + sl_extra : 0,
     };
+    LOG_INFO(Render_Vulkan, "Queues of the family's {}: {} ours, {} Streamline's, {} FSR 3's",
+             family_queues, num_queues, sl_extra, fsr3_queues_fit ? fsr3_extra : 0);
     vk::PhysicalDeviceOpticalFlowFeaturesNV optical_flow_features{.opticalFlow = true};
     const bool optical_flow_extension = std::ranges::any_of(enabled_extensions, [](const char* e) {
         return std::strcmp(e, VK_NV_OPTICAL_FLOW_EXTENSION_NAME) == 0;

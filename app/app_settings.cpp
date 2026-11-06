@@ -617,9 +617,10 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     // fsr3 = off (default), native (anti-aliasing at the game's resolution), quality, balanced or
     // performance: AMD FSR 3.1 in DLSS's place, on any GPU (render/vulkan/vk_fsr3.h). Needs
     // amd_fidelityfx_vk.dll next to the exe. It takes the DLSS path (the game's resolve, render
-    // size and HUD layer) with Streamline left out, and FSR 1 off as FSR 3 upscales already.
-    // fsr3_fg = off (default) or on: FSR frame generation, a generated frame between each two,
-    // read at start only.
+    // size and HUD layer), and FSR 1 off as FSR 3 upscales already. Both upscalers load at start
+    // whatever these say; PC settings switches between them while playing. If both are set FSR 3
+    // wins, and only one upscaler's frame generation can be on.
+    // fsr3_fg = off (default) or on: FSR frame generation, a generated frame between each two.
     if (const auto it = values.find("fsr3"); it != values.end()) {
         const auto value = Lower(it->second);
         bool flag{};
@@ -637,8 +638,6 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         if (!off && mode) {
             _putenv_s("INFAMOUS_UPSCALER", "fsr3");
             _putenv_s("INFAMOUS_DLSS", mode);
-            _putenv_s("INFAMOUS_DLSS_UNSUPPORTED", "");
-            _putenv_s("INFAMOUS_DLSS_FG", "never");
             EmulatorSettings.SetFsrEnabled(false, true);
             EmulatorSettings.SetRcasEnabled(false, true);
             if (const auto fg = values.find("fsr3_fg"); fg != values.end()) {
@@ -653,6 +652,16 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
                              std::getenv("INFAMOUS_FSR3_FG")[0] == '1'
                          ? "on"
                          : "off");
+        }
+    }
+    // DLSS frame generation only with DLSS on at start (still loaded unless never, for PC settings).
+    {
+        const char* dlss_fg = std::getenv("INFAMOUS_DLSS_FG");
+        const char* upscaler = std::getenv("INFAMOUS_UPSCALER");
+        const char* dlss = std::getenv("INFAMOUS_DLSS");
+        if (dlss_fg && std::string_view{dlss_fg} != "never" &&
+            ((upscaler && std::string_view{upscaler} == "fsr3") || (dlss && dlss[0] == '0'))) {
+            _putenv_s("INFAMOUS_DLSS_FG", "off");
         }
     }
     // controller_speaker_volume = percent (default 25) for the sounds a PS4 plays on the

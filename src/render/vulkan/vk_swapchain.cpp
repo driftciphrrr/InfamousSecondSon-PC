@@ -9,6 +9,7 @@
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
 #include "render/vulkan/vk_dlss.h"
+#include "render/vulkan/vk_fsr3.h"
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_swapchain.h"
 
@@ -44,6 +45,9 @@ void Swapchain::Create(u32 width_, u32 height_) {
     needs_recreation = false;
 
     Destroy();
+    // A swapchain of another owner may have another number of images.
+    frame_index = 0;
+    image_index = 0;
 
     SetSurfaceProperties();
 
@@ -76,25 +80,28 @@ void Swapchain::Create(u32 width_, u32 height_) {
         .oldSwapchain = nullptr,
     };
 
-    // With DLSS frame generation Streamline makes the swapchain, to present its frames from it.
+    // With frame generation Streamline or FFX makes the swapchain, to present its frames from it.
+    // Failing, play on without it rather than stop: each failure takes that owner out of the
+    // choice, down to the driver.
     vk::Result swapchain_result;
-    if (const auto& sl = Dlss::Swapchain(); sl.create) [[unlikely]] {
-        const VkSwapchainCreateInfoKHR raw = swapchain_info;
-        VkSwapchainKHR made{};
-        swapchain_result = static_cast<vk::Result>(sl.create(
-            static_cast<VkDevice>(instance.GetDevice()), &raw, nullptr, &made));
-        swapchain = made;
-        if (swapchain_result != vk::Result::eSuccess) {
-            // Play on without frame generation rather than stop.
-            Dlss::FrameGenFailed(vk::to_string(swapchain_result));
+    for (;;) {
+        owner = Dlss::WantedSwapchainOwner();
+        functions = Dlss::SwapchainFor(owner);
+        if (!functions.create) {
             auto [result, chain] = instance.GetDevice().createSwapchainKHR(swapchain_info);
             swapchain_result = result;
             swapchain = chain;
+            break;
         }
-    } else {
-        auto [result, chain] = instance.GetDevice().createSwapchainKHR(swapchain_info);
-        swapchain_result = result;
-        swapchain = chain;
+        const VkSwapchainCreateInfoKHR raw = swapchain_info;
+        VkSwapchainKHR made{};
+        swapchain_result = static_cast<vk::Result>(functions.create(
+            static_cast<VkDevice>(instance.GetDevice()), &raw, nullptr, &made));
+        swapchain = made;
+        if (swapchain_result == vk::Result::eSuccess) {
+            break;
+        }
+        Dlss::FrameGenFailed(owner, vk::to_string(swapchain_result));
     }
     ASSERT_MSG(swapchain_result == vk::Result::eSuccess, "Failed to create swapchain: {}",
                vk::to_string(swapchain_result));
@@ -107,6 +114,25 @@ void Swapchain::Recreate(u32 width_, u32 height_) {
     LOG_DEBUG(Render_Vulkan, "Recreate the swapchain: width={} height={} HDR={}", width_, height_,
               needs_hdr);
     Create(width_, height_);
+}
+
+void Swapchain::ApplyLiveChanges() {
+    const bool present_mode_changed =
+        Dlss::g_present_mode_changed.exchange(false, std::memory_order_relaxed);
+    const Dlss::SwapchainOwner wanted = Dlss::WantedSwapchainOwner();
+    if (!present_mode_changed && wanted == owner) [[likely]] {
+        return;
+    }
+    LOG_INFO(Render_Vulkan, "Swapchain: made again (owner {} -> {}{})", static_cast<int>(owner),
+             static_cast<int>(wanted), present_mode_changed ? ", V-Sync changed" : "");
+    Common::Log::Flush();
+    if (owner == Dlss::SwapchainOwner::Fsr3) {
+        Fsr3::BeforeSwapchainChange();
+    }
+    if (present_mode_changed) {
+        FindPresentMode();
+    }
+    Recreate(width, height);
 }
 
 void Swapchain::SetHDR(bool hdr) {
@@ -129,12 +155,12 @@ void Swapchain::SetHDR(bool hdr) {
 bool Swapchain::AcquireNextImage() {
     vk::Device device = instance.GetDevice();
     vk::Result result;
-    if (const auto& sl = Dlss::Swapchain(); sl.acquire) [[unlikely]] {
+    if (functions.acquire) [[unlikely]] {
         result = static_cast<vk::Result>(
-            sl.acquire(static_cast<VkDevice>(device), static_cast<VkSwapchainKHR>(swapchain),
-                       std::numeric_limits<u64>::max(),
-                       static_cast<VkSemaphore>(image_acquired[frame_index]), VK_NULL_HANDLE,
-                       &image_index));
+            functions.acquire(static_cast<VkDevice>(device), static_cast<VkSwapchainKHR>(swapchain),
+                              std::numeric_limits<u64>::max(),
+                              static_cast<VkSemaphore>(image_acquired[frame_index]), VK_NULL_HANDLE,
+                              &image_index));
     } else {
         result = device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
                                             image_acquired[frame_index], VK_NULL_HANDLE,
@@ -171,7 +197,7 @@ bool Swapchain::Present() {
 
     // With DLSS, through Streamline's present: its per-frame bookkeeping, then the driver's.
     vk::Result result;
-    if (const auto dlss_present = Dlss::PresentFunction()) [[unlikely]] {
+    if (const auto dlss_present = Dlss::PresentFunction(owner)) [[unlikely]] {
         const VkPresentInfoKHR raw = present_info;
         result = static_cast<vk::Result>(
             dlss_present(static_cast<VkQueue>(instance.GetPresentQueue()), &raw));
@@ -315,9 +341,10 @@ void Swapchain::Destroy() {
     images_view.clear();
 
     if (swapchain) {
-        if (const auto& sl = Dlss::Swapchain(); sl.destroy) [[unlikely]] {
-            sl.destroy(static_cast<VkDevice>(device), static_cast<VkSwapchainKHR>(swapchain),
-                       nullptr);
+        // By whoever made it, whatever is wanted now.
+        if (functions.destroy) [[unlikely]] {
+            functions.destroy(static_cast<VkDevice>(device),
+                              static_cast<VkSwapchainKHR>(swapchain), nullptr);
         } else {
             device.destroySwapchainKHR(swapchain);
         }
@@ -361,13 +388,14 @@ void Swapchain::RefreshSemaphores() {
 
 void Swapchain::SetupImages() {
     vk::Device device = instance.GetDevice();
-    if (const auto& sl = Dlss::Swapchain(); sl.get_images) [[unlikely]] {
+    if (functions.get_images) [[unlikely]] {
         const auto vkdev = static_cast<VkDevice>(device);
         const auto vkswap = static_cast<VkSwapchainKHR>(swapchain);
         u32 count = 0;
-        sl.get_images(vkdev, vkswap, &count, nullptr);
+        functions.get_images(vkdev, vkswap, &count, nullptr);
         std::vector<VkImage> raw(count);
-        const auto result = static_cast<vk::Result>(sl.get_images(vkdev, vkswap, &count, raw.data()));
+        const auto result =
+            static_cast<vk::Result>(functions.get_images(vkdev, vkswap, &count, raw.data()));
         ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create swapchain images: {}",
                    vk::to_string(result));
         images.assign(raw.begin(), raw.begin() + count);

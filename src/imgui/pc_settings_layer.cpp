@@ -30,6 +30,7 @@
 #include "core/devtools/layer.h"
 #include "core/emulator_settings.h"
 #include "core/game_ui.h"
+#include "core/mouse_aim.h"
 #include "core/libraries/pad/pad.h"
 #include "imgui/game_menu_mouse.h"
 #include "imgui/game_style.h"
@@ -42,6 +43,7 @@
 #include "render/vulkan/vk_dlss.h"
 #include "render/vulkan/vk_fsr3.h"
 #include "render/vulkan/vk_presenter.h"
+#include "render/vulkan/vk_rasterizer.h"
 
 extern std::unique_ptr<Render::Vk::Presenter> presenter;
 
@@ -215,13 +217,23 @@ void BuildRows() {
         return text;
     };
     const auto bool_text = [](bool on) { return std::string{on ? "true" : "false"}; };
-    const bool dlss = DlssRunning();
+    using Render::Vk::Dlss::FrameGenMaxFrames;
+    namespace Dlss = Render::Vk::Dlss;
+    namespace Fsr3 = Render::Vk::Fsr3;
+    // What this PC has is fixed once the device exists, so the rows are too: the game's page is
+    // made of them once. Rows that don't apply just now are locked (LockReason), not taken away.
+    const bool has_dlss = Dlss::StreamlineReady();
+    const bool has_fsr3 = Fsr3::Ready();
+    const bool user_on = Dlss::g_user_on.load(std::memory_order_relaxed);
     g_rows = {
         {TabDisplay, "Display", "display_mode", "Display Mode",
          "Borderless fills the screen as a window: instant Alt+Tab, no mode switch. Fullscreen "
          "takes the display exclusively. Windowed keeps the window size from settings.ini.",
          {"windowed", "borderless", "fullscreen"}, {"Windowed", "Borderless", "Fullscreen"},
          true},
+        {TabDisplay, "Display", "present_mode", "V-Sync",
+         "Fast: no tearing, low latency. On: classic vsync. Off: may tear.",
+         {"Mailbox", "Fifo", "Immediate"}, {"Fast", "On", "Off"}, true},
         {TabDisplay, "Display", "fps_limit", "Frame Rate Limit",
          "Caps the game's frame rate with even frame pacing. A cap that divides the display's "
          "refresh rate paces best (60 or 90 on a 180 Hz screen, 72 on 144 Hz).",
@@ -230,142 +242,125 @@ void BuildRows() {
         {TabDisplay, "Display", "show_fps", "FPS Counter",
          "Shows frames per second and frame time in the top right corner.", {"false", "true"},
          {"Off", "On"}, true},
+        {TabGraphics, "Graphics", "render_resolution", "Render Resolution",
+         "The share of 1920x1080 the game draws, scaled up to the window. Lower it on slower "
+         "graphics cards. DLSS and FSR 3 set it themselves.",
+         {"50", "67", "75", "85", "100"}, {"50%", "67%", "75%", "85%", "100%"}, true},
+        {TabGraphics, "Graphics", "fsr", "AMD FSR 1 Upscaling",
+         "AMD FidelityFX Super Resolution 1 scales the game's picture to the window.",
+         {"false", "true"}, {"Off", "On"}, true},
+        {TabGraphics, "Graphics", "sharpening", "FSR 1 Sharpening",
+         "FSR 1's contrast adaptive sharpening pass.", {"false", "true"}, {"Off", "On"}, true},
+        {TabGraphics, "Graphics", "shadow_detail", "Far Shadows",
+         "Small objects far away cast no sun shadow at Reduced, Low and Lowest: fewer draws from "
+         "up high, more frames.",
+         {"full", "reduced", "low", "lowest"}, {"Full", "Reduced", "Low", "Lowest"}, true},
+        {TabGraphics, "Graphics", "reflection_detail", "Reflections",
+         "Small objects left out of water and glass reflections at Reduced.",
+         {"full", "reduced"}, {"Full", "Reduced"}, true},
     };
-    // Quality preset and the restart-only detail levels stay in the launcher and settings.ini.
-    if (!dlss) {
-        // FSR 1 only scales when no upscaler (DLSS, FSR 3) runs: with one, it changed nothing.
-        g_rows.push_back({TabGraphics, "Graphics", "fsr", "AMD FSR 1 Upscaling",
-                          "AMD FidelityFX Super Resolution 1 scales the game's picture to the "
-                          "window.",
-                          {"false", "true"}, {"Off", "On"}, true});
-        g_rows.push_back({TabGraphics, "Graphics", "sharpening", "FSR 1 Sharpening",
-                          "FSR 1's contrast adaptive sharpening pass.", {"false", "true"},
-                          {"Off", "On"}, true});
+    if (has_dlss) {
+        g_rows.push_back({TabDlss, "Advanced", "dlss", "NVIDIA DLSS",
+                          "Upscaling and anti-aliasing on the RTX card's Tensor cores. DLAA "
+                          "renders the whole screen; Quality 67%, Balanced 58%, Performance 50% "
+                          "per side. Not with FSR 3.",
+                          {"false", "dlaa", "quality", "balanced", "performance"},
+                          {"Off", "DLAA", "Quality", "Balanced", "Performance"}, true});
+        g_rows.push_back({TabDlss, "Advanced", "dlss_preset", "DLSS Model",
+                          "Auto lets NVIDIA pick (the transformer model K for DLAA, Quality and "
+                          "Balanced, M for Performance). K: best detail and stability. M: close "
+                          "to K, faster. L: sharpest at very low render sizes. J: a little less "
+                          "ghosting, a little more flicker than K.",
+                          {"auto", "k", "m", "l", "j"}, {"Auto", "K", "M", "L", "J"}, true});
+        if (Dlss::FrameGenAvailable()) {
+            // Only what this card can make: 3x and 4x are RTX 50's.
+            Row fg{TabDlss, "Advanced", "dlss_fg", "DLSS Frame Generation",
+                   "With DLSS on: generates frames between the game's own for a smoother picture. "
+                   "Best with a base frame rate of 50 or more.",
+                   {"off", "2x"}, {"Off", "2x"}, true};
+            if (FrameGenMaxFrames() >= 2) {
+                fg.values.emplace_back("3x");
+                fg.names.emplace_back("3x");
+            }
+            if (FrameGenMaxFrames() >= 3) {
+                fg.values.emplace_back("4x");
+                fg.names.emplace_back("4x");
+            }
+            g_rows.push_back(std::move(fg));
+        }
+        if (Dlss::ReflexAvailable()) {
+            g_rows.push_back({TabDlss, "Advanced", "reflex", "NVIDIA Reflex",
+                              "Cuts input latency by keeping the CPU just ahead of the GPU. Boost "
+                              "also keeps the GPU clocks up. Not with FSR 3.",
+                              {"off", "on", "boost"}, {"Off", "On", "Boost"}, true});
+        }
     }
-    if (!DlssUnsupported()) {
-        const std::vector<Row> dlss_rows{
-            // On / off switches at once, as Page Up does, when the game started with DLSS loaded.
-            {TabDlss, "Advanced", "dlss_on", "NVIDIA DLSS",
-             "Deep learning anti-aliasing and upscaling on the RTX card's Tensor cores. Sharper "
-             "and steadier than the game's own anti-aliasing. Page Up switches it while playing.",
-             {"false", "true"}, {"Off", "On"}, dlss},
-            // Every mode switches at once: the game changes its render size from its next frame.
-            {TabDlss, "Advanced", "dlss", "DLSS Mode",
-             "The share of the screen the game renders before DLSS rebuilds it at full size. DLAA "
-             "renders the whole screen (sharpest, HUD at native resolution); Quality 67%, "
-             "Balanced 58%, Performance 50% per side for more GPU headroom.",
-             {"dlaa", "quality", "balanced", "performance"},
-             {"DLAA", "Quality", "Balanced", "Performance"},
-             Render::Vk::Dlss::UpscaleWanted() && dlss},
-            {TabDlss, "Advanced", "dlss_preset", "DLSS Model",
-             "Auto lets NVIDIA pick (the transformer model K for DLAA, Quality and Balanced, M "
-             "for Performance). K: best detail and stability. M: close to K, faster. L: "
-             "sharpest at very low render sizes. J: a little less ghosting, a little more "
-             "flicker than K.",
-             {"auto", "k", "m", "l", "j"}, {"Auto", "K", "M", "L", "J"}, dlss},
-            {TabDlss, "Advanced", "dlss_sharpness", "DLSS Sharpness",
-             "Contrast adaptive sharpening of DLSS's picture, kept off the HUD. Off by default; "
-             "Low restores crispness without halos.",
-             {"off", "low", "medium", "high"}, {"Off", "Low", "Medium", "High"}, dlss},
-            // Switch at once once frame generation loaded at start.
-            {TabDlss, "Advanced", "dlss_fg", "Frame Generation",
-             "RTX 40 and 50 series: DLSS generates frames between the game's own for a smoother "
-             "picture. Best with a base frame rate of 50 or more.",
-             {"off", "2x", "3x", "4x"}, {"Off", "2x", "3x", "4x"},
-             Render::Vk::Dlss::FrameGenAvailable()},
-            {TabDlss, "Advanced", "reflex", "NVIDIA Reflex",
-             "Cuts input latency by keeping the CPU just ahead of the GPU. Boost also keeps the "
-             "GPU clocks up.",
-             {"off", "on", "boost"}, {"Off", "On", "Boost"}, Render::Vk::Dlss::ReflexAvailable()},
-        };
-        g_rows.insert(g_rows.end(), dlss_rows.begin(), dlss_rows.end());
-    }
-    if (Render::Vk::Fsr3::Wanted()) {
-        // FSR 3 runs in DLSS's place: NVIDIA's own rows don't apply (sharpness and jitter do).
-        std::erase_if(g_rows, [](const Row& r) {
-            const std::string_view key{r.key};
-            return key == "dlss_on" || key == "dlss" || key == "dlss_preset" ||
-                   key == "dlss_fg" || key == "reflex";
-        });
-    }
-    if (Fsr3Files()) {
-        // While FSR 3 runs, its mode and on / off switch at once (as DLSS's) and frame generation
-        // shows or hides when it loaded at start. Starting FSR 3 itself needs a restart (the
-        // Vulkan instance and swapchain are made for it).
-        const bool fsr3_live = Render::Vk::Fsr3::Wanted() && dlss;
-        const bool fg_live = Render::Vk::Fsr3::FrameGenAvailable();
+    if (has_fsr3) {
         g_rows.push_back({TabDlss, "Advanced", "fsr3", "AMD FSR 3",
-                          fsr3_live
-                              ? "AMD's upscaling and anti-aliasing, on any graphics card. Native "
-                                "renders the whole screen; Quality 67%, Balanced 58%, "
-                                "Performance 50% per side."
-                              : "AMD's upscaling and anti-aliasing, on any graphics card, in "
-                                "DLSS's place. Native renders the whole screen; Quality 67%, "
-                                "Balanced 58%, Performance 50% per side. Starts with the next "
-                                "start of the game.",
+                          "AMD's upscaling and anti-aliasing, on any graphics card. Native renders "
+                          "the whole screen; Quality 67%, Balanced 58%, Performance 50% per side. "
+                          "Not with DLSS.",
                           {"off", "native", "quality", "balanced", "performance"},
-                          {"Off", "Native", "Quality", "Balanced", "Performance"}, fsr3_live});
-        g_rows.push_back({TabDlss, "Advanced", "fsr3_fg", "FSR Frame Generation",
-                          fg_live ? "A generated frame between each two of the game's, about "
-                                    "twice the frames shown. Best from 50 fps up."
-                                  : "With AMD FSR 3 on: a generated frame between each two of "
-                                    "the game's, about twice the frames shown. Best from 50 fps "
-                                    "up. Starts with the next start of the game.",
-                          {"false", "true"}, {"Off", "On"}, fg_live});
+                          {"Off", "Native", "Quality", "Balanced", "Performance"}, true});
+        if (Fsr3::FrameGenAvailable()) {
+            g_rows.push_back({TabDlss, "Advanced", "fsr3_fg", "FSR Frame Generation",
+                              "With FSR 3 on: a generated frame between each two of the game's, "
+                              "about twice the frames shown. Best from 50 fps up.",
+                              {"false", "true"}, {"Off", "On"}, true});
+        }
+    }
+    if (has_dlss || has_fsr3) {
+        g_rows.push_back({TabDlss, "Advanced", "dlss_sharpness", "Sharpness",
+                          "Contrast adaptive sharpening of the upscaler's picture, kept off the "
+                          "HUD. Low restores crispness without halos.",
+                          {"off", "low", "medium", "high"}, {"Off", "Low", "Medium", "High"},
+                          true});
     }
     g_rows.push_back({TabControls, "Advanced", "mouse_aim", "Mouse Aim",
                       "1:1 mouse aiming straight into the camera, past the stick's curve, "
                       "acceleration and aim assist.",
-                      {"false", "true"}, {"Off", "On"}, false});
+                      {"false", "true"}, {"Off", "On"}, true});
     g_rows.push_back({TabControls, "Advanced", "mouse_aim_sensitivity", "Mouse Sensitivity",
                       "Degrees turned per 100 pixels of mouse movement. Drag the bar, or A / D "
                       "for 10% steps.",
                       {}, {}, true});
-    // The render resolution is DLSS's mode when DLSS runs; without it (no RTX card, DLSS off),
-    // it's the share of 1080p the game draws.
-    if (!dlss) {
-        const auto at = std::ranges::find_if(g_rows, [](const Row& r) {
-            return std::string_view{r.key} == "fsr";
-        });
-        g_rows.insert(at, Row{TabGraphics, "Graphics", "render_resolution", "Render Resolution",
-                              "The share of 1920x1080 the game draws, scaled up to the window. "
-                              "Lower it on slower graphics cards.",
-                              {"50", "67", "75", "85", "100"},
-                              {"50%", "67%", "75%", "85%", "100%"}, true});
-    }
     const std::map<std::string, std::string> current{
         {"display_mode", lower(get("display_mode", "borderless"))},
+        {"present_mode", get("present_mode", EmulatorSettings.GetPresentMode().c_str())},
         {"fps_limit", get("fps_limit", std::to_string(EmulatorSettings.GetFpsLimit()).c_str())},
         {"show_fps", bool_text(EmulatorSettings.IsShowFpsCounter())},
         {"quality", lower(get("quality", "auto"))},
         {"render_resolution", get("render_resolution", "100")},
+        // What runs now: settings.ini only says which mode each comes back in.
         {"dlss", [&] {
-             const std::string mode = lower(get("dlss", "quality"));
+             if (!has_dlss || Fsr3::Active() || !user_on) {
+                 return std::string{"false"};
+             }
+             const std::string mode = lower(get("dlss", "dlaa"));
              return mode == "false" || mode == "true" ? std::string{"dlaa"}
                     : mode == "ultra_performance"     ? std::string{"performance"}
                                                       : mode;
          }()},
-        {"dlss_on", bool_text(lower(get("dlss", "quality")) != "false" &&
-                              Render::Vk::Dlss::g_user_on.load(std::memory_order_relaxed))},
         {"dlss_preset", lower(get("dlss_preset", "auto"))},
         {"dlss_sharpness", lower(get("dlss_sharpness", "off"))},
-        {"dlss_fg", lower(get("dlss_fg", "off"))},
-        {"dlss_jitter", lower(get("dlss_jitter", "game"))},
+        {"dlss_fg", std::array{"off", "2x", "3x", "4x"}[std::min<u32>(
+                        Dlss::g_fg_frames.load(std::memory_order_relaxed), 3)]},
         {"reflex", lower(get("reflex", "on"))},
         {"fsr", bool_text(EmulatorSettings.IsFsrEnabled())},
         {"sharpening", bool_text(EmulatorSettings.IsRcasEnabled())},
         {"shadow_detail", lower(get("shadow_detail", "full"))},
         {"reflection_detail", lower(get("reflection_detail", "full"))},
-        {"texture_detail", lower(get("texture_detail", "full"))},
-        {"mouse_aim", lower(get("mouse_aim", "true"))},
+        {"mouse_aim", bool_text(::Core::MouseAim::Enabled())},
         {"fsr3", [&] {
-             const std::string mode = lower(get("fsr3", "off"));
-             return mode == "true" || mode == "on" ? std::string{"native"}
-                    : mode == "false" || mode == "0" ? std::string{"off"}
-                                                     : mode;
+             if (!Fsr3::Active() || !user_on) {
+                 return std::string{"off"};
+             }
+             const std::string mode = lower(get("fsr3", "native"));
+             return mode == "quality" || mode == "balanced" || mode == "performance"
+                        ? mode
+                        : std::string{"native"};
          }()},
-        {"fsr3_fg", bool_text(lower(get("fsr3_fg", "off")) == "on" ||
-                              lower(get("fsr3_fg", "off")) == "true")},
+        {"fsr3_fg", bool_text(Fsr3::g_fg_user.load(std::memory_order_relaxed))},
     };
     for (auto& row : g_rows) {
         if (row.values.empty()) {
@@ -417,6 +412,27 @@ void ApplyDisplayMode(void*) {
         MemoryPatcher::SetDlssModeLive(g_dlss_mode_after_resize);
     }
 }
+/// The upscaler while playing: DLSS or FSR 3 in this render mode, or (no mode) neither, the game's
+/// own anti-aliasing at Render Resolution's share of 1080p.
+void SetUpscaler(bool fsr3, const std::string& mode) {
+    namespace Dlss = Render::Vk::Dlss;
+    if (mode.empty()) {
+        Dlss::g_user_on.store(false, std::memory_order_relaxed);
+        Render::Vk::Fsr3::SetActive(false);
+        const Row* resolution = FindRow("render_resolution");
+        MemoryPatcher::SetRenderScaleLive(
+            resolution ? std::atoi(resolution->values[resolution->index].c_str()) : 100);
+        return;
+    }
+    Render::Vk::Fsr3::SetActive(fsr3);
+    if (MemoryPatcher::SetDlssModeLive(mode)) {
+        Dlss::g_live_mode.store(static_cast<u8>(Dlss::ModeFromName(mode)),
+                                std::memory_order_relaxed);
+    }
+    Dlss::g_history_reset.store(true, std::memory_order_relaxed);
+    Dlss::g_user_on.store(true, std::memory_order_relaxed);
+}
+
 
 void ApplyLive(const Row& row) {
     const std::string_view key{row.key};
@@ -428,9 +444,16 @@ void ApplyLive(const Row& row) {
             EmulatorSettings.SetFullScreenMode(mode == "fullscreen" ? "Fullscreen" : "Borderless",
                                                true);
         }
+        // The upscaler's render size follows the window.
         const Row* dlss = FindRow("dlss");
-        g_dlss_mode_after_resize =
-            dlss && DlssRunning() ? dlss->values[dlss->index] : std::string{};
+        const Row* fsr3 = FindRow("fsr3");
+        g_dlss_mode_after_resize.clear();
+        if (dlss && dlss->values[dlss->index] != "false") {
+            g_dlss_mode_after_resize = dlss->values[dlss->index];
+        } else if (fsr3 && fsr3->values[fsr3->index] != "off") {
+            g_dlss_mode_after_resize =
+                fsr3->values[fsr3->index] == "native" ? "dlaa" : fsr3->values[fsr3->index];
+        }
         SDL_RunOnMainThread(ApplyDisplayMode, nullptr, false);
     } else if (key == "fps_limit") {
         EmulatorSettings.SetFpsLimit(static_cast<u32>(std::atoi(row.values[row.index].c_str())),
@@ -440,17 +463,10 @@ void ApplyLive(const Row& row) {
     } else if (key == "show_fps") {
         EmulatorSettings.SetShowFpsCounter(on, true);
         Overlay::SetSimpleFps(on);
-    } else if (key == "dlss_on") {
-        if (Render::Vk::Dlss::g_user_on.load(std::memory_order_relaxed) != on) {
-            Render::Vk::Dlss::ToggleByUser();
-        }
     } else if (key == "dlss") {
         // Any mode, DLAA included: the game's render size changes from its next frame.
-        const std::string_view name = row.values[row.index];
-        const auto mode = Render::Vk::Dlss::ModeFromName(name);
-        if (MemoryPatcher::SetDlssModeLive(name)) {
-            Render::Vk::Dlss::g_live_mode.store(static_cast<u8>(mode), std::memory_order_relaxed);
-        }
+        const std::string& mode = row.values[row.index];
+        SetUpscaler(false, mode == "false" ? std::string{} : mode);
     } else if (key == "dlss_preset") {
         Render::Vk::Dlss::g_preset.store(Render::Vk::Dlss::PresetFromName(row.values[row.index]),
                                      std::memory_order_relaxed);
@@ -467,26 +483,24 @@ void ApplyLive(const Row& row) {
     } else if (key == "reflex") {
         Render::Vk::Dlss::g_reflex_mode.store(static_cast<u32>(row.index), std::memory_order_relaxed);
     } else if (key == "fsr3") {
-        // FSR 3 runs in DLSS's place: the same render size switch and on / off (Page Up).
+        // FSR 3 runs in DLSS's place: the same render size switch.
         const std::string& mode = row.values[row.index];
-        const bool user_on = Render::Vk::Dlss::g_user_on.load(std::memory_order_relaxed);
-        if (mode == "off") {
-            if (user_on) {
-                Render::Vk::Dlss::ToggleByUser();
-            }
-        } else {
-            const std::string name = mode == "native" ? "dlaa" : mode;
-            if (MemoryPatcher::SetDlssModeLive(name)) {
-                Render::Vk::Dlss::g_live_mode.store(
-                    static_cast<u8>(Render::Vk::Dlss::ModeFromName(name)),
-                    std::memory_order_relaxed);
-            }
-            if (!user_on) {
-                Render::Vk::Dlss::ToggleByUser();
-            }
-        }
+        SetUpscaler(true, mode == "off" ? std::string{} : mode == "native" ? "dlaa" : mode);
     } else if (key == "fsr3_fg") {
+        // The presenter gives or takes FFX's swapchain next frame (Swapchain::ApplyLiveChanges).
         Render::Vk::Fsr3::g_fg_user.store(on, std::memory_order_relaxed);
+    } else if (key == "present_mode") {
+        EmulatorSettings.SetPresentMode(row.values[row.index], true);
+        Render::Vk::Dlss::g_present_mode_changed.store(true, std::memory_order_relaxed);
+    } else if (key == "mouse_aim") {
+        ::Core::MouseAim::SetEnabled(on);
+    } else if (key == "shadow_detail") {
+        constexpr std::array<u32, 4> Triangles{0, 100, 200, 400};
+        Render::Vk::g_shadow_cull.store(Triangles[std::clamp(row.index, 0, 3)],
+                                        std::memory_order_relaxed);
+    } else if (key == "reflection_detail") {
+        Render::Vk::g_reflection_cull.store(row.values[row.index] == "reduced" ? 200u : 0u,
+                                            std::memory_order_relaxed);
     } else if (key == "fsr") {
         EmulatorSettings.SetFsrEnabled(on, true);
         if (presenter) {
@@ -509,41 +523,85 @@ Row* FindRow(std::string_view key) {
     return nullptr;
 }
 
+/// Why a row can't be changed just now, as shown in its place; null if it can. One upscaler at a
+/// time, frame generation only of the one on, as games do.
+const char* LockReason(std::string_view key) {
+    const auto value = [](std::string_view name) -> std::string_view {
+        const Row* row = FindRow(name);
+        return row && !row->values.empty() ? std::string_view{row->values[row->index]}
+                                           : std::string_view{};
+    };
+    const bool dlss = !value("dlss").empty() && value("dlss") != "false";
+    const bool fsr3 = !value("fsr3").empty() && value("fsr3") != "off";
+    if (key == "dlss") {
+        return fsr3 ? "Turn FSR 3 off first" : nullptr;
+    }
+    if (key == "fsr3") {
+        return dlss ? "Turn DLSS off first" : nullptr;
+    }
+    if (key == "dlss_preset" || key == "dlss_fg") {
+        return dlss ? nullptr : "Needs DLSS";
+    }
+    if (key == "fsr3_fg") {
+        return fsr3 ? nullptr : "Needs FSR 3";
+    }
+    if (key == "reflex") {
+        return fsr3 ? "Not with FSR 3" : nullptr;
+    }
+    if (key == "dlss_sharpness") {
+        return dlss || fsr3 ? nullptr : "Needs DLSS or FSR 3";
+    }
+    if (key == "render_resolution") {
+        return dlss || fsr3 ? "Set by the upscaler" : nullptr;
+    }
+    if (key == "fsr") {
+        return dlss || fsr3 ? "Not with DLSS or FSR 3" : nullptr;
+    }
+    if (key == "sharpening") {
+        return value("fsr") == "true" ? nullptr : "Needs FSR 1";
+    }
+    return nullptr;
+}
+
+/// A rule moves another row: saved and applied as if picked, whatever locks it.
+void ForceRow(std::string_view key, int index) {
+    Row* row = FindRow(key);
+    if (!row || row->values.empty() || row->index == index) {
+        return;
+    }
+    row->index = index;
+    WriteSetting(row->section, row->key, row->values[index]);
+    if (row->live) {
+        ApplyLive(*row);
+    }
+}
+
 void Change(Row& row, int step) {
-    if (row.values.empty()) {
+    if (row.values.empty() || LockReason(row.key)) {
         return;
     }
     const int count = static_cast<int>(row.values.size());
     row.index = ((row.index + step) % count + count) % count;
-    if (std::string_view{row.key} == "dlss_on") {
-        // Kept in settings.ini as dlss = false or the mode.
-        const Row* mode = FindRow("dlss");
-        WriteSetting(row.section, "dlss",
-                     row.values[row.index] == "true" && mode ? mode->values[mode->index]
-                                                             : "false");
-    } else if (std::string_view{row.key} == "dlss") {
-        // Picking a mode turns DLSS on.
-        WriteSetting(row.section, row.key, row.values[row.index]);
-        if (Row* on = FindRow("dlss_on"); on && on->values[on->index] != "true") {
-            on->index = 1;
-            if (on->live) {
-                ApplyLive(*on);
-            }
-        }
-    } else {
-        WriteSetting(row.section, row.key, row.values[row.index]);
-    }
+    WriteSetting(row.section, row.key, row.values[row.index]);
     if (row.live) {
         ApplyLive(row);
     }
-    // Picking a resolution or detail level by hand makes the preset custom, as in the launcher.
     const std::string_view key{row.key};
-    if (key == "render_resolution" || key == "shadow_detail" || key == "reflection_detail" ||
-        key == "texture_detail") {
-        if (Row* quality = FindRow("quality")) {
-            quality->index = static_cast<int>(quality->values.size()) - 1;
-            WriteSetting(quality->section, quality->key, "custom");
+    const std::string_view value{row.values[row.index]};
+    // An upscaler off takes its frame generation with it; one on takes FSR 1's place.
+    if (key == "dlss" || key == "fsr3") {
+        if (value == "false" || value == "off") {
+            ForceRow(key == "dlss" ? "dlss_fg" : "fsr3_fg", 0);
+        } else {
+            ForceRow("fsr", 0);
+            ForceRow("sharpening", 0);
         }
+    } else if (key == "fsr" && value == "false") {
+        ForceRow("sharpening", 0);
+    }
+    // Picking a resolution or detail level by hand makes the preset custom, as in the launcher.
+    if (key == "render_resolution" || key == "shadow_detail" || key == "reflection_detail") {
+        WriteSetting("Graphics", "quality", "custom");
     }
 }
 
@@ -1069,9 +1127,11 @@ void DrawPage(const ImGuiViewport* viewport) {
         std::string render_line;
         if (DlssRunning() && Render::Vk::Dlss::g_user_on.load(std::memory_order_relaxed)) {
             const u64 out = Render::Vk::Dlss::g_window_extent.load(std::memory_order_relaxed);
-            const Row* mode = FindRow("dlss");
+            const bool fsr3_runs = Render::Vk::Fsr3::Active();
+            const Row* mode = FindRow(fsr3_runs ? "fsr3" : "dlss");
             render_line = fmt::format(
-                "DLSS {}  {}x{} > {}x{}", mode ? mode->names[mode->index] : "",
+                "{} {}  {}x{} > {}x{}", fsr3_runs ? "FSR 3" : "DLSS",
+                mode ? mode->names[mode->index] : "",
                 Render::Vk::Dlss::g_render_width.load(std::memory_order_relaxed),
                 Render::Vk::Dlss::g_render_height.load(std::memory_order_relaxed), out >> 32,
                 out & 0xffffffffu);
@@ -1276,7 +1336,9 @@ std::vector<GameRow> GameRows() {
     std::vector<GameRow> rows;
     for (const auto& row : g_rows) {
         if (!row.values.empty()) {
-            rows.push_back({row.tab, row.key, row.label, row.names, row.index, row.live});
+            const char* const locked = LockReason(row.key);
+            rows.push_back({row.tab, row.key, row.label, row.names, row.index, row.live,
+                             locked ? locked : ""});
         }
     }
     return rows;

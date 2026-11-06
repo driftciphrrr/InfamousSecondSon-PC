@@ -7,6 +7,7 @@
 #include <vector>
 #include "common/types.h"
 #include "render/vulkan/vk_common.h"
+#include "render/vulkan/vk_dlss.h"
 
 namespace Frontend {
 class WindowSDL;
@@ -86,6 +87,10 @@ public:
         return supports_hdr;
     }
 
+    /// Each frame, before acquiring: a new swapchain if PC settings changed who has to make it
+    /// (FSR frame generation on or off, DLSS or FSR 3) or the V-Sync row.
+    void ApplyLiveChanges();
+
     void SetHDR(bool hdr);
 
     bool GetHDR() const {
@@ -128,6 +133,9 @@ private:
     std::vector<vk::Semaphore> present_ready;
     u32 width = 0;
     u32 height = 0;
+    /// Who made the swapchain, and the functions it was made with.
+    Dlss::SwapchainOwner owner = Dlss::SwapchainOwner::Driver;
+    Dlss::SwapchainFunctions functions{};
     u32 image_count = 0;
     u32 image_index = 0;
     u32 frame_index = 0;

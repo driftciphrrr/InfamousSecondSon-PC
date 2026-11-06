@@ -39,6 +39,10 @@ void ToggleByUser() {
         return;
     }
     const bool on = !g_user_on.load(std::memory_order_relaxed);
+    // Off at start on a PC without DLSS: FSR 3 is the upscaler there.
+    if (on && !Fsr3::Active() && !StreamlineReady()) {
+        Fsr3::SetActive(true);
+    }
     g_user_on.store(on, std::memory_order_relaxed);
     LOG_INFO(Render_Vulkan, "DLSS: {}", on ? "on" : "off (the game's own anti-aliasing)");
 }
@@ -73,6 +77,7 @@ struct Api {
 Api g_api;
 bool g_initialized = false; ///< slInit succeeded
 bool g_device_ok = false;   ///< slSetVulkanInfo succeeded and the DLSS functions exist
+bool g_sl_device = false;   ///< DLSS runs on the device being made (DeviceSupported)
 std::vector<const char*> g_device_extensions;
 /// Features loaded besides DLSS, while still wanted (dropped when unsupported).
 bool g_load_fg = false;
@@ -153,8 +158,8 @@ bool Startup() {
         LOG_INFO(Render_Vulkan, "DLSS: off in settings.ini");
         return false;
     }
-    if (Fsr3::Wanted()) {
-        LOG_INFO(Render_Vulkan, "DLSS: FSR 3 picked instead, Streamline left out");
+    if (const char* v = std::getenv("INFAMOUS_DLSS_UNSUPPORTED"); v && v[0] == '1') {
+        LOG_INFO(Render_Vulkan, "DLSS: no RTX card, Streamline left out");
         return false;
     }
     const auto dir = ExeDir() / "dlss";
@@ -202,24 +207,8 @@ bool Startup() {
         std::error_code e;
         return std::filesystem::is_regular_file(dir / name, e);
     };
-    const auto setting = [](const char* name) {
-        const char* v = std::getenv(name);
-        return std::string{v ? v : ""};
-    };
-    const std::string fg = setting("INFAMOUS_DLSS_FG");
-    g_fg_frames.store(fg == "2x" ? 1 : fg == "3x" ? 2 : fg == "4x" ? 3 : 0);
-    const std::string jitter = setting("INFAMOUS_DLSS_JITTER");
-    g_jitter_mode.store(jitter == "game"      ? 0
-                        : jitter == "flipped" ? 2
-                        : jitter == "flip_x"  ? 3
-                        : jitter == "flip_y"  ? 4
-                                              : jitter == "halton" ? 1 : 0);
-    const std::string reflex = setting("INFAMOUS_REFLEX");
-    g_reflex_mode.store(reflex == "off" ? 0 : reflex == "boost" ? 2 : 1);
-    g_preset.store(PresetFromName(setting("INFAMOUS_DLSS_PRESET")));
-    if (const std::string sharpness = setting("INFAMOUS_DLSS_SHARPNESS"); !sharpness.empty()) {
-        g_sharpness.store(SharpnessFromName(sharpness));
-    }
+    const char* fg_env = std::getenv("INFAMOUS_DLSS_FG");
+    const std::string fg{fg_env ? fg_env : ""};
     g_load_reflex = have("sl.reflex.dll") && have("sl.pcl.dll");
     // Frame generation loads whenever its DLLs are there, off until picked, so PC settings can
     // switch it on while playing (DeviceSupported drops it on cards without it). dlss_fg = never
@@ -272,6 +261,30 @@ bool Startup() {
              dir.string(), g_load_reflex ? "loaded" : "not there",
              g_load_fg ? "loaded" : "off");
     return true;
+}
+
+/// The player's choices at start, whichever upscaler runs (sharpness applies to FSR 3 too).
+void ReadOptions() {
+    const auto setting = [](const char* name) {
+        const char* v = std::getenv(name);
+        return std::string{v ? v : ""};
+    };
+    const std::string fg = setting("INFAMOUS_DLSS_FG");
+    g_fg_frames.store(fg == "2x" ? 1 : fg == "3x" ? 2 : fg == "4x" ? 3 : 0);
+    const std::string jitter = setting("INFAMOUS_DLSS_JITTER");
+    g_jitter_mode.store(jitter == "game"      ? 0
+                        : jitter == "flipped" ? 2
+                        : jitter == "flip_x"  ? 3
+                        : jitter == "flip_y"  ? 4
+                                              : jitter == "halton" ? 1 : 0);
+    const std::string reflex = setting("INFAMOUS_REFLEX");
+    g_reflex_mode.store(reflex == "off" ? 0 : reflex == "boost" ? 2 : 1);
+    g_preset.store(PresetFromName(setting("INFAMOUS_DLSS_PRESET")));
+    if (const std::string sharpness = setting("INFAMOUS_DLSS_SHARPNESS"); !sharpness.empty()) {
+        g_sharpness.store(SharpnessFromName(sharpness));
+    }
+    // dlss = false and fsr3 = off start with neither; PC settings or Page Up turn one on.
+    g_user_on.store(GetMode() != Mode::Off);
 }
 
 /// Adds one feature's Vulkan needs to what the instance and device get; false when it can't run.
@@ -329,7 +342,7 @@ sl::FrameToken* Token(u64 frame) {
 }
 
 void Marker(sl::PCLMarker marker, u64 frame) {
-    if (!g_reflex_ok) {
+    if (!g_reflex_ok || Fsr3::Active()) {
         return;
     }
     if (sl::FrameToken* token = Token(frame)) {
@@ -349,7 +362,11 @@ void ApplyOptions(bool frame_has_inputs) {
                        ? std::min(g_fg_frames.load(std::memory_order_relaxed), g_fg_max)
                        : 0;
     // Frame generation needs Reflex on.
-    const u32 reflex = std::max(g_reflex_mode.load(std::memory_order_relaxed), fg != 0 ? 1u : 0u);
+    // Off with FSR 3: its presents don't go through Streamline, whose markers Reflex paces by.
+    const u32 reflex = Fsr3::Active()
+                           ? 0u
+                           : std::max(g_reflex_mode.load(std::memory_order_relaxed),
+                                      fg != 0 ? 1u : 0u);
     if (g_reflex_ok && reflex != g_reflex_applied) {
         sl::ReflexOptions options{};
         options.mode = reflex == 2   ? sl::ReflexMode::eLowLatencyWithBoost
@@ -400,11 +417,13 @@ void LogFrameGenState() {
 
 } // Anonymous namespace
 
+bool StreamlineReady() {
+    return g_device_ok;
+}
+
 void AddInstanceExtensions(std::vector<const char*>& extensions) {
-    if (Fsr3::Wanted()) {
-        Fsr3::Startup();
-        return;
-    }
+    ReadOptions();
+    Fsr3::Startup();
     if (!Startup()) {
         return;
     }
@@ -424,15 +443,14 @@ void AddInstanceExtensions(std::vector<const char*>& extensions) {
 }
 
 ExtraQueues RequiredQueues() {
-    return Fsr3::Wanted() ? Fsr3::RequiredQueues() : g_extra_queues;
+    return g_sl_device ? g_extra_queues : ExtraQueues{};
 }
 
 bool DeviceSupported(vk::PhysicalDevice physical_device) {
-    if (Fsr3::Wanted()) {
-        return Fsr3::Startup(); // Any GPU; no device extensions of its own.
-    }
+    // FSR 3 runs on any GPU, with no device extensions of its own.
+    const bool fsr3 = Fsr3::Startup();
     if (!g_initialized || g_device_extensions.empty()) {
-        return false;
+        return fsr3;
     }
     const auto chain = physical_device
                            .getProperties2<vk::PhysicalDeviceProperties2,
@@ -450,8 +468,10 @@ bool DeviceSupported(vk::PhysicalDevice physical_device) {
                     "DLSS: not supported on this GPU or driver ({}), the game's own "
                     "anti-aliasing stays",
                     static_cast<int>(r));
-        return false;
+        g_device_extensions.clear();
+        return fsr3;
     }
+    g_sl_device = true;
     // The others only lose themselves; their extensions and queues stay asked for (harmless).
     if (g_load_reflex) {
         if (const sl::Result rr = g_api.is_feature_supported(sl::kFeatureReflex, adapter);
@@ -479,20 +499,39 @@ const std::vector<const char*>& DeviceExtensions() {
     return g_device_extensions;
 }
 
+namespace {
+void StreamlineDeviceCreated(vk::Instance instance, vk::PhysicalDevice physical_device,
+                             vk::Device device, const QueuePlacement& queues);
+} // Anonymous namespace
+
 void DeviceCreated(vk::Instance instance, vk::PhysicalDevice physical_device, vk::Device device,
                    const QueuePlacement& queues) {
-    if (Fsr3::Wanted()) {
-        // Our present queue: the second of ours when there are more (Instance::CreateDevice).
-        const vk::Queue present =
-            device.getQueue(queues.family, queues.extra_first > 1 ? 1 : queues.own_index);
-        if (Fsr3::DeviceCreated(instance, physical_device, device, queues, present)) {
-            g_ready.store(true, std::memory_order_relaxed);
-        }
-        return;
+    if (g_initialized && g_sl_device) {
+        StreamlineDeviceCreated(instance, physical_device, device, queues);
     }
-    if (!g_initialized) {
-        return;
+    // Our present queue: the second of ours when there are more (Instance::CreateDevice).
+    const vk::Queue present =
+        device.getQueue(queues.family, queues.extra_first > 1 ? 1 : queues.own_index);
+    if (Fsr3::DeviceCreated(instance, physical_device, device, queues, present)) {
+        g_ready.store(true, std::memory_order_relaxed);
     }
+    // The upscaler picked in settings.ini, if it's here; else none until one is picked.
+    const bool fsr3 = Fsr3::Wanted() && Fsr3::Ready();
+    Fsr3::SetActive(fsr3);
+    if (!fsr3 && !g_device_ok) {
+        g_user_on.store(false, std::memory_order_relaxed);
+    }
+    LOG_INFO(Render_Vulkan, "Upscalers: DLSS {}, FSR 3 {}; at start {}",
+             g_device_ok ? "ready" : "not here", Fsr3::Ready() ? "ready" : "not here",
+             !g_user_on.load(std::memory_order_relaxed) ? "none"
+             : fsr3                                     ? "FSR 3"
+                                                        : "DLSS");
+    Common::Log::Flush();
+}
+
+namespace {
+void StreamlineDeviceCreated(vk::Instance instance, vk::PhysicalDevice physical_device,
+                             vk::Device device, const QueuePlacement& queues) {
     sl::VulkanInfo info{};
     info.device = static_cast<VkDevice>(device);
     info.instance = static_cast<VkInstance>(instance);
@@ -596,6 +635,7 @@ void DeviceCreated(vk::Instance instance, vk::PhysicalDevice physical_device, vk
     }
     Common::Log::Flush();
 }
+} // Anonymous namespace
 
 bool FrameGenAvailable() {
     return g_fg_ok;
@@ -610,11 +650,26 @@ bool ReflexAvailable() {
 }
 
 const SwapchainFunctions& Swapchain() {
-    return Fsr3::Wanted() ? Fsr3::Swapchain() : g_swapchain;
+    return g_swapchain;
 }
 
-void FrameGenFailed(const std::string& why) {
-    if (Fsr3::Wanted()) {
+SwapchainOwner WantedSwapchainOwner() {
+    // Only with FSR frame generation on: FFX's presenter thread takes a good part of a core.
+    if (Fsr3::FrameGenOn()) {
+        return SwapchainOwner::Fsr3;
+    }
+    return g_fg_ok ? SwapchainOwner::Streamline : SwapchainOwner::Driver;
+}
+
+const SwapchainFunctions& SwapchainFor(SwapchainOwner owner) {
+    static const SwapchainFunctions driver{};
+    return owner == SwapchainOwner::Fsr3         ? Fsr3::Swapchain()
+           : owner == SwapchainOwner::Streamline ? g_swapchain
+                                                 : driver;
+}
+
+void FrameGenFailed(SwapchainOwner owner, const std::string& why) {
+    if (owner == SwapchainOwner::Fsr3) {
         LOG_ERROR(Render_Vulkan, "FSR 3: the swapchain wasn't made ({})", why);
         Fsr3::FrameGenFailed();
         return;
@@ -655,6 +710,10 @@ void GameFrameSubmitted() {
     // Counts game flips like FrameFlipped does, one stage earlier: the game thread's frame.
     static std::atomic<u64> sim_frame{1};
     const u64 frame = sim_frame.fetch_add(1, std::memory_order_relaxed);
+    // Counted with FSR 3 too: back on DLSS these frames must still match the flips' count.
+    if (Fsr3::Active()) {
+        return;
+    }
     Marker(sl::PCLMarker::eSimulationEnd, frame);
     Marker(sl::PCLMarker::eRenderSubmitStart, frame);
     // Reflex holds the game's next frame back (on the game's own thread, before it reads input
@@ -671,7 +730,7 @@ void PresentMarker(u64 frame, bool start) {
 
 void TagFrameGenInputs(vk::CommandBuffer cmdbuf, const EvalImage& depth, const EvalImage& motion,
                        const EvalImage* hudless) {
-    if (!g_fg_ok || g_fg_frames.load(std::memory_order_relaxed) == 0) {
+    if (!g_fg_ok || g_fg_frames.load(std::memory_order_relaxed) == 0 || Fsr3::Active()) {
         return;
     }
     const u64 frame = CurrentFrame();
@@ -715,19 +774,16 @@ void TagFrameGenInputs(vk::CommandBuffer cmdbuf, const EvalImage& depth, const E
     }
 }
 
-PFN_vkQueuePresentKHR PresentFunction() {
-    if (Fsr3::Wanted()) {
+PFN_vkQueuePresentKHR PresentFunction(SwapchainOwner owner) {
+    if (owner == SwapchainOwner::Fsr3) {
         return Fsr3::PresentFunction();
     }
     return g_device_ok ? g_api.present : nullptr;
 }
 
 void Shutdown() {
-    if (Fsr3::Wanted()) {
-        g_ready.store(false, std::memory_order_relaxed);
-        Fsr3::Shutdown();
-        return;
-    }
+    g_ready.store(false, std::memory_order_relaxed);
+    Fsr3::Shutdown();
     if (!g_initialized) {
         return;
     }
@@ -766,7 +822,10 @@ float SharpnessFromName(std::string_view name) {
 bool Evaluate(vk::CommandBuffer cmdbuf, const EvalImage& color, const EvalImage& motion,
               const EvalImage& depth, const EvalImage& output, float jitter_x, float jitter_y,
               bool reset) {
-    if (Fsr3::Wanted()) {
+    if (g_history_reset.exchange(false, std::memory_order_relaxed)) {
+        reset = true;
+    }
+    if (Fsr3::Active()) {
         return Fsr3::Evaluate(cmdbuf, color, motion, depth, output, jitter_x, jitter_y, reset);
     }
     if (!g_device_ok) {

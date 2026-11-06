@@ -567,6 +567,9 @@ struct PcRow {
     int group = 0;
     bool live = true;
     int started_with = 0; ///< The choice when the page was first made.
+    std::string locked;   ///< Why the rules hold it just now (empty = they don't).
+    int last_asked = 0;   ///< The value text the game last asked for: its position in the row.
+    u64 ignore_until = 0; ///< Menu updates: a fallback step just applied, late texts don't count.
 };
 std::vector<PcRow> g_pc_rows;
 /// The rows change on the game's thread; the mouse asks about them from the overlay's.
@@ -657,6 +660,21 @@ void FillTables() {
         for (int i = 0; i < n; ++i) {
             values[i] = row.value_hashes[(row.current + i) % n];
         }
+        row.last_asked = row.current;
+    }
+}
+
+/// The rows as the settings have them now: a rule may have moved or locked others.
+void SyncPcRows() {
+    const auto rows_now = ImGui::PcSettings::GameRows();
+    std::scoped_lock pc_rows_lock{g_pc_rows_mutex};
+    for (const auto& now : rows_now) {
+        for (auto& row : g_pc_rows) {
+            if (row.key == now.key) {
+                row.current = now.index;
+                row.locked = now.locked;
+            }
+        }
     }
 }
 
@@ -693,6 +711,7 @@ std::vector<u8> MakePcRows(const u8* builder) {
         pc.group = row.group;
         pc.live = row.live;
         pc.started_with = row.index;
+        pc.locked = row.locked;
         const u64 label = NameHash("u_pc_" + row.key);
         AddText(label, row.label);
         for (size_t v = 0; v < row.names.size(); ++v) {
@@ -728,22 +747,43 @@ void HandleValueTexts() {
         g_quiet_until = g_menu_updates + 3;
     }
     const u64 seen = g_texts->seen_count;
+    bool changed = false;
     for (; g_seen_done < seen; ++g_seen_done) {
         const u64 id = g_texts->seen[g_seen_done % SeenRing];
         const auto it = g_value_of.find(id);
-        if (it == g_value_of.end() || g_menu_updates < g_quiet_until) {
+        if (it == g_value_of.end()) {
             continue;
         }
+        // A text asked for is the game's position in the row moving. Only how far counts: rules
+        // move rows the game knows nothing of, so its position no longer says the choice.
         auto& row = g_pc_rows[it->second.first];
-        if (row.current == it->second.second) {
+        const int asked = it->second.second;
+        const int n = static_cast<int>(row.value_hashes.size());
+        int delta = (asked - row.last_asked + n) % n;
+        row.last_asked = asked;
+        if (delta == 0 || g_menu_updates < g_quiet_until || g_menu_updates < row.ignore_until) {
             continue;
         }
+        if (delta > n / 2) {
+            delta -= n;
+        }
+        int to = (row.current + delta + n) % n;
         {
             std::scoped_lock pc_rows_lock{g_pc_rows_mutex};
-            row.current = it->second.second;
+            // The mouse's step that this shows.
+            const int row_index = it->second.first;
+            std::erase_if(g_pc_steps, [&](const PcStep& step) {
+                if (step.row != row_index) {
+                    return false;
+                }
+                to = step.to;
+                return true;
+            });
+            row.current = to;
         }
-        LOG_INFO(Core, "Game UI: PC row {} -> choice {}", row.key, row.current);
-        ImGui::PcSettings::SetGameRow(row.key, row.current);
+        LOG_INFO(Core, "Game UI: PC row {} -> choice {}", row.key, to);
+        ImGui::PcSettings::SetGameRow(row.key, to);
+        changed = true;
     }
     {
         // A step the game hasn't shown after ~20 of its frames is applied here, so a click always
@@ -774,7 +814,12 @@ void HandleValueTexts() {
             LOG_INFO(Core, "Game UI: PC row {} -> choice {} (the page didn't show it)",
                      g_pc_rows[row].key, to);
             ImGui::PcSettings::SetGameRow(g_pc_rows[row].key, to);
+            g_pc_rows[row].ignore_until = g_menu_updates + 30;
+            changed = true;
         }
+    }
+    if (changed) {
+        SyncPcRows();
     }
     if (g_menu_updates >= g_quiet_until && g_menu_updates == g_quiet_until) {
         // Ready for the next build: tables start at the current choices again.
@@ -1236,17 +1281,7 @@ void RequestPcPage() {
     g_pc_built = false;
     g_pc_seen_page = false;
     // The page shows the settings as they are now (settings.ini, live changes elsewhere).
-    {
-        const auto rows_now = ImGui::PcSettings::GameRows();
-        std::scoped_lock pc_rows_lock{g_pc_rows_mutex};
-        for (const auto& now : rows_now) {
-            for (auto& row : g_pc_rows) {
-                if (row.key == now.key) {
-                    row.current = now.index;
-                }
-            }
-        }
-    }
+    SyncPcRows();
     FillTables();
     if (g_title_slot != SIZE_MAX) {
         g_texts->entries[g_title_slot].hash = OptionsTitleHash;
@@ -1296,9 +1331,9 @@ int PcRowCount() {
     return static_cast<int>(g_pc_rows.size());
 }
 
-std::vector<std::string> PcValueTexts() {
+std::vector<PcValue> PcValueTexts() {
     std::scoped_lock lock{g_pc_rows_mutex};
-    std::vector<std::string> texts;
+    std::vector<PcValue> texts;
     texts.reserve(g_pc_rows.size() + 8);
     int group = -1;
     for (const auto& row : g_pc_rows) {
@@ -1306,14 +1341,14 @@ std::vector<std::string> PcValueTexts() {
             group = row.group;
             texts.emplace_back(); // its heading
         }
-        std::string text = row.current >= 0 && row.current < static_cast<int>(row.names.size())
-                               ? row.names[row.current]
-                               : std::string{};
-        // FSR 3 and the like start with the game: nothing would change on screen until then.
-        if (!row.live && row.current != row.started_with) {
-            text += " (after restart)";
+        if (!row.locked.empty()) {
+            texts.push_back({row.locked, true});
+            continue;
         }
-        texts.push_back(std::move(text));
+        texts.push_back({row.current >= 0 && row.current < static_cast<int>(row.names.size())
+                             ? row.names[row.current]
+                             : std::string{},
+                         false});
     }
     return texts;
 }
@@ -1421,7 +1456,7 @@ int PcRowOfLine(int line) {
 
 void PcStepAsked(int row, int step) {
     std::scoped_lock lock{g_pc_rows_mutex};
-    if (row < 0 || row >= static_cast<int>(g_pc_rows.size())) {
+    if (row < 0 || row >= static_cast<int>(g_pc_rows.size()) || !g_pc_rows[row].locked.empty()) {
         return;
     }
     const int current = g_pc_rows[row].current;

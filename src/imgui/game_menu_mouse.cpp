@@ -1148,14 +1148,16 @@ private:
             const auto& item = layout.items[i];
             const int line = item.ordinal + direct_offset;
             if (line < 0 || line >= static_cast<int>(pc_values.size()) ||
-                pc_values[line].empty()) {
+                pc_values[line].text.empty()) {
                 continue;
             }
-            const char* text = pc_values[line].c_str();
+            const char* text = pc_values[line].text.c_str();
             const ImVec2 k = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
             const ImVec2 at = f(981.0f, (item.top + item.bottom) * 0.5f);
             list->AddText(font, size, {at.x - k.x, at.y - k.y * 0.5f},
-                          i == layout.selected ? GameStyle::Gold : IM_COL32(236, 236, 236, 255),
+                          pc_values[line].locked ? IM_COL32(150, 150, 150, 210)
+                          : i == layout.selected ? GameStyle::Gold
+                                                 : IM_COL32(236, 236, 236, 255),
                           text);
         }
     }
@@ -1238,7 +1240,7 @@ private:
     Clock::time_point direct_at{};
     bool rest_pending = false;
     Clock::time_point rest_from{};
-    std::vector<std::string> pc_values;
+    std::vector<::Core::GameUi::PcValue> pc_values;
     Clock::time_point pc_values_at{};
     int card_probes = 0;
     int card_brackets = 0;

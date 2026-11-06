@@ -71,7 +71,11 @@ int PcRowCount();
 
 /// What each line of the PC Settings page is set to, as shown, by the page's line number (see
 /// OptionsSelection): empty for its headings.
-std::vector<std::string> PcValueTexts();
+struct PcValue {
+    std::string text;
+    bool locked = false; ///< The rules hold this row just now: dim, and its text says why.
+};
+std::vector<PcValue> PcValueTexts();
 
 /// The setting row on a line of the PC Settings page, -1 for a heading.
 int PcRowOfLine(int line);

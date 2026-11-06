@@ -83,14 +83,10 @@ struct MemoryRegion {
 
 // DLSS: address space held for NVIDIA's driver below 1 TB (see Impl()). Adapted from axylpup's
 // inFAMOUS Second Son build. INFAMOUS_DLSS_VA_HOLE_GB sets its size (default
-// 128, 0 = none); none when DLSS is off.
+// 128, 0 = none); also with DLSS off at start, as PC settings can turn it on while playing.
 static std::atomic<void*> g_driver_va_hole{nullptr};
 
 static u64 DriverVaHoleSize() {
-    const char* dlss = std::getenv("INFAMOUS_DLSS");
-    if (dlss != nullptr && dlss[0] == '0') {
-        return 0;
-    }
     u64 gb = 128;
     if (const char* v = std::getenv("INFAMOUS_DLSS_VA_HOLE_GB")) {
         gb = std::strtoull(v, nullptr, 10);

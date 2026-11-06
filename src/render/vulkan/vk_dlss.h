@@ -73,8 +73,15 @@ inline Mode GetMode() {
     return mode;
 }
 
+/// The resolve hook and render size paths are in place: always, as DLSS and FSR 3 both load at
+/// start and PC settings switches between them and off while playing (INFAMOUS_DLSS = 0 only means
+/// off at start). INFAMOUS_UPSCALERS = 0 leaves all of it out, for telling a problem from them.
 inline bool Enabled() {
-    return GetMode() != Mode::Off;
+    static const bool enabled = [] {
+        const char* v = std::getenv("INFAMOUS_UPSCALERS");
+        return !(v && v[0] == '0');
+    }();
+    return enabled;
 }
 
 /// The upscaling mode picked while playing (PC settings), among those GetMode()'s path takes:
@@ -97,7 +104,7 @@ inline Mode ModeFromName(std::string_view name) {
 /// the same path: the game at its own 1920x1080, DLSS at the same size into a 1080p window (or
 /// upscaling into a larger one), so every mode switches while playing (PC settings).
 inline bool UpscaleWanted() {
-    return GetMode() != Mode::Off;
+    return Enabled();
 }
 
 /// Streamline is up and DLSS runs on this device.
@@ -107,6 +114,10 @@ inline std::atomic<bool> g_user_on{true};
 
 /// Page Up.
 void ToggleByUser();
+/// Streamline runs DLSS on this device (FSR 3 may run without it; g_ready is either).
+bool StreamlineReady();
+/// The next upscale starts a new history: the upscaler just changed.
+inline std::atomic<bool> g_history_reset{false};
 
 /// Where the resolve shader lives, once a pipeline lookup met it (0 = not yet / off).
 inline std::atomic<u64> g_resolve_ps{0};
@@ -427,6 +438,7 @@ struct QueuePlacement {
     u32 optical_flow_family = 0;
     u32 optical_flow_index = 0;
     bool optical_flow = false; ///< An optical flow queue was made (native optical flow).
+    u32 fsr3_first = 0; ///< First of FSR 3 frame generation's graphics queues; 0 = they didn't fit.
 };
 /// After the device and its queues exist: slSetVulkanInfo, the present proxy, the DLSS functions;
 /// sets g_ready on success.
@@ -483,10 +495,17 @@ struct SwapchainFunctions {
     PFN_vkVoidFunction create_win32_surface{};
     PFN_vkDestroySurfaceKHR destroy_surface{};
 };
+/// Streamline's: its surface functions are used whatever makes the swapchain.
 const SwapchainFunctions& Swapchain();
-/// Streamline couldn't make the swapchain: frame generation off for the session, the driver's
-/// swapchain functions from now on (the surface stays Streamline's).
-void FrameGenFailed(const std::string& why);
+/// Who makes the swapchain. Streamline's and FFX's frame generation each present from their own,
+/// so turning FSR frame generation on or off while playing makes a new one (Swapchain::Create).
+enum class SwapchainOwner : u8 { Driver, Streamline, Fsr3 };
+SwapchainOwner WantedSwapchainOwner();
+const SwapchainFunctions& SwapchainFor(SwapchainOwner owner);
+/// The owner couldn't make the swapchain: its frame generation off for the session.
+void FrameGenFailed(SwapchainOwner owner, const std::string& why);
+/// PC settings' V-Sync row changed: the presenter makes the swapchain again with it.
+inline std::atomic<bool> g_present_mode_changed{false};
 
 /// The GPU-order frame being made (the next flip's).
 u64 CurrentFrame();
@@ -498,9 +517,9 @@ u64 FrameFlipped();
 void GameFrameSubmitted();
 /// The present thread, around Streamline's present of `frame`.
 void PresentMarker(u64 frame, bool start);
-/// Swapchain::Present: Streamline's present (its per-frame bookkeeping, then the driver's);
-/// null = present as usual.
-PFN_vkQueuePresentKHR PresentFunction();
+/// Swapchain::Present: Streamline's present (its per-frame bookkeeping, then the driver's) or FFX's
+/// for a swapchain of FFX's; null = present as usual.
+PFN_vkQueuePresentKHR PresentFunction(SwapchainOwner owner);
 /// Instance destruction, with the GPU idle: before the device goes.
 void Shutdown();
 

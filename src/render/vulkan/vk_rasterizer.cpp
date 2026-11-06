@@ -495,7 +495,7 @@ bool Rasterizer::DlssResolve() {
     runtime.Transit(motion, vk::ImageLayout::eShaderReadOnlyOptimal,
                     vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
     // FSR 3 reads depth in the shader-read layout (its resource state), DLSS in the depth one.
-    const vk::ImageLayout depth_layout = Fsr3::Wanted() ? vk::ImageLayout::eShaderReadOnlyOptimal
+    const vk::ImageLayout depth_layout = Fsr3::Active() ? vk::ImageLayout::eShaderReadOnlyOptimal
                                                         : vk::ImageLayout::eDepthStencilReadOnlyOptimal;
     runtime.Transit(depth, depth_layout,
                     vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
@@ -553,7 +553,7 @@ bool Rasterizer::DlssResolve() {
         const bool hudless_fits =
             upscaler || (target.width == (window >> 32) && target.height == (window & 0xFFFFFFFF));
         Dlss::TagFrameGenInputs(cmdbuf, depth_eval, motion_eval, hudless_fits ? &target : nullptr);
-        if (Fsr3::Wanted()) {
+        if (Fsr3::Active()) {
             Fsr3::TagFrameGenInputs(cmdbuf, depth_eval, motion_eval, jx, jy, scheduler.CurrentTick());
         }
         scheduler.GetDynamicState().Invalidate();

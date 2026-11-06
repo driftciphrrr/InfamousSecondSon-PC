@@ -550,6 +550,7 @@ struct PcRow {
     std::vector<u64> value_hashes; ///< in the settings' order
     u64* table = nullptr;          ///< {u64* values, u64 count, u64 7} + the values
     int current = 0;
+    std::vector<std::string> names;
 };
 std::vector<PcRow> g_pc_rows;
 /// The rows change on the game's thread; the mouse asks about them from the overlay's.
@@ -672,6 +673,7 @@ std::vector<u8> MakePcRows(const u8* builder) {
             put(VideoHeaderAt, VideoHeaderSize, {{8, id}});
         }
         PcRow pc{row.key, {}, nullptr, row.index};
+        pc.names = row.names;
         const u64 label = NameHash("u_pc_" + row.key);
         AddText(label, row.label);
         for (size_t v = 0; v < row.names.size(); ++v) {
@@ -1267,6 +1269,18 @@ bool OnPauseHub() {
 int PcRowCount() {
     std::scoped_lock lock{g_pc_rows_mutex};
     return static_cast<int>(g_pc_rows.size());
+}
+
+std::vector<std::string> PcValueTexts() {
+    std::scoped_lock lock{g_pc_rows_mutex};
+    std::vector<std::string> texts;
+    texts.reserve(g_pc_rows.size());
+    for (const auto& row : g_pc_rows) {
+        texts.push_back(row.current >= 0 && row.current < static_cast<int>(row.names.size())
+                            ? row.names[row.current]
+                            : std::string{});
+    }
+    return texts;
 }
 
 void PcStepAsked(int row, int step) {

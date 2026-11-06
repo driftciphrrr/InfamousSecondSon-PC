@@ -304,6 +304,9 @@ int ItemAt(const Probe::Layout& layout, float y) {
     return -1;
 }
 
+/// "[G] Options and Saves" in the pause screen's prompt bar, 1080p.
+constexpr float OptionsPromptWidth = 320.0f;
+
 /// The pause screen's cards (map, surveillance target, genome analysis): the focused one in front
 /// on the left, the other two stacked on the right. A click on a stacked card brings it to the
 /// front with L2 or R2; one on the front card opens it (Cross, as any other click).
@@ -544,10 +547,21 @@ public:
         const Frame f = GameFrame(viewport);
         const Page page = CurrentPage();
         CardMouse(page);
-        if (g_tree.load()) {
-            DrawCardPointer(f);
-        }
         auto layout = Probe::Latest();
+        // The skill tree has its brackets for a cursor, so no arrow there. The first 12 probes of
+        // a card decide, and brackets may blink or show now and then on the map's art.
+        if (!g_tree.load()) {
+            card_probes = card_brackets = 0;
+        } else {
+            if (layout && layout->taken != card_probe_at && card_probes < 12) {
+                card_probe_at = layout->taken;
+                ++card_probes;
+                card_brackets += layout->tree_selected ? 1 : 0;
+            }
+            if (card_probes >= 12 && card_brackets < 9) {
+                DrawCardPointer(f);
+            }
+        }
         if (!layout) {
             ResetHover();
             return;
@@ -632,19 +646,22 @@ public:
             const auto [g0, g1] = runs[first];
             const auto [p0, p1] = runs[first + 1];
             const float y0 = 990.0f, y1 = 1047.0f;
-            const auto in_run = [&](u32 x0, u32 x1) {
-                return mouse.x >= x0 - 12.0f && mouse.x <= x1 + 12.0f && mouse.y >= y0 &&
-                       mouse.y <= y1;
+            const auto in_run = [&](float x0, float x1) {
+                return mouse.x >= x0 && mouse.x <= x1 && mouse.y >= y0 && mouse.y <= y1;
             };
-            const bool over_options = in_run(g0, g1);
-            over_pc = in_run(p0, p1);
+            // Card art under the bar splits and shifts the runs before ours (11-06 log: 6 to 11
+            // of them), so Options is the width of its text left of the PC prompt.
+            const float options_x0 = static_cast<float>(p0) - OptionsPromptWidth;
+            const float options_x1 = static_cast<float>(p0) - 14.0f;
+            const bool over_options = in_run(options_x0, options_x1);
+            over_pc = in_run(p0 - 12.0f, p1 + 12.0f);
             if (zone == static_cast<int>(Probe::Zone::OptionsAndSaves)) {
                 zone = -1;
             }
             if (over_pc || over_options) {
                 zone = over_pc ? -1 : static_cast<int>(Probe::Zone::OptionsAndSaves);
-                const float x0 = static_cast<float>(over_pc ? p0 : g0) - 12.0f;
-                const float x1 = static_cast<float>(over_pc ? p1 : g1) + 12.0f;
+                const float x0 = over_pc ? p0 - 12.0f : options_x0;
+                const float x1 = over_pc ? p1 + 12.0f : options_x1;
                 ImDrawList* list = ImGui::GetForegroundDrawList(viewport);
                 const float breathe =
                     0.6f + 0.4f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f);
@@ -678,19 +695,37 @@ public:
         }
         // While the selection goes to a clicked row, its row stays the target wherever the
         // pointer goes.
-        if (hovered >= 0 && !g_follow.load()) {
+        if (hovered >= 0 && g_pending_step.load() == Button::None) {
             g_pointer_y.store(mouse.y);
         }
         const bool moved = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
         const bool native = list_page && SteerNative(*layout, mouse, moved);
         g_native.store(native);
-        // Hovering only moves the glow. The game has no pointer: its selection walks row by row
-        // with D-pad presses, which under a resting pointer looked like a pad held down. It goes
-        // to a row when it is clicked (OnLeftDown), as buttons do.
+        // The glow is on the row under the pointer at once. The game has no pointer: its selection
+        // walks row by row with D-pad presses, so it goes there once the pointer rests.
+        const auto now = Clock::now();
+        if (hovered < 0) {
+            rest_pending = false;
+        } else if (moved) {
+            rest_pending = true;
+            rest_from = now;
+        }
+        if (!native && rest_pending && now - rest_from >= std::chrono::milliseconds{60}) {
+            rest_pending = false;
+            if (!g_follow.load()) {
+                stalls = 0;
+                last_selected = -1;
+                g_taps.store(0);
+            }
+            g_follow.store(true);
+        }
         if (!native) {
             Steer(*layout);
         }
         DrawHover(*layout, f, hovered, over_value);
+        if (::Core::GameUi::PcPageShown()) {
+            DrawPcValues(*layout, f);
+        }
         if (list_page) {
             DrawHints(f);
         }
@@ -960,6 +995,33 @@ private:
         GameStyle::KeyChip(list, font, size, {x, y}, "WHEEL", "Scroll", s);
     }
 
+    /// The game's rows only draw their value while selected (blank otherwise, on this page): the
+    /// other rows get theirs in the same place, as the game right-aligns them.
+    void DrawPcValues(const Probe::Layout& layout, const Frame& f) {
+        const auto now = Clock::now();
+        if (pc_values.empty() || now - pc_values_at > std::chrono::milliseconds{100}) {
+            pc_values = ::Core::GameUi::PcValueTexts();
+            pc_values_at = now;
+        }
+        if (layout.items.size() != pc_values.size()) {
+            return;
+        }
+        ImDrawList* list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+        ImFont* font = ImGui::Core::GetGameMenuFont();
+        const float size = 28.0f * f.scale;
+        for (int i = 0; i < static_cast<int>(pc_values.size()); ++i) {
+            if (i == layout.selected) {
+                continue;
+            }
+            const auto& item = layout.items[i];
+            const char* text = pc_values[i].c_str();
+            const ImVec2 k = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+            const ImVec2 at = f(981.0f, (item.top + item.bottom) * 0.5f);
+            list->AddText(font, size, {at.x - k.x, at.y - k.y * 0.5f}, IM_COL32(236, 236, 236, 255),
+                          text);
+        }
+    }
+
     /// The keyboard and mouse controls, in the place of the game's controller diagram (x 1100 to
     /// 1800, y 395 to 660 in its 1080p frame), in the game's label style.
     void DrawControlsCard(const Frame& f, float alpha) {
@@ -1022,6 +1084,13 @@ private:
     }
 
     size_t logged_runs = 0;
+    bool rest_pending = false;
+    Clock::time_point rest_from{};
+    std::vector<std::string> pc_values;
+    Clock::time_point pc_values_at{};
+    int card_probes = 0;
+    int card_brackets = 0;
+    Clock::time_point card_probe_at{};
     std::vector<Probe::Item> held_items;
     int held_selected = -1;
     Clock::time_point held_at{};

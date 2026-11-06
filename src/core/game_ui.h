@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "common/types.h"
@@ -67,6 +68,9 @@ bool PcPageShown();
 
 /// How many setting rows the PC Settings page has.
 int PcRowCount();
+
+/// What each row of the PC Settings page is set to, as shown.
+std::vector<std::string> PcValueTexts();
 
 /// The mouse pressed left or right (`step`) on row `row` of the PC Settings page. A change the game
 /// shows is seen by its text; if none comes soon this one is applied anyway.

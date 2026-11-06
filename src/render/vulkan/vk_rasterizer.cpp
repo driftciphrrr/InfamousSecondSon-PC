@@ -5849,7 +5849,9 @@ bool Rasterizer::WorkerDraw(DrawWorker& w, const u8* data) {
     }
     if (Dlss::Enabled()) {
         const VAddr ps = regs.ps_program.Address<VAddr>();
-        if (Dlss::IsResolve(ps) || ps == Dlss::g_weights_ps.load(std::memory_order_relaxed)) {
+        if (Dlss::IsResolve(ps) ||
+            (Dlss::g_user_on.load(std::memory_order_relaxed) &&
+             ps == Dlss::g_weights_ps.load(std::memory_order_relaxed))) {
             WORKER_STOP(StopNotDrawable);
         }
     }

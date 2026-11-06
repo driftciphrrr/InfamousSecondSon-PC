@@ -133,6 +133,7 @@ void Swapchain::ApplyLiveChanges() {
         FindPresentMode();
     }
     Recreate(width, height);
+    LOG_INFO(Render_Vulkan, "Swapchain: owner {} with {} images", static_cast<int>(owner), image_count);
 }
 
 void Swapchain::SetHDR(bool hdr) {

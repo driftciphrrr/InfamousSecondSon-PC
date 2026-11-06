@@ -1097,12 +1097,14 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         if (memo->addr == device_addr && memo->size == size && memo->texel == is_texel_buffer &&
             memo->gpu_generation == memo_gpu_generation &&
             !memory_tracker->IsRegionCpuModified(device_addr, size)) {
+            ++written_memo_hits;
             MarkBlocksUsed(first_block, last_block);
             if (track_written_bindings) {
                 NoteWrittenBinding(device_addr, size);
             }
             return {memo->arena, memo->arena->Offset(device_addr)};
         }
+        ++written_memo_misses;
     }
     const auto* arena = GetArena(first_block, last_block);
     // Read-only memory the CPU modified that this command buffer already used would be uploaded

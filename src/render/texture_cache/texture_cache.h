@@ -294,6 +294,9 @@ public:
 
     /// Returns meta type if the specified address is a metadata surface.
     std::optional<MetaType> IsMeta(VAddr address) const {
+        if (!MayBeMeta(address)) {
+            return std::nullopt;
+        }
         auto it = surface_metas.find(address);
         if (it != surface_metas.end()) {
             return it->second.type;
@@ -303,6 +306,9 @@ public:
 
     /// Returns true if a slice of the specified metadata surface has been cleared.
     bool IsMetaCleared(VAddr address, u32 slice) const {
+        if (!MayBeMeta(address)) {
+            return false;
+        }
         const auto& it = surface_metas.find(address);
         if (it != surface_metas.end()) {
             return it->second.clear_mask & (1u << slice);
@@ -312,6 +318,9 @@ public:
 
     /// Clears all slices of the specified metadata surface.
     bool ClearMeta(VAddr address) {
+        if (!MayBeMeta(address)) {
+            return false;
+        }
         auto it = surface_metas.find(address);
         if (it != surface_metas.end()) {
             it->second.clear_mask = u32(-1);
@@ -323,6 +332,9 @@ public:
 
     /// Updates the state of a slice of the specified metadata surface.
     bool TouchMeta(VAddr address, u32 slice, bool is_clear) {
+        if (!MayBeMeta(address)) {
+            return false;
+        }
         auto it = surface_metas.find(address);
         if (it != surface_metas.end()) {
             if (is_clear) {
@@ -604,6 +616,22 @@ private:
         s32 clear_mask = -1;
     };
     absl::flat_hash_map<VAddr, MetaDataInfo> surface_metas;
+    /// A bit per hash of every address ever added to surface_metas: nearly all addresses asked
+    /// about aren't there (each dispatch asks about each of its buffers, twice). Bits stay set
+    /// when metadata goes, which only means a look in the map.
+    std::array<u64, 1024> meta_filter{};
+    [[nodiscard]] static u32 MetaFilterBit(VAddr address) noexcept {
+        return static_cast<u32>(((address >> 8) * 0x9E3779B97F4A7C15ULL) >> 48);
+    }
+    [[nodiscard]] bool MayBeMeta(VAddr address) const noexcept {
+        const u32 bit = MetaFilterBit(address);
+        return (meta_filter[bit / 64] >> (bit % 64)) & 1;
+    }
+    void AddMeta(VAddr address, MetaDataInfo info) {
+        const u32 bit = MetaFilterBit(address);
+        meta_filter[bit / 64] |= u64{1} << (bit % 64);
+        surface_metas.emplace(address, info);
+    }
     std::vector<BindingLookup> binding_lookups;
     /// Changes whenever an image is added to or removed from the page table.
     u64 image_generation{1};

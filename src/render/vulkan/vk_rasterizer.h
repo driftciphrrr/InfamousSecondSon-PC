@@ -909,6 +909,14 @@ private:
     /// draws, worker runs, indirect draws, dispatches, tasks; logged every 600 frames.
     std::array<u64, 7> b_ticks{};
     std::array<u64, 7> b_counts{};
+    /// Where dispatches' time goes (lookup, bind, barriers, push, record, reset), for the log.
+    std::array<u64, 6> dispatch_ticks{};
+    u64 dispatch_mark{};
+    void DispatchTick(u32 part) {
+        const u64 now = __rdtsc();
+        dispatch_ticks[part] += now - dispatch_mark;
+        dispatch_mark = now;
+    }
     u64 b_log_frame{};
     u64 b_log_tsc{};
     std::chrono::steady_clock::time_point b_log_time{};

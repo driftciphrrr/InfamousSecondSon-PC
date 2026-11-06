@@ -147,6 +147,11 @@ public:
         u64 used{};
     };
 
+    /// Written bindings found ready by the memo and not, since the last call.
+    [[nodiscard]] std::pair<u64, u64> TakeWrittenMemoStats() {
+        return {std::exchange(written_memo_hits, 0), std::exchange(written_memo_misses, 0)};
+    }
+
     /// Draw workers: ObtainBuffer for a tracked read, when it neither uploads, makes resident nor
     /// creates anything (copies go into the worker's stream share); nullopt if it would. Only
     /// while the draw recording thread waits for the workers. Thread safe among them.
@@ -398,7 +403,10 @@ private:
         const Buffer* arena{};
         u64 gpu_generation{~0ULL};
     };
-    std::array<WrittenMemo, 32> written_memo{};
+    /// One entry per slot: 32 kept pushing each other out with the particle updates' many buffers.
+    std::array<WrittenMemo, 512> written_memo{};
+    u64 written_memo_hits{};
+    u64 written_memo_misses{};
 
     /// Buffers shaders bound for writing lately, and the game thread faults that read back
     /// memory inside them, for the readback summary: a binding marks all of its memory GPU

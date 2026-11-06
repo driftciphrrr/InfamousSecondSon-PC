@@ -2602,6 +2602,7 @@ void Rasterizer::DispatchDirectNow() {
     repeat_draw.valid = false;
     const u64 dispatch_start = RepeatNow();
     repeat_mark = dispatch_start;
+    dispatch_mark = __rdtsc();
 
     scheduler.ResumeRecordingThread();
     scheduler.PopPendingOperations();
@@ -2621,11 +2622,13 @@ void Rasterizer::DispatchDirectNow() {
     }
 
     RepeatTick(DsLookup);
+    DispatchTick(0);
     unordered_dispatch = IsUnorderedDispatch(cs_program.NumWorkgroups());
     // The game's exposure meter: its output may be read back stale (BufferCache).
     buffer_cache.tolerant_writer = cs.pgm_hash == 0xa8b68717;
     const bool bound = BindResources(pipeline);
     RepeatTick(DsBind);
+    DispatchTick(1);
     buffer_cache.tolerant_writer = false;
     unordered_dispatch = false;
     if (!bound) {
@@ -2649,8 +2652,10 @@ void Rasterizer::DispatchDirectNow() {
 
     scheduler.EndRendering();
     RepeatTick(DsBarrier);
+    DispatchTick(2);
     pipeline->BindResources(set_writes, push_data);
     RepeatTick(DsPush);
+    DispatchTick(3);
 
     const auto cmdbuf = scheduler.Cmd();
     scheduler.GetDynamicState().BindComputePipeline(cmdbuf, pipeline->Handle());
@@ -2668,9 +2673,11 @@ void Rasterizer::DispatchDirectNow() {
         buffer_cache.ReleaseTolerantAhead();
     }
     RepeatTick(DsRecord);
+    DispatchTick(4);
 
     ResetBindings(true);
     RepeatTick(DsReset);
+    DispatchTick(5);
     RepeatSpan(DsTotal, dispatch_start);
 }
 
@@ -5696,7 +5703,16 @@ void Rasterizer::LogStageBTime() {
                  "({:.0f}), dispatches {:.2f} ({:.0f}), tasks {:.2f} ({:.0f})",
                  part(0), part(1), count(1), part(2), count(2), part(3), part(4), count(4),
                  part(5), count(5), part(6), count(6));
+        const auto dispatch = [&](u32 i) { return dispatch_ticks[i] * ms_per_tick / frames; };
+        const auto [memo_hits, memo_misses] = buffer_cache.TakeWrittenMemoStats();
+        LOG_INFO(Render_Vulkan,
+                 "Dispatches ms a frame: lookup {:.2f}, bind {:.2f}, barriers {:.2f}, push {:.2f}, "
+                 "record {:.2f}, reset {:.2f}; written buffers a frame: {:.0f} found ready, {:.0f} "
+                 "the long way",
+                 dispatch(0), dispatch(1), dispatch(2), dispatch(3), dispatch(4), dispatch(5),
+                 memo_hits / frames, memo_misses / frames);
     }
+    dispatch_ticks = {};
     b_ticks = {};
     b_counts = {};
     b_log_frame = frame;

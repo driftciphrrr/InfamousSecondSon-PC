@@ -594,10 +594,12 @@ public:
                                  ? ImVec2{g_card_pointer_x.load(), g_card_pointer_y.load()}
                                  : ImVec2{(io.MousePos.x - f.origin.x) / f.scale,
                                           (io.MousePos.y - f.origin.y) / f.scale};
-        g_selected_row.store(static_cast<int>(layout->items.size()) ==
-                                     ::Core::GameUi::PcRowCount()
-                                 ? layout->selected
-                                 : -1);
+        if (!g_native.load()) {
+            g_selected_row.store(static_cast<int>(layout->items.size()) ==
+                                         ::Core::GameUi::PcRowCount()
+                                     ? layout->selected
+                                     : -1);
+        }
         const bool in_list = mouse.x >= 380.0f && mouse.x <= 1005.0f;
         const int hovered = in_list ? ItemAt(*layout, mouse.y) : -1;
         // The PC Settings page: every row is a setting, so a click anywhere on it steps its value
@@ -913,6 +915,14 @@ private:
             return false;
         }
         direct_unread = 0;
+        const auto clock_now = Clock::now();
+        if (*selection != direct_seen) {
+            direct_seen = *selection;
+            direct_seen_at = clock_now;
+        }
+        if (::Core::GameUi::PcPageShown()) {
+            g_selected_row.store(::Core::GameUi::PcRowOfLine(*selection));
+        }
         const auto& taps = g_frame_taps;
         const auto act_on_row = [&] {
             if (const Button pending = g_pending_step.exchange(Button::None);
@@ -932,9 +942,6 @@ private:
                 }
                 EndDirectMove();
                 if (arrived) {
-                    if (direct_row >= 0) {
-                        g_selected_row.store(direct_row);
-                    }
                     act_on_row();
                 } else {
                     g_pending_step.store(Button::None);
@@ -954,7 +961,8 @@ private:
             return true;
         }
         // The script's line number for a line of the picture, while the picture is up to date.
-        if (layout.selected >= 0 && Settled(layout)) {
+        if (layout.selected >= 0 && Settled(layout) &&
+            clock_now - direct_seen_at > std::chrono::milliseconds{80}) {
             direct_offset = *selection - layout.items[layout.selected].ordinal;
             direct_offset_known = true;
         }
@@ -980,8 +988,6 @@ private:
         direct_busy = true;
         direct_at = Clock::now();
         direct_target = target;
-        direct_row = static_cast<int>(layout.items.size()) == ::Core::GameUi::PcRowCount() ? hovered
-                                                                                           : -1;
         direct_from = *selection;
         direct_tries = 0;
         direct_down = true;
@@ -1131,15 +1137,21 @@ private:
             pc_values = ::Core::GameUi::PcValueTexts();
             pc_values_at = now;
         }
-        if (layout.items.size() != pc_values.size()) {
+        // The page scrolls: a row of the picture goes by the page's line number.
+        if (!direct_offset_known) {
             return;
         }
         ImDrawList* list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
         ImFont* font = ImGui::Core::GetGameMenuFont();
         const float size = 28.0f * f.scale;
-        for (int i = 0; i < static_cast<int>(pc_values.size()); ++i) {
+        for (int i = 0; i < static_cast<int>(layout.items.size()); ++i) {
             const auto& item = layout.items[i];
-            const char* text = pc_values[i].c_str();
+            const int line = item.ordinal + direct_offset;
+            if (line < 0 || line >= static_cast<int>(pc_values.size()) ||
+                pc_values[line].empty()) {
+                continue;
+            }
+            const char* text = pc_values[line].c_str();
             const ImVec2 k = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
             const ImVec2 at = f(981.0f, (item.top + item.bottom) * 0.5f);
             list->AddText(font, size, {at.x - k.x, at.y - k.y * 0.5f},
@@ -1221,7 +1233,8 @@ private:
     bool direct_offset_known = false;
     int direct_offset = 0;
     int direct_target = 0;
-    int direct_row = -1;
+    int direct_seen = -1;
+    Clock::time_point direct_seen_at{};
     Clock::time_point direct_at{};
     bool rest_pending = false;
     Clock::time_point rest_from{};

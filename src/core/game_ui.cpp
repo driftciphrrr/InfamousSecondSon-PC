@@ -564,6 +564,7 @@ struct PcRow {
     u64* table = nullptr;          ///< {u64* values, u64 count, u64 7} + the values
     int current = 0;
     std::vector<std::string> names;
+    int group = 0;
 };
 std::vector<PcRow> g_pc_rows;
 /// The rows change on the game's thread; the mouse asks about them from the overlay's.
@@ -687,6 +688,7 @@ std::vector<u8> MakePcRows(const u8* builder) {
         }
         PcRow pc{row.key, {}, nullptr, row.index};
         pc.names = row.names;
+        pc.group = row.group;
         const u64 label = NameHash("u_pc_" + row.key);
         AddText(label, row.label);
         for (size_t v = 0; v < row.names.size(); ++v) {
@@ -1293,8 +1295,13 @@ int PcRowCount() {
 std::vector<std::string> PcValueTexts() {
     std::scoped_lock lock{g_pc_rows_mutex};
     std::vector<std::string> texts;
-    texts.reserve(g_pc_rows.size());
+    texts.reserve(g_pc_rows.size() + 8);
+    int group = -1;
     for (const auto& row : g_pc_rows) {
+        if (row.group != group) {
+            group = row.group;
+            texts.emplace_back(); // its heading
+        }
         texts.push_back(row.current >= 0 && row.current < static_cast<int>(row.names.size())
                             ? row.names[row.current]
                             : std::string{});
@@ -1385,6 +1392,22 @@ bool SetDownStep(int step) {
     }
     std::memcpy(site, &step, sizeof(step));
     return true;
+}
+
+int PcRowOfLine(int line) {
+    std::scoped_lock lock{g_pc_rows_mutex};
+    int at = -1;
+    int group = -1;
+    for (int i = 0; i < static_cast<int>(g_pc_rows.size()); ++i) {
+        if (g_pc_rows[i].group != group) {
+            group = g_pc_rows[i].group;
+            ++at;
+        }
+        if (++at == line) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 void PcStepAsked(int row, int step) {

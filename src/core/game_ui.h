@@ -69,8 +69,12 @@ bool PcPageShown();
 /// How many setting rows the PC Settings page has.
 int PcRowCount();
 
-/// What each row of the PC Settings page is set to, as shown.
+/// What each line of the PC Settings page is set to, as shown, by the page's line number (see
+/// OptionsSelection): empty for its headings.
 std::vector<std::string> PcValueTexts();
+
+/// The setting row on a line of the PC Settings page, -1 for a heading.
+int PcRowOfLine(int line);
 
 /// The Options or PC Settings page's selected line (headings count), if it can be read: the
 /// page's script keeps it. See SetDownStep.

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <optional>
+#include <utility>
 #include <boost/icl/discrete_interval.hpp>
 #include <boost/icl/interval_map.hpp>
 #include <boost/icl/split_interval_map.hpp>
@@ -49,6 +51,16 @@ struct RangeSet {
         const VAddr end_address = base_address + size;
         IntervalType interval{base_address, end_address};
         return boost::icl::contains(m_ranges_set, interval);
+    }
+
+    /// The marked range holding all of this one, if any.
+    std::optional<std::pair<VAddr, VAddr>> FindContaining(VAddr base_address, size_t size) const {
+        const VAddr end_address = base_address + size;
+        const auto it = m_ranges_set.find(IntervalType{base_address, end_address});
+        if (it == m_ranges_set.end() || it->lower() > base_address || it->upper() < end_address) {
+            return std::nullopt;
+        }
+        return std::pair{it->lower(), it->upper()};
     }
 
     bool Intersects(VAddr base_address, size_t size) const {

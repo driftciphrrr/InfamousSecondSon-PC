@@ -565,6 +565,8 @@ std::shared_ptr<BufferCache::Readback> BufferCache::RecordReadback(const Buffer*
     readback->tick = scheduler.CurrentTick();
     runtime.CopyBuffer(arena, readback->staging.buffer, readback->copies);
     readbacks.push_back(readback);
+    readbacks_lo = std::min(readbacks_lo, readback->start);
+    readbacks_hi = std::max(readbacks_hi, readback->end);
     // Bindings for writing over it must mark it stale (WrittenMemo).
     gpu_cleared_generation.fetch_add(1, std::memory_order_release);
     return readback;
@@ -922,6 +924,7 @@ void BufferCache::PruneReadbacks() {
             RatePrefetch(*readback, true);
         }
         staging_pool.FreeDeferred(readback->staging);
+        readbacks_span_stale = true;
         return true;
     });
 }
@@ -974,6 +977,43 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
                                 copy.size);
     }
     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
+}
+
+void BufferCache::MarkReadbacksStale(VAddr device_addr, u64 size) {
+    // Hundreds of readbacks can be in flight, and ~1800 written bindings a frame walked them all
+    // for an overlap they rarely had.
+    if (std::exchange(readbacks_span_stale, false)) {
+        readbacks_lo = ~VAddr{0};
+        readbacks_hi = 0;
+        for (const auto& readback : readbacks) {
+            readbacks_lo = std::min(readbacks_lo, readback->start);
+            readbacks_hi = std::max(readbacks_hi, readback->end);
+        }
+    }
+    if (device_addr >= readbacks_hi || device_addr + size <= readbacks_lo) {
+        return;
+    }
+    for (const auto& readback : readbacks) {
+        if (readback->start < device_addr + size && device_addr < readback->end) {
+            readback->stale.store(true);
+        }
+    }
+}
+
+bool BufferCache::IsFullyMarked(VAddr device_addr, u64 size, u64 generation) {
+    // Marked ranges only shrink with the generation, and the game's bindings keep landing in the
+    // same few: a tree search for each was much of what a written binding cost.
+    auto& known = marked_intervals[(device_addr >> 22) % marked_intervals.size()];
+    if (known.generation == generation && known.lo <= device_addr &&
+        device_addr + size <= known.hi) {
+        return true;
+    }
+    const auto interval = gpu_modified_ranges.FindContaining(device_addr, size);
+    if (!interval) {
+        return false;
+    }
+    known = {interval->first, interval->second, generation};
+    return true;
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
@@ -1054,6 +1094,18 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // 9 MB of them a frame in inFAMOUS Second Son's busy streets were uploaded and protected
     // again, so the game faulted on them the next frame and the GPU thread spent a tenth of its
     // time on that.
+    // Read memory with nothing to upload (GPU-written, as the particle updates read): the long way
+    // below only finds that out. INFAMOUS_AB=read_uploaded_fast.
+    if (!is_written && !is_texel_buffer && size != 0 && AB_TEST_ON("read_uploaded_fast")) {
+        const u64 first = device_addr >> block_shift;
+        const u64 last = (device_addr + size - 1) >> block_shift;
+        const Buffer* const known = address_space[first >> blocks_per_arena_page_shift];
+        if (known && known == address_space[last >> blocks_per_arena_page_shift] &&
+            IsResident(first, last) && memory_tracker->IsRegionUploaded(device_addr, size)) {
+            MarkBlocksUsed(first, last);
+            return {known, known->Offset(device_addr)};
+        }
+    }
     const auto plain_memory = [&] {
         return !is_texel_buffer || (!texture_cache.IsMeta(device_addr) &&
                                     !texture_cache.FindImageFromRange(device_addr, size));
@@ -1102,12 +1154,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             // learn of the write, as the long way tells it.
             bool ready = memo->gpu_generation == memo_gpu_generation;
             if (!ready && !is_texel_buffer && AB_TEST_ON("written_memo_ranges") &&
-                gpu_modified_ranges.Contains(device_addr, size)) {
-                for (const auto& readback : readbacks) {
-                    if (readback->start < device_addr + size && device_addr < readback->end) {
-                        readback->stale.store(true);
-                    }
-                }
+                IsFullyMarked(device_addr, size, memo_gpu_generation)) {
+                MarkReadbacksStale(device_addr, size);
                 memo->gpu_generation = memo_gpu_generation;
                 ready = true;
             }
@@ -1131,12 +1179,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             const Buffer* const known = address_space[first_page];
             if (known && known == address_space[last_page] && IsResident(first_block, last_block) &&
                 !memory_tracker->IsRegionCpuModified(device_addr, size) &&
-                gpu_modified_ranges.Contains(device_addr, size)) {
-                for (const auto& readback : readbacks) {
-                    if (readback->start < device_addr + size && device_addr < readback->end) {
-                        readback->stale.store(true);
-                    }
-                }
+                IsFullyMarked(device_addr, size, memo_gpu_generation)) {
+                MarkReadbacksStale(device_addr, size);
                 --written_memo_misses;
                 ++written_memo_hits;
                 MarkBlocksUsed(first_block, last_block);
@@ -1170,11 +1214,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     if (is_written) {
         // Before the memory is marked GPU modified, so a game thread about to apply an older copy
         // of it back sees this under the region lock that marking takes.
-        for (const auto& readback : readbacks) {
-            if (readback->start < device_addr + size && device_addr < readback->end) {
-                readback->stale.store(true);
-            }
-        }
+        MarkReadbacksStale(device_addr, size);
     }
     // Also copies in an image the texel buffer aliases, so that isn't repeated here. Memory read
     // here whose CPU-modified pages are all hot pages copied since the last sync point is as

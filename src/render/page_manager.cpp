@@ -568,8 +568,26 @@ struct SignalImpl : public PageManager::Impl {
         if (!enabled || (!in_heap && !in_arena)) {
             return false;
         }
-        const VAddr block = Common::AlignDown(addr, Block);
-        rasterizer->InvalidateBuffersAhead(block, Block);
+        // A heap block written again within two frames is a part the game fills every frame: its
+        // neighbours open with it, for fewer faults and fewer page protects a frame.
+        // INFAMOUS_HEAP_BLOCK_GROW=0 off.
+        static constexpr u64 GrownBlock = 256_KB;
+        static const bool grow = [] {
+            const char* env = std::getenv("INFAMOUS_HEAP_BLOCK_GROW");
+            return !(env && env[0] == '0');
+        }();
+        static std::array<std::atomic<u32>, 4096> faulted_in{};
+        const u32 frame = static_cast<u32>(Common::Perf::FrameNumber());
+        auto& seen = faulted_in[(addr / Block) % faulted_in.size()];
+        const u32 last = seen.exchange(frame, std::memory_order_relaxed);
+        const u64 open = grow && in_heap && last != 0 && frame - last <= 2 ? GrownBlock : Block;
+        const VAddr block = Common::AlignDown(addr, open);
+        rasterizer->InvalidateBuffersAhead(block, open);
+        if (open != Block) {
+            // Left closed if the GPU holds any of it: its own block still opens.
+            const VAddr own = Common::AlignDown(addr, Block);
+            rasterizer->InvalidateBuffersAhead(own, Block);
+        }
         return true;
     }
 

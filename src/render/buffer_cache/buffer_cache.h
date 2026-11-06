@@ -331,6 +331,19 @@ private:
     Buffer gds_buffer;
     RangeSet gpu_modified_ranges;
     std::vector<std::shared_ptr<Readback>> readbacks;
+    /// What all of them span, for a quick no; recomputed lazily after one goes.
+    VAddr readbacks_lo{~VAddr{0}};
+    VAddr readbacks_hi{};
+    bool readbacks_span_stale{};
+    void MarkReadbacksStale(VAddr device_addr, u64 size);
+    /// All of the range is in gpu_modified_ranges; remembers the marked range it is in.
+    bool IsFullyMarked(VAddr device_addr, u64 size, u64 generation);
+    struct MarkedInterval {
+        VAddr lo{};
+        VAddr hi{};
+        u64 generation{~0ULL};
+    };
+    std::array<MarkedInterval, 16> marked_intervals{};
 
     /// Windows game threads read back recently, which are copied back ahead.
     struct HotWindow {

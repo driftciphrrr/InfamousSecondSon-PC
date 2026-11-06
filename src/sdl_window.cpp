@@ -530,6 +530,11 @@ void WindowSDL::WaitEvent() {
                 break;
             }
             if (button != Button::None) {
+                // These never reach ImGui, whose key list logs the rest for the script trace.
+                if (!event.key.repeat) {
+                    ::Core::GameUi::OnMenuKey(SDL_GetKeyName(event.key.key),
+                                              Common::Perf::FrameNumber());
+                }
                 ImGui::GameMenuMouse::CancelFollow();
                 if (!event.key.repeat && held == menu_keys.end()) {
                     menu_keys.emplace(event.key.key, button);

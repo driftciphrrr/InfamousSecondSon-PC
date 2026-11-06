@@ -1400,12 +1400,14 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::ObtainBufferForWorker(
                     !(HotPagesEnabled() && memory_tracker->IsRegionHotCopied(device_addr, size))) {
                     bool copy = false;
                     if (memory_tracker->IsRegionRewritten(device_addr, size)) {
-                        std::scoped_lock lock{worker_mutex};
-                        copy = TakeSmallRewriteCopy(device_addr);
-                        if (!copy && size <= SMALL_REWRITE_ALWAYS_THRESHOLD &&
-                            SmallRewriteAlwaysEnabled() && TakeSmallRewriteAlwaysBytes(size)) {
+                        // Small ones are copied whichever way the frame's tally goes, so no parts
+                        // queue for its lock (0.7% of the draw thread even with the page memo);
+                        // the part's stream share limits them.
+                        if (size <= SMALL_REWRITE_ALWAYS_THRESHOLD && SmallRewriteAlwaysEnabled()) {
                             copy = true;
-                            Common::Perf::Count(Common::Perf::Counter::SmallBuffersRewrittenAgain);
+                        } else {
+                            std::scoped_lock lock{worker_mutex};
+                            copy = TakeSmallRewriteCopy(device_addr);
                         }
                     }
                     if (copy) {

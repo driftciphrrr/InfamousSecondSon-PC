@@ -225,6 +225,9 @@ struct FrameTaps {
     u64 changed_frame = 0;   ///< game frame of the last press or release
 } g_frame_taps;              ///< overlay thread only
 
+/// A value step asked for from any thread, sent by the overlay thread when no run is in flight.
+std::atomic<Button> g_queued_step{Button::None};
+
 void QueueSteps(Button button, int steps) {
     if (g_frame_taps.button != button) {
         g_frame_taps.left = 0;
@@ -244,6 +247,11 @@ void TickFrameTaps() {
         }
     }
     TickPress();
+    if (t.left == 0 && !t.down) {
+        if (const Button step = g_queued_step.exchange(Button::None); step != Button::None) {
+            QueueSteps(step, 1);
+        }
+    }
     const u64 frame = Common::Perf::FrameNumber();
     if (frame == t.changed_frame) {
         return;
@@ -495,7 +503,11 @@ void Reset() {
 
 /// A left or right step of the value of the selected row.
 void StepValue(Button button) {
-    TapAfter(button, 0);
+    if (button == Button::Cross) {
+        TapAfter(button, 0);
+        return;
+    }
+    g_queued_step.store(button); // in time with the game's frames, as the moves are
     if (::Core::GameUi::PcPageShown()) {
         ::Core::GameUi::PcStepAsked(g_selected_row.load(), button == Button::Right ? 1 : -1);
     }
@@ -610,34 +622,43 @@ public:
                 zone = z;
             }
         }
-        // The pause screen's right prompt bar: its second text run is "[P] PC Settings" (after
-        // "[G] Options and Saves", before "LMB Abandon Mission").
+        // The pause screen's right prompt bar, told apart by its text runs from the right:
+        // "[G] Options and Saves", "[P] PC Settings", then "LMB Abandon Mission" where it shows.
+        // Not the fixed box: with our prompt in the same line, the first text starts left of it.
         bool over_pc = false;
-        if (page == Page::Hub && ::Core::GameUi::PcPromptInGame() &&
-            layout->zones[static_cast<int>(Probe::Zone::OptionsAndSaves)] &&
-            layout->bar_runs.size() >= 2) {
-            const auto [x0, x1] = layout->bar_runs[1];
+        if (page == Page::Hub && ::Core::GameUi::PcPromptInGame() && layout->bar_runs.size() >= 2) {
+            const auto& runs = layout->bar_runs;
+            const size_t first = runs.size() >= 3 ? runs.size() - 3 : 0;
+            const auto [g0, g1] = runs[first];
+            const auto [p0, p1] = runs[first + 1];
             const float y0 = 990.0f, y1 = 1047.0f;
-            over_pc = mouse.x >= x0 - 12.0f && mouse.x <= x1 + 12.0f && mouse.y >= y0 &&
-                      mouse.y <= y1;
-            if (over_pc) {
+            const auto in_run = [&](u32 x0, u32 x1) {
+                return mouse.x >= x0 - 12.0f && mouse.x <= x1 + 12.0f && mouse.y >= y0 &&
+                       mouse.y <= y1;
+            };
+            const bool over_options = in_run(g0, g1);
+            over_pc = in_run(p0, p1);
+            if (zone == static_cast<int>(Probe::Zone::OptionsAndSaves)) {
                 zone = -1;
+            }
+            if (over_pc || over_options) {
+                zone = over_pc ? -1 : static_cast<int>(Probe::Zone::OptionsAndSaves);
+                const float x0 = static_cast<float>(over_pc ? p0 : g0) - 12.0f;
+                const float x1 = static_cast<float>(over_pc ? p1 : g1) + 12.0f;
                 ImDrawList* list = ImGui::GetForegroundDrawList(viewport);
                 const float breathe =
                     0.6f + 0.4f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f);
-                list->AddRect(f(x0 - 12.0f, y0), f(x1 + 12.0f, y1),
-                              GameStyle::WithAlpha(GameStyle::Gold, breathe), 0.0f, 0,
-                              std::max(1.5f, 2.0f * f.scale));
-            } else if (zone == static_cast<int>(Probe::Zone::OptionsAndSaves)) {
-                // The rest of the box: only "[G] Options and Saves" (the first run) is Triangle.
-                const auto [g0, g1] = layout->bar_runs[0];
-                if (mouse.x > g1 + 12.0f) {
-                    zone = -1;
-                }
+                list->AddRect(f(x0, y0), f(x1, y1), GameStyle::WithAlpha(GameStyle::Gold, breathe),
+                              0.0f, 0, std::max(1.5f, 2.0f * f.scale));
+            }
+            if (runs.size() != logged_runs) {
+                logged_runs = runs.size();
+                LOG_INFO(Frontend, "Menu mouse: pause screen prompts: {} runs, options {}-{}, PC {}-{}",
+                         runs.size(), g0, g1, p0, p1);
             }
         }
         g_over_pc_prompt.store(over_pc);
-        int drawn_zone = zone;
+        int drawn_zone = zone == static_cast<int>(Probe::Zone::OptionsAndSaves) ? -1 : zone;
         if (zone == static_cast<int>(Probe::Zone::Details) && layout->bar_runs.empty()) {
             // A card page: its bottom-left box is "[E] Back", not "Spc Details".
             zone = static_cast<int>(Probe::Zone::Back);
@@ -655,36 +676,17 @@ public:
                           GameStyle::WithAlpha(GameStyle::Gold, breathe), 0.0f, 0,
                           std::max(1.5f, 2.0f * f.scale));
         }
-        if (hovered >= 0) {
+        // While the selection goes to a clicked row, its row stays the target wherever the
+        // pointer goes.
+        if (hovered >= 0 && !g_follow.load()) {
             g_pointer_y.store(mouse.y);
-        }
-        // A value click waiting for the selection belongs to the row it was made on.
-        if (hovered != last_hovered) {
-            g_pending_step.store(Button::None);
-            last_hovered = hovered;
         }
         const bool moved = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
         const bool native = list_page && SteerNative(*layout, mouse, moved);
         g_native.store(native);
-        // The glow is on the row under the pointer at once. The game's selection only moves by a
-        // D-pad press every other frame, so it goes there once the pointer rests on a row: chasing
-        // a moving pointer made it crawl behind and stutter.
-        const auto now = Clock::now();
-        if (hovered < 0) {
-            rest_pending = false;
-        } else if (moved) {
-            rest_pending = true;
-            rest_from = now;
-        }
-        if (!native && rest_pending && now - rest_from >= std::chrono::milliseconds{90}) {
-            rest_pending = false;
-            if (!g_follow.load()) {
-                stalls = 0;
-                last_selected = -1;
-                g_taps.store(0);
-            }
-            g_follow.store(true);
-        }
+        // Hovering only moves the glow. The game has no pointer: its selection walks row by row
+        // with D-pad presses, which under a resting pointer looked like a pad held down. It goes
+        // to a row when it is clicked (OnLeftDown), as buttons do.
         if (!native) {
             Steer(*layout);
         }
@@ -826,8 +828,7 @@ private:
         return true;
     }
 
-    /// Moves the game's selection toward the row under the pointer. It never confirms anything
-    /// by itself: the top rows of the Options page save, start a new game and load.
+    /// Moves the game's selection to the clicked row.
     void Steer(const Probe::Layout& layout) {
         if (layout.selected < 0 || !g_follow.load()) {
             return;
@@ -1020,8 +1021,7 @@ private:
         }
     }
 
-    bool rest_pending = false;
-    Clock::time_point rest_from{};
+    size_t logged_runs = 0;
     std::vector<Probe::Item> held_items;
     int held_selected = -1;
     Clock::time_point held_at{};
@@ -1035,7 +1035,6 @@ private:
     float card_alpha = 0.0f;
     u32 logged = 0;
     int stalls = 0;
-    int last_hovered = -1;
     int last_selected = -1;
     float last_selected_top = 0.0f;
     /// The D-pad run in flight (Steer): the row it started from, its direction (0 = none) and
@@ -1108,8 +1107,9 @@ bool OnLeftDown() {
         return false;
     }
     if (!g_over_selected.load()) {
-        // Not the selected row yet: the click selects it, and on a value steps it once there.
-        g_pending_step.store(g_over_value.load() ? Button::Right : Button::None);
+        // Not the selected row yet: the click selects it, then acts on it, a value stepping and
+        // anything else confirmed, as one click does on PC.
+        g_pending_step.store(g_over_value.load() ? Button::Right : Button::Cross);
         g_follow.store(!g_native.load());
         g_left_handled.store(true);
         return true;

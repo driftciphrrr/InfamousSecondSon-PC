@@ -15,6 +15,7 @@
 #include <vector>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_timer.h>
+#include <fmt/format.h>
 #include <imgui.h>
 
 #include "common/elf_info.h"
@@ -303,9 +304,6 @@ int ItemAt(const Probe::Layout& layout, float y) {
     }
     return -1;
 }
-
-/// "[G] Options and Saves" in the pause screen's prompt bar, 1080p.
-constexpr float OptionsPromptWidth = 320.0f;
 
 /// The pause screen's cards (map, surveillance target, genome analysis): the focused one in front
 /// on the left, the other two stacked on the right. A click on a stacked card brings it to the
@@ -641,23 +639,29 @@ public:
                 zone = z;
             }
         }
-        // The pause screen's right prompt bar, told apart by its text runs from the right:
-        // "[G] Options and Saves", "[P] PC Settings", then "LMB Abandon Mission" where it shows.
-        // Not the fixed box: with our prompt in the same line, the first text starts left of it.
+        // The pause screen's right prompt bar: "[G] Options and Saves" then "[P] PC Settings" (then
+        // "LMB Abandon Mission" in a mission). Art makes other runs before them, so the Options
+        // prompt is told by its width (205 px in every 11-06 log) from the right, and ours is the
+        // next run. Second from the right if none is that wide.
         bool over_pc = false;
         if (page == Page::Hub && ::Core::GameUi::PcPromptInGame() && layout->bar_runs.size() >= 2) {
             const auto& runs = layout->bar_runs;
-            const size_t first = runs.size() >= 3 ? runs.size() - 3 : 0;
-            const auto [g0, g1] = runs[first];
-            const auto [p0, p1] = runs[first + 1];
+            size_t at = runs.size() - 2;
+            for (size_t i = runs.size() - 1; i-- > 0;) {
+                const u32 width = runs[i].second - runs[i].first;
+                if (width >= 185 && width <= 225) {
+                    at = i;
+                    break;
+                }
+            }
+            const auto [g0, g1] = runs[at];
+            const auto [p0, p1] = runs[at + 1];
             const float y0 = 990.0f, y1 = 1047.0f;
             const auto in_run = [&](float x0, float x1) {
                 return mouse.x >= x0 && mouse.x <= x1 && mouse.y >= y0 && mouse.y <= y1;
             };
-            // Card art under the bar splits and shifts the runs before ours (11-06 log: 6 to 11
-            // of them), so Options is the width of its text left of the PC prompt.
-            const float options_x0 = static_cast<float>(p0) - OptionsPromptWidth;
-            const float options_x1 = static_cast<float>(p0) - 14.0f;
+            const float options_x0 = g0 - 12.0f;
+            const float options_x1 = g1 + 12.0f;
             const bool over_options = in_run(options_x0, options_x1);
             over_pc = in_run(p0 - 12.0f, p1 + 12.0f);
             if (zone == static_cast<int>(Probe::Zone::OptionsAndSaves)) {
@@ -675,8 +679,12 @@ public:
             }
             if (runs.size() != logged_runs) {
                 logged_runs = runs.size();
-                LOG_INFO(Frontend, "Menu mouse: pause screen prompts: {} runs, options {}-{}, PC {}-{}",
-                         runs.size(), g0, g1, p0, p1);
+                std::string all;
+                for (const auto& [x0, x1] : runs) {
+                    all += fmt::format(" {}-{}", x0, x1);
+                }
+                LOG_INFO(Frontend, "Menu mouse: pause screen prompts: options {}-{}, PC {}-{}, all{}",
+                         g0, g1, p0, p1, all);
             }
         }
         g_over_pc_prompt.store(over_pc);
@@ -703,7 +711,8 @@ public:
         if (hovered >= 0 && g_pending_step.load() == Button::None) {
             g_pointer_y.store(mouse.y);
         }
-        const bool moved = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
+        const bool moved = mouse.x != last_mouse.x || mouse.y != last_mouse.y;
+        last_mouse = mouse;
         bool native = list_page && SteerNative(*layout, mouse, moved);
         if (!native && page == Page::List) {
             native = SteerDirect(*layout, hovered, moved);
@@ -884,6 +893,10 @@ private:
     bool SteerDirect(const Probe::Layout& layout, int hovered, bool moved) {
         const auto selection = ::Core::GameUi::OptionsSelection();
         if (!selection) {
+            if (direct_logged < 80) {
+                ++direct_logged;
+                LOG_INFO(Frontend, "Menu mouse: selection can't be read, D-pad steps");
+            }
             EndDirectMove();
             return false;
         }
@@ -897,6 +910,11 @@ private:
         if (direct_busy) {
             const bool arrived = *selection == direct_target && !taps.down && taps.left == 0;
             if (arrived || Clock::now() - direct_at > std::chrono::milliseconds{300}) {
+                if (direct_logged < 80) {
+                    ++direct_logged;
+                    LOG_INFO(Frontend, "Menu mouse: direct move {}: line now {}, wanted {}",
+                             arrived ? "arrived" : "timed out", *selection, direct_target);
+                }
                 EndDirectMove();
                 if (arrived) {
                     if (direct_row >= 0) {
@@ -915,10 +933,17 @@ private:
             direct_offset = *selection - layout.items[layout.selected].ordinal;
             direct_offset_known = true;
         }
+        // On coming to a row: keys and the wheel can still move the selection under a pointer that
+        // stands still.
+        const bool new_row = hovered != direct_hovered;
         if (!direct_offset_known || hovered < 0 || taps.down || taps.left != 0 ||
-            (!moved && g_pending_step.load() == Button::None)) {
+            (!new_row && g_pending_step.load() == Button::None)) {
+            if (hovered < 0) {
+                direct_hovered = -1;
+            }
             return true;
         }
+        direct_hovered = hovered;
         const int target = layout.items[hovered].ordinal + direct_offset;
         if (target == *selection) {
             act_on_row();
@@ -926,6 +951,11 @@ private:
         }
         if (!::Core::GameUi::SetDownStep(target - *selection)) {
             return false;
+        }
+        if (direct_logged < 80) {
+            ++direct_logged;
+            LOG_INFO(Frontend, "Menu mouse: direct move from line {} to {} (row {}, selected {})",
+                     *selection, target, hovered, layout.selected);
         }
         direct_busy = true;
         direct_at = Clock::now();
@@ -1083,14 +1113,16 @@ private:
         ImFont* font = ImGui::Core::GetGameMenuFont();
         const float size = 28.0f * f.scale;
         for (int i = 0; i < static_cast<int>(pc_values.size()); ++i) {
-            if (i == layout.selected) {
+            const auto& item = layout.items[i];
+            // The game's own value, when it draws it.
+            if (i == layout.selected && item.has_value) {
                 continue;
             }
-            const auto& item = layout.items[i];
             const char* text = pc_values[i].c_str();
             const ImVec2 k = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
             const ImVec2 at = f(981.0f, (item.top + item.bottom) * 0.5f);
-            list->AddText(font, size, {at.x - k.x, at.y - k.y * 0.5f}, IM_COL32(236, 236, 236, 255),
+            list->AddText(font, size, {at.x - k.x, at.y - k.y * 0.5f},
+                          i == layout.selected ? GameStyle::Gold : IM_COL32(236, 236, 236, 255),
                           text);
         }
     }
@@ -1157,6 +1189,9 @@ private:
     }
 
     size_t logged_runs = 0;
+    ImVec2 last_mouse{};
+    int direct_hovered = -1;
+    u32 direct_logged = 0;
     bool direct_busy = false;
     bool direct_offset_known = false;
     int direct_offset = 0;

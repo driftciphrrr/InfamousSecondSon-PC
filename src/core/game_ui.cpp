@@ -421,13 +421,13 @@ void InstallTracer(VAddr eboot_base) {
         MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     auto* hooks = static_cast<ScriptHooks*>(
         VirtualAlloc(nullptr, sizeof(ScriptHooks), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    u8* const cave = AllocateTrampolineSpace(site, 1024);
+    u8* const cave = AllocateTrampolineSpace(site, 2048);
     if (!ring || !hooks || !cave) {
         LOG_WARNING(Core, "Game UI: no memory for the script hooks");
         return;
     }
     try {
-        DispatchCave gen(cave, 1024, ring, hooks);
+        DispatchCave gen(cave, 2048, ring, hooks);
     } catch (const Xbyak::Error& e) {
         LOG_WARNING(Core, "Game UI: trace cave failed ({})", static_cast<int>(e));
         return;

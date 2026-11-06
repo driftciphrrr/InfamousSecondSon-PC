@@ -550,12 +550,18 @@ struct PcRow {
     std::vector<u64> value_hashes; ///< in the settings' order
     u64* table = nullptr;          ///< {u64* values, u64 count, u64 7} + the values
     int current = 0;
-    std::string label;
-    std::vector<std::string> names;
 };
 std::vector<PcRow> g_pc_rows;
-/// The rows change on the game's thread; the overlay shows them (PcRowsView).
+/// The rows change on the game's thread; the mouse asks about them from the overlay's.
 std::mutex g_pc_rows_mutex;
+/// Steps asked for with the mouse, until the game shows them or the time is up (game thread).
+struct PcStep {
+    int row;
+    int from;
+    int to;
+    u64 due; ///< MenuUpdate count; 0 until it first sees the step
+};
+std::vector<PcStep> g_pc_steps;
 std::unordered_map<u64, std::pair<size_t, int>> g_value_of; ///< value id -> row, choice
 u64 g_seen_done = 0;          ///< text ids handled so far
 u64 g_quiet_until = 0;        ///< frames (MenuUpdate calls) to ignore value ids until
@@ -666,8 +672,6 @@ std::vector<u8> MakePcRows(const u8* builder) {
             put(VideoHeaderAt, VideoHeaderSize, {{8, id}});
         }
         PcRow pc{row.key, {}, nullptr, row.index};
-        pc.label = row.label;
-        pc.names = row.names;
         const u64 label = NameHash("u_pc_" + row.key);
         AddText(label, row.label);
         for (size_t v = 0; v < row.names.size(); ++v) {
@@ -717,6 +721,37 @@ void HandleValueTexts() {
         }
         LOG_INFO(Core, "Game UI: PC row {} -> choice {}", row.key, row.current);
         ImGui::PcSettings::SetGameRow(row.key, row.current);
+    }
+    {
+        // A step the game hasn't shown after ~20 of its frames is applied here, so a click always
+        // changes the setting, and the log says the page didn't ask for the value's text.
+        std::vector<std::pair<int, int>> apply;
+        {
+            std::scoped_lock pc_rows_lock{g_pc_rows_mutex};
+            std::erase_if(g_pc_steps, [&](PcStep& step) {
+                if (step.row >= static_cast<int>(g_pc_rows.size())) {
+                    return true;
+                }
+                if (step.due == 0) {
+                    step.due = g_menu_updates + 20;
+                    return false;
+                }
+                if (g_pc_rows[step.row].current != step.from) {
+                    return true; // the game showed it
+                }
+                if (g_menu_updates < step.due) {
+                    return false;
+                }
+                g_pc_rows[step.row].current = step.to;
+                apply.emplace_back(step.row, step.to);
+                return true;
+            });
+        }
+        for (const auto& [row, to] : apply) {
+            LOG_INFO(Core, "Game UI: PC row {} -> choice {} (the page didn't show it)",
+                     g_pc_rows[row].key, to);
+            ImGui::PcSettings::SetGameRow(g_pc_rows[row].key, to);
+        }
     }
     if (g_menu_updates >= g_quiet_until && g_menu_updates == g_quiet_until) {
         // Ready for the next build: tables start at the current choices again.
@@ -1229,14 +1264,21 @@ bool OnPauseHub() {
     return snap && snap->name == PauseMenuName && snap->hub_actions;
 }
 
-std::vector<PcRowView> PcRowsView() {
+int PcRowCount() {
     std::scoped_lock lock{g_pc_rows_mutex};
-    std::vector<PcRowView> rows;
-    rows.reserve(g_pc_rows.size());
-    for (const auto& row : g_pc_rows) {
-        rows.push_back({row.label, row.names, row.current});
+    return static_cast<int>(g_pc_rows.size());
+}
+
+void PcStepAsked(int row, int step) {
+    std::scoped_lock lock{g_pc_rows_mutex};
+    if (row < 0 || row >= static_cast<int>(g_pc_rows.size())) {
+        return;
     }
-    return rows;
+    const int current = g_pc_rows[row].current;
+    const int n = static_cast<int>(g_pc_rows[row].value_hashes.size());
+    if (n > 0) {
+        g_pc_steps.push_back({row, current, (current + step + n) % n, 0});
+    }
 }
 
 bool OnSubPage() {

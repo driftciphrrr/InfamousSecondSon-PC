@@ -18,6 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
+#include "render/game_menu.h"
 
 namespace ImGui::Sdl {
 
@@ -659,6 +660,7 @@ static void UpdateMouseCursor() {
         SDL_HideCursor();
 
     } else if (cursorState == HideCursorState::Idle &&
+               !Render::GameMenu::pause_mode.load(std::memory_order_relaxed) &&
                bd->time - bd->lastCursorMoveTime >=
                    EmulatorSettings.GetCursorHideTimeout() * SDL_GetPerformanceFrequency()) {
 

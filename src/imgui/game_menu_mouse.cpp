@@ -138,6 +138,11 @@ void CenterLeftStick() {
 }
 
 std::atomic<bool> g_tree{false};
+/// On an opened card the mouse is captured, so the pointer is ours to keep and draw (1080p).
+std::atomic<float> g_card_pointer_x{960.0f};
+std::atomic<float> g_card_pointer_y{540.0f};
+/// The selected row when the picture's rows are the PC Settings page's, -1 otherwise.
+std::atomic<int> g_selected_row{-1};
 /// Pointer movement on the tree not yet turned into stick tilt (main thread adds, overlay
 /// thread takes), in 1080p pixels.
 std::atomic<float> g_tree_dx{0.0f};
@@ -424,7 +429,7 @@ void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_
 /// the stick by its speed (TickPress), the brackets are the cursor; a left click is Space (held
 /// while held, to buy), a right click goes back.
 
-/// Not on the tree any more (the menu or the probe gone): the window gets its pointer back.
+/// Not on an opened card any more: the window gets its pointer back.
 void EndTree() {
     if (g_tree.exchange(false)) {
         LOG_INFO(Frontend, "Menu mouse: skill tree off (menu left)");
@@ -434,28 +439,20 @@ void EndTree() {
     }
 }
 
-/// Overlay thread, each frame the pause menu shows: only an opened card can be the tree (Options'
-/// gold text read as brackets and took the mouse away). It is the tree once brackets were in six
-/// probes running, and stays so until the card closes or they are gone for 1.5 s: they blink while
-/// gliding, and each false end brought the pointer back for a moment.
-void Tree(const Probe::Layout& layout, Page page) {
-    static Clock::time_point tree_seen{}, probe_seen{};
-    static int run = 0;
-    const auto now = Clock::now();
-    const bool brackets = page == Page::Card && layout.tree_selected.has_value();
-    if (layout.taken != probe_seen) {
-        probe_seen = layout.taken;
-        run = brackets ? run + 1 : 0;
-    }
+/// Overlay thread, each frame the pause menu shows: every opened card works this way, from the
+/// game's menu object, so nothing flips while it stays open. The map's own cursor and the skill
+/// tree's both go by the stick; both were this way when the map marked well (11-06), the map only
+/// when its art read as the tree's brackets.
+void CardMouse(Page page) {
+    const bool tree = page == Page::Card;
     const bool was = g_tree.load();
-    if (brackets && (was || run >= 6)) {
-        tree_seen = now;
-    }
-    const bool tree = page == Page::Card && (was || run >= 6) &&
-                      now - tree_seen < std::chrono::milliseconds{1500};
     if (tree != was) {
-        LOG_INFO(Frontend, "Menu mouse: skill tree {} (mouse drives its cursor)",
+        LOG_INFO(Frontend, "Menu mouse: opened card {} (mouse drives its cursor)",
                  tree ? "on" : "off");
+        if (tree) {
+            g_card_pointer_x.store(960.0f);
+            g_card_pointer_y.store(540.0f);
+        }
         g_tree.store(tree);
         SDL_Event event{};
         event.type = SDL_EVENT_TREE_CAPTURE;
@@ -463,14 +460,45 @@ void Tree(const Probe::Layout& layout, Page page) {
     }
 }
 
-void Reset() {
-    EndTree();
+/// An arrow where the mouse would be: the window's own pointer is off while the mouse is captured.
+void DrawCardPointer(const Frame& f) {
+    ImDrawList* list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+    const ImVec2 at = f(g_card_pointer_x.load(), g_card_pointer_y.load());
+    const float s = std::max(f.scale, 0.75f);
+    const ImVec2 points[] = {at,
+                             {at.x, at.y + 19.0f * s},
+                             {at.x + 4.5f * s, at.y + 14.5f * s},
+                             {at.x + 7.5f * s, at.y + 21.0f * s},
+                             {at.x + 10.5f * s, at.y + 19.5f * s},
+                             {at.x + 7.5f * s, at.y + 13.5f * s},
+                             {at.x + 13.5f * s, at.y + 13.5f * s}};
+    list->AddConcavePolyFilled(points, static_cast<int>(std::size(points)),
+                               IM_COL32(255, 255, 255, 255));
+    list->AddPolyline(points, static_cast<int>(std::size(points)), IM_COL32(0, 0, 0, 255),
+                      ImDrawFlags_Closed, std::max(1.0f, s));
+}
+
+void ResetHover() {
     g_card.store(-1);
     g_over_item.store(false);
     g_over_value.store(false);
     g_over_selected.store(false);
     g_follow.store(false);
     g_zone.store(-1);
+    g_selected_row.store(-1);
+}
+
+void Reset() {
+    EndTree();
+    ResetHover();
+}
+
+/// A left or right step of the value of the selected row.
+void StepValue(Button button) {
+    TapAfter(button, 0);
+    if (::Core::GameUi::PcPageShown()) {
+        ::Core::GameUi::PcStepAsked(g_selected_row.load(), button == Button::Right ? 1 : -1);
+    }
 }
 
 class GameMenuMouseLayer final : public ImGui::Layer {
@@ -500,12 +528,18 @@ public:
             highlight_alpha = 0.0f;
             return;
         }
+        ImGuiViewport* viewport = ImGui::GetMainViewport();
+        const Frame f = GameFrame(viewport);
+        const Page page = CurrentPage();
+        CardMouse(page);
+        if (g_tree.load()) {
+            DrawCardPointer(f);
+        }
         auto layout = Probe::Latest();
         if (!layout) {
-            Reset();
+            ResetHover();
             return;
         }
-        const Page page = CurrentPage();
         const bool list_page = page == Page::List || page == Page::Other;
         // A probe that misses the rows for a moment (the page fading, a row changing) doesn't
         // take the hover away.
@@ -524,12 +558,15 @@ public:
             g_follow.store(false);
             g_pending_step.store(Button::None);
         }
-        Tree(*layout, page);
-        ImGuiViewport* viewport = ImGui::GetMainViewport();
-        const Frame f = GameFrame(viewport);
         const auto& io = ImGui::GetIO();
-        const ImVec2 mouse{(io.MousePos.x - f.origin.x) / f.scale,
-                           (io.MousePos.y - f.origin.y) / f.scale};
+        const ImVec2 mouse = g_tree.load()
+                                 ? ImVec2{g_card_pointer_x.load(), g_card_pointer_y.load()}
+                                 : ImVec2{(io.MousePos.x - f.origin.x) / f.scale,
+                                          (io.MousePos.y - f.origin.y) / f.scale};
+        g_selected_row.store(static_cast<int>(layout->items.size()) ==
+                                     ::Core::GameUi::PcRowCount()
+                                 ? layout->selected
+                                 : -1);
         const bool in_list = mouse.x >= 380.0f && mouse.x <= 1005.0f;
         const int hovered = in_list ? ItemAt(*layout, mouse.y) : -1;
         // The PC Settings page: every row is a setting, so a click anywhere on it steps its value
@@ -600,17 +637,10 @@ public:
             }
         }
         g_over_pc_prompt.store(over_pc);
-        // The skill tree: the pointer is hidden (the mouse drives the game's cursor), so no
-        // prompt box is under it.
         int drawn_zone = zone;
         if (zone == static_cast<int>(Probe::Zone::Details) && layout->bar_runs.empty()) {
             // A card page: its bottom-left box is "[E] Back", not "Spc Details".
             zone = static_cast<int>(Probe::Zone::Back);
-        }
-        if (g_tree.load()) {
-            zone = drawn_zone = -1;
-            over_pc = false;
-            g_over_pc_prompt.store(false);
         }
         g_zone.store(zone);
         Cards(*layout, f, mouse, zone >= 0 || over_pc, page);
@@ -636,7 +666,18 @@ public:
         const bool moved = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
         const bool native = list_page && SteerNative(*layout, mouse, moved);
         g_native.store(native);
-        if (!native && hovered >= 0 && moved) {
+        // The glow is on the row under the pointer at once. The game's selection only moves by a
+        // D-pad press every other frame, so it goes there once the pointer rests on a row: chasing
+        // a moving pointer made it crawl behind and stutter.
+        const auto now = Clock::now();
+        if (hovered < 0) {
+            rest_pending = false;
+        } else if (moved) {
+            rest_pending = true;
+            rest_from = now;
+        }
+        if (!native && rest_pending && now - rest_from >= std::chrono::milliseconds{90}) {
+            rest_pending = false;
             if (!g_follow.load()) {
                 stalls = 0;
                 last_selected = -1;
@@ -651,15 +692,11 @@ public:
         if (list_page) {
             DrawHints(f);
         }
-        const bool pc_page = ::Core::GameUi::PcPageShown();
-        if (pc_page) {
-            DrawPcPanel(f, *layout, hovered);
-        }
         // The Options page's PS4 controller diagram, while the keyboard and mouse are in use
         // (the key icons show): our keys over it. Only with the page's list rows showing: the
         // map page's art read as a diagram too (2026-11-01).
-        const bool card = page == Page::List && !pc_page && layout->diagram &&
-                          layout->items.size() >= 4 && Render::TexReplace::PicturesActive();
+        const bool card = page == Page::List && layout->diagram && layout->items.size() >= 4 &&
+                          Render::TexReplace::PicturesActive();
         card_alpha = std::clamp(card_alpha + (card ? 1.0f : -1.0f) * io.DeltaTime / 0.2f, 0.0f,
                                 1.0f);
         if (card_alpha > 0.0f) {
@@ -783,7 +820,7 @@ private:
         if (item.focused) {
             if (const Button pending = g_pending_step.exchange(Button::None);
                 pending != Button::None) {
-                TapAfter(pending, 0);
+                StepValue(pending);
             }
         }
         return true;
@@ -818,7 +855,7 @@ private:
             last_selected = -1;
             const Button pending = g_pending_step.exchange(Button::None);
             if (pending != Button::None && target >= 0 && target == layout.selected) {
-                TapAfter(pending, 0);
+                StepValue(pending);
             }
             if (const u32 taps = g_taps.exchange(0); taps != 0 && logged < 200) {
                 ++logged;
@@ -922,84 +959,6 @@ private:
         GameStyle::KeyChip(list, font, size, {x, y}, "WHEEL", "Scroll", s);
     }
 
-    /// The PC Settings page's every value at a glance, right of its list: what is on stands out,
-    /// and the row being worked lists its choices with the current one in gold.
-    void DrawPcPanel(const Frame& f, const Probe::Layout& layout, int hovered) {
-        const auto now = Clock::now();
-        if (pc_rows.empty() || now - pc_rows_at > std::chrono::milliseconds{100}) {
-            pc_rows = ::Core::GameUi::PcRowsView();
-            pc_rows_at = now;
-        }
-        if (pc_rows.empty()) {
-            return;
-        }
-        ImDrawList* list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
-        ImFont* font = ImGui::Core::GetGameMenuFont();
-        const float s = f.scale;
-        const int count = static_cast<int>(pc_rows.size());
-        // Rows of the picture and of the page go together only when all were found.
-        const bool mapped = static_cast<int>(layout.items.size()) == count;
-        const int active = !mapped ? -1 : hovered >= 0 ? hovered : layout.selected;
-        constexpr float RowHeight = 38.0f;
-        constexpr float Top = 150.0f;
-        const float rows_top = Top + 56.0f;
-        const float bottom = rows_top + count * RowHeight + 66.0f;
-        const ImVec2 min = f(1088.0f, Top), max = f(1816.0f, bottom);
-        const float r = 10.0f * s;
-        list->AddRectFilled(min, max, IM_COL32(12, 12, 16, 244), r);
-        list->AddRect(min, max, IM_COL32(255, 255, 255, 36), r, 0, std::max(1.0f, s));
-        list->AddRectFilled(min, {max.x, min.y + 3.0f * s}, GameStyle::Gold);
-        GameStyle::GlowText(list, font, 30.0f * s, f(1112.0f, Top + 14.0f), GameStyle::Gold,
-                            "CURRENT SETTINGS", 0.3f);
-        const float size = 24.0f * s;
-        const float value_size = 20.0f * s;
-        const auto name_of = [](const ::Core::GameUi::PcRowView& row) -> const std::string& {
-            static const std::string none;
-            return row.current >= 0 && row.current < static_cast<int>(row.names.size())
-                       ? row.names[row.current]
-                       : none;
-        };
-        float y = rows_top;
-        for (int i = 0; i < count; ++i) {
-            const auto& row = pc_rows[i];
-            if (i == active) {
-                list->AddRectFilled(f(1096.0f, y - 3.0f), f(1808.0f, y + RowHeight - 5.0f),
-                                    GameStyle::WithAlpha(GameStyle::Gold, 0.16f), 4.0f * s);
-            }
-            list->AddText(font, size, f(1112.0f, y), GameStyle::White, row.label.c_str());
-            const std::string& value = name_of(row);
-            const bool off = value == "Off";
-            const ImU32 colour = off ? IM_COL32(150, 150, 155, 255) : GameStyle::Gold;
-            const ImVec2 k = font->CalcTextSizeA(value_size, FLT_MAX, 0.0f, value.c_str());
-            const float pad = 9.0f * s;
-            const ImVec2 box_max = f(1792.0f, y + 30.0f);
-            const ImVec2 box_min{box_max.x - k.x - 2 * pad, f(0.0f, y - 2.0f).y};
-            list->AddRectFilled(box_min, box_max,
-                                off ? IM_COL32(255, 255, 255, 10)
-                                    : GameStyle::WithAlpha(GameStyle::Gold, 0.18f),
-                                5.0f * s);
-            list->AddRect(box_min, box_max, GameStyle::WithAlpha(colour, 0.85f), 5.0f * s, 0,
-                          std::max(1.0f, 1.5f * s));
-            list->AddText(font, value_size,
-                          {box_min.x + pad, box_min.y + (box_max.y - box_min.y - k.y) * 0.5f},
-                          colour, value.c_str());
-            y += RowHeight;
-        }
-        // The active row's choices.
-        if (active >= 0) {
-            const auto& row = pc_rows[active];
-            float x = f(1112.0f, 0.0f).x;
-            const float line = f(0.0f, y + 16.0f).y;
-            for (int i = 0; i < static_cast<int>(row.names.size()); ++i) {
-                list->AddText(font, value_size, {x, line},
-                              i == row.current ? GameStyle::Gold : IM_COL32(170, 170, 175, 255),
-                              row.names[i].c_str());
-                x += font->CalcTextSizeA(value_size, FLT_MAX, 0.0f, row.names[i].c_str()).x +
-                     22.0f * s;
-            }
-        }
-    }
-
     /// The keyboard and mouse controls, in the place of the game's controller diagram (x 1100 to
     /// 1800, y 395 to 660 in its 1080p frame), in the game's label style.
     void DrawControlsCard(const Frame& f, float alpha) {
@@ -1061,8 +1020,8 @@ private:
         }
     }
 
-    std::vector<::Core::GameUi::PcRowView> pc_rows;
-    Clock::time_point pc_rows_at{};
+    bool rest_pending = false;
+    Clock::time_point rest_from{};
     std::vector<Probe::Item> held_items;
     int held_selected = -1;
     Clock::time_point held_at{};
@@ -1128,9 +1087,6 @@ bool ClickGoesBack() {
 
 bool OnLeftDown() {
     g_left_handled.store(false);
-    if (g_tree.load()) {
-        return false; // the skill tree: Space, held while held (PressDown)
-    }
     if (g_over_pc_prompt.load()) {
         ::Core::GameUi::RequestPcPage();
         TapAfter(Button::Triangle, 0);
@@ -1159,7 +1115,7 @@ bool OnLeftDown() {
         return true;
     }
     if (g_over_value.load()) {
-        TapAfter(Button::Right, 0);
+        StepValue(Button::Right);
         g_left_handled.store(true);
         return true;
     }
@@ -1174,7 +1130,7 @@ void OnRightDown() {
     if (!g_over_value.load()) {
         TapAfter(Button::Circle, 0);
     } else if (g_over_selected.load()) {
-        TapAfter(Button::Left, 0);
+        StepValue(Button::Left);
     } else {
         g_pending_step.store(Button::Left);
         g_follow.store(!g_native.load());
@@ -1279,9 +1235,11 @@ void PressUp() {
 void OnMotion(float dx, float dy) {
     Press press = g_press.load();
     if (g_tree.load()) {
-        // No map to pan: the movement drives the tree's cursor (TickPress).
+        // The movement drives the card's cursor (TickPress) and our pointer.
         g_tree_dx.fetch_add(dx);
         g_tree_dy.fetch_add(dy);
+        g_card_pointer_x.store(std::clamp(g_card_pointer_x.load() + dx, 0.0f, 1919.0f));
+        g_card_pointer_y.store(std::clamp(g_card_pointer_y.load() + dy, 0.0f, 1079.0f));
         return;
     }
     if (press == Press::Pending) {

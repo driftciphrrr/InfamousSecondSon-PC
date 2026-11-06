@@ -5,7 +5,6 @@
 
 #include <chrono>
 #include <optional>
-#include <string>
 #include <vector>
 
 #include "common/types.h"
@@ -66,13 +65,12 @@ void RequestPcPage();
 /// The PC Settings page shows: every row of its list is a setting with values.
 bool PcPageShown();
 
-/// A row of the PC Settings page as it stands now.
-struct PcRowView {
-    std::string label;
-    std::vector<std::string> names;
-    int current = 0;
-};
-std::vector<PcRowView> PcRowsView();
+/// How many setting rows the PC Settings page has.
+int PcRowCount();
+
+/// The mouse pressed left or right (`step`) on row `row` of the PC Settings page. A change the game
+/// shows is seen by its text; if none comes soon this one is applied anyway.
+void PcStepAsked(int row, int step);
 
 /// The pause screen's own prompt bar shows "[P] PC Settings" (no prompt of ours to draw).
 bool PcPromptInGame();

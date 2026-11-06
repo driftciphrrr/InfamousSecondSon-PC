@@ -1095,14 +1095,30 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         // Not the CPU-modified generation: game write faults anywhere bump it ~100 times a
         // frame. Whether a page of this binding is CPU modified is a look at summary words.
         if (memo->addr == device_addr && memo->size == size && memo->texel == is_texel_buffer &&
-            memo->gpu_generation == memo_gpu_generation &&
             !memory_tracker->IsRegionCpuModified(device_addr, size)) {
-            ++written_memo_hits;
-            MarkBlocksUsed(first_block, last_block);
-            if (track_written_bindings) {
-                NoteWrittenBinding(device_addr, size);
+            // The generation moves with every copy back anywhere, several a frame: 988 to 3177
+            // bindings a frame went the long way in the 11-06 log. With it moved, this binding
+            // still needs nothing if all of it is still marked: only a copy back over it must
+            // learn of the write, as the long way tells it.
+            bool ready = memo->gpu_generation == memo_gpu_generation;
+            if (!ready && !is_texel_buffer && AB_TEST_ON("written_memo_ranges") &&
+                gpu_modified_ranges.Contains(device_addr, size)) {
+                for (const auto& readback : readbacks) {
+                    if (readback->start < device_addr + size && device_addr < readback->end) {
+                        readback->stale.store(true);
+                    }
+                }
+                memo->gpu_generation = memo_gpu_generation;
+                ready = true;
             }
-            return {memo->arena, memo->arena->Offset(device_addr)};
+            if (ready) {
+                ++written_memo_hits;
+                MarkBlocksUsed(first_block, last_block);
+                if (track_written_bindings) {
+                    NoteWrittenBinding(device_addr, size);
+                }
+                return {memo->arena, memo->arena->Offset(device_addr)};
+            }
         }
         ++written_memo_misses;
     }

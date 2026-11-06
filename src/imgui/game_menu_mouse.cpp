@@ -263,8 +263,10 @@ void TickFrameTaps() {
         t.changed_frame = frame;
         if (t.left == 0) {
             // The run is over: the picture shows its end after the copy back.
+            // Not the later of the two: the press set "not until further notice" (the maximum), and
+            // kept, the selection was never judged again after the first press of the session.
             const auto done = Clock::now() + Settle;
-            g_settled_at.store(std::max(g_settled_at.load(), done.time_since_epoch().count()));
+            g_settled_at.store(done.time_since_epoch().count());
         }
     } else if (t.left > 0) {
         Pad()->Button(t.button, true);
@@ -893,13 +895,18 @@ private:
     bool SteerDirect(const Probe::Layout& layout, int hovered, bool moved) {
         const auto selection = ::Core::GameUi::OptionsSelection();
         if (!selection) {
+            EndDirectMove();
+            // The page's first frames, while it builds: the D-pad walk mustn't start for those.
+            if (++direct_unread < 60) {
+                return true;
+            }
             if (direct_logged < 80) {
                 ++direct_logged;
                 LOG_INFO(Frontend, "Menu mouse: selection can't be read, D-pad steps");
             }
-            EndDirectMove();
             return false;
         }
+        direct_unread = 0;
         const auto& taps = g_frame_taps;
         const auto act_on_row = [&] {
             if (const Button pending = g_pending_step.exchange(Button::None);
@@ -1192,6 +1199,7 @@ private:
     ImVec2 last_mouse{};
     int direct_hovered = -1;
     u32 direct_logged = 0;
+    u32 direct_unread = 0;
     bool direct_busy = false;
     bool direct_offset_known = false;
     int direct_offset = 0;

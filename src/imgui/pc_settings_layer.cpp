@@ -1276,7 +1276,7 @@ std::vector<GameRow> GameRows() {
     std::vector<GameRow> rows;
     for (const auto& row : g_rows) {
         if (!row.values.empty()) {
-            rows.push_back({row.tab, row.key, row.label, row.names, row.index});
+            rows.push_back({row.tab, row.key, row.label, row.names, row.index, row.live});
         }
     }
     return rows;

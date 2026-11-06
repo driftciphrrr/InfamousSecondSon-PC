@@ -24,6 +24,7 @@ struct GameRow {
     std::string label;
     std::vector<std::string> names; ///< the choices, as shown
     int index;                      ///< the current choice
+    bool live;                      ///< takes effect at once; else on the next start
 };
 std::vector<GameRow> GameRows();
 const std::vector<std::string>& GameGroups();

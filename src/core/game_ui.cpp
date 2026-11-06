@@ -565,6 +565,8 @@ struct PcRow {
     int current = 0;
     std::vector<std::string> names;
     int group = 0;
+    bool live = true;
+    int started_with = 0; ///< The choice when the page was first made.
 };
 std::vector<PcRow> g_pc_rows;
 /// The rows change on the game's thread; the mouse asks about them from the overlay's.
@@ -689,6 +691,8 @@ std::vector<u8> MakePcRows(const u8* builder) {
         PcRow pc{row.key, {}, nullptr, row.index};
         pc.names = row.names;
         pc.group = row.group;
+        pc.live = row.live;
+        pc.started_with = row.index;
         const u64 label = NameHash("u_pc_" + row.key);
         AddText(label, row.label);
         for (size_t v = 0; v < row.names.size(); ++v) {
@@ -1302,9 +1306,14 @@ std::vector<std::string> PcValueTexts() {
             group = row.group;
             texts.emplace_back(); // its heading
         }
-        texts.push_back(row.current >= 0 && row.current < static_cast<int>(row.names.size())
-                            ? row.names[row.current]
-                            : std::string{});
+        std::string text = row.current >= 0 && row.current < static_cast<int>(row.names.size())
+                               ? row.names[row.current]
+                               : std::string{};
+        // FSR 3 and the like start with the game: nothing would change on screen until then.
+        if (!row.live && row.current != row.started_with) {
+            text += " (after restart)";
+        }
+        texts.push_back(std::move(text));
     }
     return texts;
 }

@@ -3317,7 +3317,6 @@ void Rasterizer::BindBuffer(const Shader::Info& stage, const Shader::BufferResou
                 if (used_size != 0 &&
                     !(unordered_dispatch && runtime.OnlyGuestDispatchesSinceBarrier())) {
                     needs_barrier |= NeedsBufferBarrier(runtime.IsBufferAccessed(
-                        buffer, used_offset, used_size, desc.is_written));|= NeedsBufferBarrier(runtime.IsBufferAccessed(
                         buffer, used_offset, used_size, desc.is_written));
                 }
             }

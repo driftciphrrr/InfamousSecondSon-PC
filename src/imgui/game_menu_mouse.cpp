@@ -884,9 +884,15 @@ private:
 
     /// The Down handler's step back to the game's own.
     void EndDirectMove() {
+        if (direct_down) {
+            Pad()->Button(Button::Down, false);
+            direct_down = false;
+        }
         if (direct_busy) {
             ::Core::GameUi::SetDownStep(1);
             direct_busy = false;
+            const auto done = Clock::now() + Settle;
+            g_settled_at.store(done.time_since_epoch().count());
         }
     }
 
@@ -915,12 +921,14 @@ private:
             }
         };
         if (direct_busy) {
-            const bool arrived = *selection == direct_target && !taps.down && taps.left == 0;
-            if (arrived || Clock::now() - direct_at > std::chrono::milliseconds{300}) {
-                if (direct_logged < 80) {
+            const auto now = Clock::now();
+            const bool arrived = *selection == direct_target;
+            const bool elsewhere = !arrived && *selection != direct_from;
+            if (arrived || elsewhere || direct_tries > 4) {
+                if (direct_logged < 80 && !arrived) {
                     ++direct_logged;
-                    LOG_INFO(Frontend, "Menu mouse: direct move {}: line now {}, wanted {}",
-                             arrived ? "arrived" : "timed out", *selection, direct_target);
+                    LOG_INFO(Frontend, "Menu mouse: direct move gave up: line now {}, wanted {}",
+                             *selection, direct_target);
                 }
                 EndDirectMove();
                 if (arrived) {
@@ -932,6 +940,16 @@ private:
                     g_pending_step.store(Button::None);
                     direct_offset_known = false;
                 }
+            } else if (direct_down && now - direct_at > std::chrono::milliseconds{70}) {
+                // The game didn't take that press (it misses some, keys too: trace 11-06).
+                Pad()->Button(Button::Down, false);
+                direct_down = false;
+                direct_at = now;
+            } else if (!direct_down && now - direct_at > std::chrono::milliseconds{25}) {
+                Pad()->Button(Button::Down, true);
+                direct_down = true;
+                direct_at = now;
+                ++direct_tries;
             }
             return true;
         }
@@ -959,17 +977,17 @@ private:
         if (!::Core::GameUi::SetDownStep(target - *selection)) {
             return false;
         }
-        if (direct_logged < 80) {
-            ++direct_logged;
-            LOG_INFO(Frontend, "Menu mouse: direct move from line {} to {} (row {}, selected {})",
-                     *selection, target, hovered, layout.selected);
-        }
         direct_busy = true;
         direct_at = Clock::now();
         direct_target = target;
         direct_row = static_cast<int>(layout.items.size()) == ::Core::GameUi::PcRowCount() ? hovered
                                                                                            : -1;
-        QueueSteps(Button::Down, 1);
+        direct_from = *selection;
+        direct_tries = 0;
+        direct_down = true;
+        g_settled_at.store(std::numeric_limits<Clock::rep>::max());
+        // Held until the line changes: a press of one frame can pass the game by.
+        Pad()->Button(Button::Down, true);
         return true;
     }
 
@@ -1197,6 +1215,9 @@ private:
     u32 direct_logged = 0;
     u32 direct_unread = 0;
     bool direct_busy = false;
+    bool direct_down = false;
+    int direct_from = 0;
+    int direct_tries = 0;
     bool direct_offset_known = false;
     int direct_offset = 0;
     int direct_target = 0;

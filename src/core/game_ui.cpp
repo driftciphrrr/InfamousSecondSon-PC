@@ -1329,6 +1329,16 @@ bool SetDownStep(int step) {
     if (!site) {
         return false;
     }
+    // Scripts are loaded into ordinary memory; if this one isn't writable, the D-pad steps instead.
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(site, &info, sizeof(info)) == 0 ||
+        (info.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) == 0) {
+        static bool logged = false;
+        if (!std::exchange(logged, true)) {
+            LOG_INFO(Core, "Game UI: Options script isn't writable ({:#x}): D-pad steps", info.Protect);
+        }
+        return false;
+    }
     std::memcpy(site, &step, sizeof(step));
     return true;
 }

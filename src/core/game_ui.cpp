@@ -145,7 +145,7 @@ struct ScriptHooks {
     u64 redirect_for; ///< +16: the builder our copy was made from
     u64 redirect_to;  ///< +24: the copy
     u64 redirects;    ///< +32: builds that ran our copy
-    u64 module_env;   ///< +40: the closure frame the builder ran in: the page's script variables
+    u64 module_env;   ///< +40: the closure frame of the page's functions: its script variables
 };
 ScriptHooks* g_hooks = nullptr;
 
@@ -297,6 +297,20 @@ public:
         cmp(eax, 8);
         jne(not_entry, T_NEAR);
         mov(rsi, reinterpret_cast<u64>(hooks));
+        // The page's helpers and handlers, past the builder: a call gives the closure's frame as
+        // the frame at their entry (trace 11-06). The builder itself comes in as a callback.
+        {
+            Xbyak::Label not_helper;
+            mov(rdx, r12);
+            sub(rdx, qword[rsi + 8]);
+            cmp(rdx, 0x1000);
+            jb(not_helper);
+            cmp(rdx, 0x2000);
+            jae(not_helper);
+            mov(rdx, qword[r15 + 0x78]);
+            mov(qword[rsi + 40], rdx);
+            L(not_helper);
+        }
         mov(rdx, qword[r12]);
         mov(rcx, BuilderSig[0]);
         cmp(rdx, rcx);
@@ -318,8 +332,6 @@ public:
             jne(not_entry, T_NEAR);
         }
         mov(qword[rsi + 8], r12);
-        mov(rdx, qword[r15 + 0x78]);
-        mov(qword[rsi + 40], rdx);
         cmp(r12, qword[rsi + 16]);
         jne(not_entry, T_NEAR);
         // Continue in our copy: the entry instruction reads its operands at the VM's pc.
@@ -1313,13 +1325,31 @@ u8* DownStepSite() {
 } // Anonymous namespace
 
 std::optional<int> OptionsSelection() {
-    if (!OnSubPage() || !DownStepSite() || g_hooks->module_env == 0) {
+    if (!OnSubPage()) {
         return std::nullopt;
+    }
+    static u32 logged = 0;
+    const auto fail = [&](const char* why, u64 value) -> std::optional<int> {
+        if (logged < 12) {
+            ++logged;
+            LOG_INFO(Core, "Game UI: Options selection unread: {} ({:#x}, builder {:#x})", why, value,
+                     g_hooks ? g_hooks->builder_pc : 0);
+        }
+        return std::nullopt;
+    };
+    if (!DownStepSite()) {
+        return fail("the Down handler isn't as expected", 0);
+    }
+    if (g_hooks->module_env == 0) {
+        return fail("no script variables yet", 0);
     }
     const auto* env = reinterpret_cast<const u8*>(g_hooks->module_env);
     const s32 selected = Read<s32>(env, FrameVars + SelectedSlot);
-    if (Read<u64>(env, FrameVars + ItemsSlot) == 0 || selected < 0 || selected > 255) {
-        return std::nullopt;
+    if (Read<u64>(env, FrameVars + ItemsSlot) == 0) {
+        return fail("no lines in the variables at", g_hooks->module_env);
+    }
+    if (selected < 0 || selected > 255) {
+        return fail("selected line out of range", static_cast<u32>(selected));
     }
     return selected;
 }

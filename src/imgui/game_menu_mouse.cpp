@@ -744,6 +744,8 @@ public:
         DrawHover(*layout, f, hovered, over_value);
         if (::Core::GameUi::PcPageShown()) {
             DrawPcValues(*layout, f);
+        } else {
+            game_drew_value.clear();
         }
         if (list_page) {
             DrawHints(f);
@@ -1051,7 +1053,7 @@ private:
                 highlight_top = top;
                 highlight_bottom = bottom;
             }
-            const float k = std::min(1.0f, dt * 18.0f);
+            const float k = 1.0f - std::exp(-dt * 16.0f); // the same glide at any frame rate
             highlight_top += (top - highlight_top) * k;
             highlight_bottom += (bottom - highlight_bottom) * k;
         }
@@ -1105,8 +1107,8 @@ private:
         GameStyle::KeyChip(list, font, size, {x, y}, "WHEEL", "Scroll", s);
     }
 
-    /// The game's rows only draw their value while selected (blank otherwise, on this page): the
-    /// other rows get theirs in the same place, as the game right-aligns them.
+    /// The game's rows start with no value drawn, and draw it once it is changed: until then they
+    /// get ours in the same place, as the game right-aligns them.
     void DrawPcValues(const Probe::Layout& layout, const Frame& f) {
         const auto now = Clock::now();
         if (pc_values.empty() || now - pc_values_at > std::chrono::milliseconds{100}) {
@@ -1121,8 +1123,12 @@ private:
         const float size = 28.0f * f.scale;
         for (int i = 0; i < static_cast<int>(pc_values.size()); ++i) {
             const auto& item = layout.items[i];
-            // The game's own value, when it draws it.
-            if (i == layout.selected && item.has_value) {
+            // Once the game drew a row's value it keeps it: one over the other was unreadable.
+            game_drew_value.resize(pc_values.size());
+            if (item.has_value) {
+                game_drew_value[i] = true;
+            }
+            if (game_drew_value[i]) {
                 continue;
             }
             const char* text = pc_values[i].c_str();
@@ -1209,6 +1215,7 @@ private:
     bool rest_pending = false;
     Clock::time_point rest_from{};
     std::vector<std::string> pc_values;
+    std::vector<bool> game_drew_value;
     Clock::time_point pc_values_at{};
     int card_probes = 0;
     int card_brackets = 0;

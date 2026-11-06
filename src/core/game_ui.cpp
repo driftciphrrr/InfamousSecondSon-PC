@@ -145,6 +145,7 @@ struct ScriptHooks {
     u64 redirect_for; ///< +16: the builder our copy was made from
     u64 redirect_to;  ///< +24: the copy
     u64 redirects;    ///< +32: builds that ran our copy
+    u64 module_env;   ///< +40: the closure frame the builder ran in: the page's script variables
 };
 ScriptHooks* g_hooks = nullptr;
 
@@ -317,6 +318,8 @@ public:
             jne(not_entry, T_NEAR);
         }
         mov(qword[rsi + 8], r12);
+        mov(rdx, qword[r15 + 0x78]);
+        mov(qword[rsi + 40], rdx);
         cmp(r12, qword[rsi + 16]);
         jne(not_entry, T_NEAR);
         // Continue in our copy: the entry instruction reads its operands at the VM's pc.
@@ -1283,6 +1286,51 @@ std::vector<std::string> PcValueTexts() {
                             : std::string{});
     }
     return texts;
+}
+
+namespace {
+/// The page's script variables (docs/RE_UI.md): frame + 0x48 + slot.
+constexpr u64 FrameVars = 0x48;
+constexpr u64 ItemsSlot = 0xd0;    ///< the page's lines, an array object
+constexpr u64 SelectedSlot = 0xd8; ///< s32, the selected line
+/// In the Down handler, from the builder's start: load the selected line, push 1, add.
+constexpr u64 DownLoadAt = 0x11cc;
+constexpr u64 DownPushAt = 0x11d4;
+constexpr u64 DownAddAt = 0x11dc;
+
+u8* DownStepSite() {
+    if (!g_hooks || g_hooks->builder_pc == 0) {
+        return nullptr;
+    }
+    auto* const builder = reinterpret_cast<u8*>(g_hooks->builder_pc);
+    if (Read<u64>(builder, DownLoadAt) != 0x000000d804010407ull ||
+        Read<u32>(builder, DownPushAt) != 0x00040401u ||
+        (Read<u32>(builder, DownAddAt) & 0xff) != 0x33) {
+        return nullptr;
+    }
+    return builder + DownPushAt + 4;
+}
+} // Anonymous namespace
+
+std::optional<int> OptionsSelection() {
+    if (!OnSubPage() || !DownStepSite() || g_hooks->module_env == 0) {
+        return std::nullopt;
+    }
+    const auto* env = reinterpret_cast<const u8*>(g_hooks->module_env);
+    const s32 selected = Read<s32>(env, FrameVars + SelectedSlot);
+    if (Read<u64>(env, FrameVars + ItemsSlot) == 0 || selected < 0 || selected > 255) {
+        return std::nullopt;
+    }
+    return selected;
+}
+
+bool SetDownStep(int step) {
+    u8* const site = DownStepSite();
+    if (!site) {
+        return false;
+    }
+    std::memcpy(site, &step, sizeof(step));
+    return true;
 }
 
 void PcStepAsked(int row, int step) {

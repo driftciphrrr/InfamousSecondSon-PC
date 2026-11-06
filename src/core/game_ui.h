@@ -72,6 +72,15 @@ int PcRowCount();
 /// What each row of the PC Settings page is set to, as shown.
 std::vector<std::string> PcValueTexts();
 
+/// The Options or PC Settings page's selected line (headings count), if it can be read: the
+/// page's script keeps it. See SetDownStep.
+std::optional<int> OptionsSelection();
+
+/// How many lines the next Down press moves the selection on those pages: the script's handler
+/// adds this literal to the selected line, so one press goes straight to a line, the highlight,
+/// sound and scrolling all done by the game. 1 is the game's own. Whether it could be set.
+bool SetDownStep(int step);
+
 /// The mouse pressed left or right (`step`) on row `row` of the PC Settings page. A change the game
 /// shows is seen by its text; if none comes soon this one is applied anyway.
 void PcStepAsked(int row, int step);

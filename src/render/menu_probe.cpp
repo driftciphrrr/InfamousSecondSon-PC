@@ -272,7 +272,11 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
     // A list's gold text can read as brackets, so this doesn't take the rows away: the menu mouse
     // uses each only on the page it belongs to.
     FindTree(layout, [&](u32 x, u32 y) { return at(x, y) == Gold; });
+    int ordinal = -1;
     for (const Band& band : bands) {
+        if (band.left >= 370 && band.left <= 445) {
+            ++ordinal; // a heading or an item: the page's own list holds both
+        }
         // Items are indented under their headings (x 412 against 384).
         if (band.left < 400 || band.left > 445) {
             continue;
@@ -284,6 +288,7 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
             .top = static_cast<float>(band.top),
             .bottom = static_cast<float>(band.bottom),
             .has_value = band.value >= 6,
+            .ordinal = ordinal,
         });
     }
     // What was found, when it changes (the thresholds come from one screenshot of the page).

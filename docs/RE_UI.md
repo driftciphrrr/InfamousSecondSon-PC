@@ -100,3 +100,15 @@ Functions:
   target = pc + s16 at +2. Lengths: 01 = align(pc+4, b2) + b1 then align 4; 08 = align8(pc+4)+12;
   0b, 8b = align8(pc+4)+8; 1b, 1e, 9b = align8(pc+4)+16; 14/15 = align8(pc+12)+24;
   0e/0f/10 = align8(pc+8)+16; 94 = pc+16; 03/05/06/07 = 8; most others 4.
+
+## Options page selection (trace 11-06, all VMs after arrow keys)
+Offsets from the builder's start 0x215631380; module env 0x20082b0f0, variables at env + 0x48.
+- Slot 0xd0 = the page's lines (array object, headings included), slot 0xd8 = selected line (s32).
+- Down handler +0x1150 (0x2156324d0), Up handler +0x12c4 (0x215632644), each on its own VM: slot 0x148
+  (+0xc84, 0x215632004) with false takes the highlight off items[d8] (method 0x8adc5808), then
+  `op07 d8; op01 1 (literal at +0x11d8); op33; op06 d8`, wrap by the array's size (op8c, op57), repeat
+  while item method 0xfc10fb96 (selectable) says no, slot 0x148 with true, var 0xfc = 1, slot 0x1a8
+  (+0xf54, 0x2156322d4: scrolling and the rest).
+- So writing the literal makes one press move any distance, all of the page's own work included.
+- PC rows draw their value only on the selected line, cause not looked at (the script sets colours in
+  0x218e9435c).

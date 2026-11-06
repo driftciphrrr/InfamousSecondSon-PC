@@ -40,6 +40,7 @@ struct Item {
     float top;    ///< 1080p y of the text line
     float bottom;
     bool has_value; ///< Text or a bar in the value column (a setting to change, not a button).
+    int ordinal;    ///< Its place among the page's lines, headings included.
 };
 
 /// The pause screens' prompt boxes, clickable (1080p rects, measured on the game's pages).

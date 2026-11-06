@@ -539,6 +539,7 @@ public:
                             Render::GameMenu::Visible() && !ImGui::PcSettings::IsOpen();
         Probe::g_wanted.store(wanted, std::memory_order_relaxed);
         if (!wanted) {
+            EndDirectMove();
             Reset();
             highlight_alpha = 0.0f;
             return;
@@ -546,6 +547,10 @@ public:
         ImGuiViewport* viewport = ImGui::GetMainViewport();
         const Frame f = GameFrame(viewport);
         const Page page = CurrentPage();
+        if (page != Page::List) {
+            EndDirectMove();
+            direct_offset_known = false;
+        }
         CardMouse(page);
         auto layout = Probe::Latest();
         // The skill tree has its brackets for a cursor, so no arrow there. The first 12 probes of
@@ -699,7 +704,10 @@ public:
             g_pointer_y.store(mouse.y);
         }
         const bool moved = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
-        const bool native = list_page && SteerNative(*layout, mouse, moved);
+        bool native = list_page && SteerNative(*layout, mouse, moved);
+        if (!native && page == Page::List) {
+            native = SteerDirect(*layout, hovered, moved);
+        }
         g_native.store(native);
         // The glow is on the row under the pointer at once. The game has no pointer: its selection
         // walks row by row with D-pad presses, so it goes there once the pointer rests.
@@ -860,6 +868,71 @@ private:
                 StepValue(pending);
             }
         }
+        return true;
+    }
+
+    /// The Down handler's step back to the game's own.
+    void EndDirectMove() {
+        if (direct_busy) {
+            ::Core::GameUi::SetDownStep(1);
+            direct_busy = false;
+        }
+    }
+
+    /// Options and PC Settings: the selection goes straight to the row under the pointer, in one
+    /// Down press whose step is the distance (GameUi::SetDownStep). Whether it works this way.
+    bool SteerDirect(const Probe::Layout& layout, int hovered, bool moved) {
+        const auto selection = ::Core::GameUi::OptionsSelection();
+        if (!selection) {
+            EndDirectMove();
+            return false;
+        }
+        const auto& taps = g_frame_taps;
+        const auto act_on_row = [&] {
+            if (const Button pending = g_pending_step.exchange(Button::None);
+                pending != Button::None) {
+                StepValue(pending);
+            }
+        };
+        if (direct_busy) {
+            const bool arrived = *selection == direct_target && !taps.down && taps.left == 0;
+            if (arrived || Clock::now() - direct_at > std::chrono::milliseconds{300}) {
+                EndDirectMove();
+                if (arrived) {
+                    if (direct_row >= 0) {
+                        g_selected_row.store(direct_row);
+                    }
+                    act_on_row();
+                } else {
+                    g_pending_step.store(Button::None);
+                    direct_offset_known = false;
+                }
+            }
+            return true;
+        }
+        // The script's line number for a line of the picture, while the picture is up to date.
+        if (layout.selected >= 0 && Settled(layout)) {
+            direct_offset = *selection - layout.items[layout.selected].ordinal;
+            direct_offset_known = true;
+        }
+        if (!direct_offset_known || hovered < 0 || taps.down || taps.left != 0 ||
+            (!moved && g_pending_step.load() == Button::None)) {
+            return true;
+        }
+        const int target = layout.items[hovered].ordinal + direct_offset;
+        if (target == *selection) {
+            act_on_row();
+            return true;
+        }
+        if (!::Core::GameUi::SetDownStep(target - *selection)) {
+            return false;
+        }
+        direct_busy = true;
+        direct_at = Clock::now();
+        direct_target = target;
+        direct_row = static_cast<int>(layout.items.size()) == ::Core::GameUi::PcRowCount() ? hovered
+                                                                                           : -1;
+        QueueSteps(Button::Down, 1);
         return true;
     }
 
@@ -1084,6 +1157,12 @@ private:
     }
 
     size_t logged_runs = 0;
+    bool direct_busy = false;
+    bool direct_offset_known = false;
+    int direct_offset = 0;
+    int direct_target = 0;
+    int direct_row = -1;
+    Clock::time_point direct_at{};
     bool rest_pending = false;
     Clock::time_point rest_from{};
     std::vector<std::string> pc_values;

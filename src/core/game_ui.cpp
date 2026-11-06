@@ -107,7 +107,7 @@ constexpr u64 DispatchAt = 0x1aeb5e;
 constexpr u8 DispatchBytes[9] = {0x48, 0x63, 0x0c, 0x87, 0x48, 0x01, 0xf9, 0xff, 0xe1};
 constexpr u64 GammaHash = 0xc15d4180f649637cull; ///< u_options_opt_gamma
 constexpr u64 TraceCapacity = 1u << 20;          ///< 64 MB
-constexpr u32 TraceChunks = 16;
+constexpr u32 TraceChunks = 64;
 struct TraceRecord {
     u64 pc, insn, sp, s1, s2, s3, frame, frame_number;
 };
@@ -126,6 +126,7 @@ static_assert(offsetof(TraceRing, frame_number) == 32 && offsetof(TraceRing, rec
 TraceRing* g_trace = nullptr;
 /// INFAMOUS_UI_TRACE=1 records script steps (diagnostic); the Options redirect needs no trace.
 bool g_trace_enabled = false;
+std::atomic<u64> g_trace_until{0}; ///< Record script steps up to this frame.
 bool g_code_dumped = false;
 u32 g_trace_chunks = 0;
 std::mutex g_trace_mutex; ///< Writing the files.
@@ -344,8 +345,6 @@ public:
         L(have_vm);
         cmp(byte[r11 + 25], 0);
         je(done, T_NEAR);
-        cmp(r15, rdx);
-        jne(done, T_NEAR);
         mov(edx, 1);
         lock();
         xadd(qword[r11 + 16], rdx);
@@ -374,9 +373,8 @@ public:
         mov(qword[rdx + 24], rsi);
         mov(rsi, qword[rcx - 16]);
         mov(qword[rdx + 32], rsi);
-        mov(rsi, qword[rcx - 24]);
-        mov(qword[rdx + 40], rsi);
         L(no_slots);
+        mov(qword[rdx + 40], r15); // which VM: all are recorded, around key presses
         jmp(done, T_NEAR);
         L(set_full);
         mov(byte[r11 + 24], 1);
@@ -1188,13 +1186,17 @@ void OnFrame(bool menu_visible, u64 frame_number) {
         return;
     }
     const bool was = g_trace->armed != 0;
-    g_trace->armed = menu_visible ? 1 : 0;
+    // The frames after each key press, in every script VM: the Options page's VM runs nothing
+    // while its selection moves (11-06 trace), and all of them all the time would be too much.
+    const bool arm = menu_visible && frame_number < g_trace_until.load();
+    g_trace->armed = arm ? 1 : 0;
     // Written in parts as it goes too, so a crash loses little.
-    DrainTrace((was && !menu_visible) || g_trace->count >= 200000);
+    DrainTrace((was && !arm) || g_trace->count >= 200000);
 }
 
 void OnMenuKey(const char* key, u64 frame_number) {
-    if (g_trace && g_trace->armed) {
+    if (g_trace && g_trace_enabled) {
+        g_trace_until.store(frame_number + 24);
         LOG_INFO(Core, "Game UI: key {} at frame {}", key, frame_number);
     }
 }

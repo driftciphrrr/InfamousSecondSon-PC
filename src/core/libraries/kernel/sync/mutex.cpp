@@ -3,34 +3,31 @@
 
 #include "mutex.h"
 
-#include "common/assert.h"
+#include <immintrin.h>
+#include <thread>
+
+#pragma comment(lib, "synchronization.lib")
 
 namespace Libraries::Kernel {
 
-TimedMutex::TimedMutex() {
-    mtx = CreateMutex(nullptr, false, nullptr);
-    ASSERT(mtx);
+void TimedMutex::Wait(DWORD ms) {
+    u32 taken_with_waiters = 2;
+    WaitOnAddress(&state, &taken_with_waiters, sizeof(taken_with_waiters), ms);
 }
 
-TimedMutex::~TimedMutex() {
-    CloseHandle(mtx);
-}
-
-void TimedMutex::lock() {
-    for (;;) {
-        u64 res = WaitForSingleObjectEx(mtx, INFINITE, true);
-        if (res == WAIT_OBJECT_0) {
+void TimedMutex::LockSlow() {
+    // The game holds its locks briefly: a short spin saves the sleep and the wake-up. Shorter on
+    // few threads, where the holder may be waiting for this core.
+    static const u32 spins = std::thread::hardware_concurrency() > 8 ? 512 : 32;
+    for (u32 i = 0; i < spins; ++i) {
+        if (state.load(std::memory_order_relaxed) == 0 && try_lock()) {
             return;
         }
+        _mm_pause();
     }
-}
-
-bool TimedMutex::try_lock() {
-    return WaitForSingleObjectEx(mtx, 0, true) == WAIT_OBJECT_0;
-}
-
-void TimedMutex::unlock() {
-    ReleaseMutex(mtx);
+    while (state.exchange(2, std::memory_order_acquire) != 0) {
+        Wait(INFINITE);
+    }
 }
 
 } // namespace Libraries::Kernel

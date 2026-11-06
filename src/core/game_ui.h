@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "common/types.h"
@@ -38,6 +39,7 @@ struct Snapshot {
     s64 focus = -1;
     bool pause_menu = false; ///< IS_PAUSE_MENU.
     bool accepts_input = false; ///< Active, not frozen, not in a transition.
+    bool hub_actions = false;   ///< Has the actions only the pause screen's three cards have.
     std::vector<Item> items;
     std::chrono::steady_clock::time_point taken;
 };
@@ -49,6 +51,8 @@ std::optional<Snapshot> Latest();
 bool PauseMenuUp();
 /// The top menu is the pause screen itself (its cards, or one opened).
 bool OnPauseScreen();
+/// The pause screen with its three cards, no card opened.
+bool OnPauseHub();
 /// The top menu is a page under the pause screen (Options, PC Settings): back is Circle there.
 bool OnSubPage();
 
@@ -61,6 +65,14 @@ void RequestPcPage();
 
 /// The PC Settings page shows: every row of its list is a setting with values.
 bool PcPageShown();
+
+/// A row of the PC Settings page as it stands now.
+struct PcRowView {
+    std::string label;
+    std::vector<std::string> names;
+    int current = 0;
+};
+std::vector<PcRowView> PcRowsView();
 
 /// The pause screen's own prompt bar shows "[P] PC Settings" (no prompt of ours to draw).
 bool PcPromptInGame();

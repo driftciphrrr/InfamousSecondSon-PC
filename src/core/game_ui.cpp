@@ -550,8 +550,12 @@ struct PcRow {
     std::vector<u64> value_hashes; ///< in the settings' order
     u64* table = nullptr;          ///< {u64* values, u64 count, u64 7} + the values
     int current = 0;
+    std::string label;
+    std::vector<std::string> names;
 };
 std::vector<PcRow> g_pc_rows;
+/// The rows change on the game's thread; the overlay shows them (PcRowsView).
+std::mutex g_pc_rows_mutex;
 std::unordered_map<u64, std::pair<size_t, int>> g_value_of; ///< value id -> row, choice
 u64 g_seen_done = 0;          ///< text ids handled so far
 u64 g_quiet_until = 0;        ///< frames (MenuUpdate calls) to ignore value ids until
@@ -641,6 +645,7 @@ std::vector<u8> MakePcRows(const u8* builder) {
     }
     const auto rows = ImGui::PcSettings::GameRows();
     const auto& groups = ImGui::PcSettings::GameGroups();
+    std::scoped_lock pc_rows_lock{g_pc_rows_mutex};
     g_pc_rows.clear();
     g_value_of.clear();
     std::vector<u8> code(4, 0); // op 0: no-op
@@ -661,6 +666,8 @@ std::vector<u8> MakePcRows(const u8* builder) {
             put(VideoHeaderAt, VideoHeaderSize, {{8, id}});
         }
         PcRow pc{row.key, {}, nullptr, row.index};
+        pc.label = row.label;
+        pc.names = row.names;
         const u64 label = NameHash("u_pc_" + row.key);
         AddText(label, row.label);
         for (size_t v = 0; v < row.names.size(); ++v) {
@@ -704,7 +711,10 @@ void HandleValueTexts() {
         if (row.current == it->second.second) {
             continue;
         }
-        row.current = it->second.second;
+        {
+            std::scoped_lock pc_rows_lock{g_pc_rows_mutex};
+            row.current = it->second.second;
+        }
         LOG_INFO(Core, "Game UI: PC row {} -> choice {}", row.key, row.current);
         ImGui::PcSettings::SetGameRow(row.key, row.current);
     }
@@ -1037,6 +1047,8 @@ void PS4_SYSV_ABI MenuUpdate(u8* input) {
     snap.focus = focus;
     snap.pause_menu = Read<u8>(menu, PauseMenuOff) != 0;
     snap.accepts_input = accepts;
+    // The hub has 9 actions, among them 0x10 (log 11-06); an opened card 6.
+    snap.hub_actions = std::ranges::any_of(actions, [](const Action& a) { return a.mask == 0x10; });
     snap.taken = Clock::now();
     snap.items.reserve(count);
     for (s32 i = 0; i < count; ++i) {
@@ -1162,10 +1174,14 @@ void RequestPcPage() {
     g_pc_built = false;
     g_pc_seen_page = false;
     // The page shows the settings as they are now (settings.ini, live changes elsewhere).
-    for (const auto& now : ImGui::PcSettings::GameRows()) {
-        for (auto& row : g_pc_rows) {
-            if (row.key == now.key) {
-                row.current = now.index;
+    {
+        const auto rows_now = ImGui::PcSettings::GameRows();
+        std::scoped_lock pc_rows_lock{g_pc_rows_mutex};
+        for (const auto& now : rows_now) {
+            for (auto& row : g_pc_rows) {
+                if (row.key == now.key) {
+                    row.current = now.index;
+                }
             }
         }
     }
@@ -1206,6 +1222,21 @@ bool PauseMenuUp() {
 bool OnPauseScreen() {
     const auto snap = Latest();
     return snap && snap->name == PauseMenuName;
+}
+
+bool OnPauseHub() {
+    const auto snap = Latest();
+    return snap && snap->name == PauseMenuName && snap->hub_actions;
+}
+
+std::vector<PcRowView> PcRowsView() {
+    std::scoped_lock lock{g_pc_rows_mutex};
+    std::vector<PcRowView> rows;
+    rows.reserve(g_pc_rows.size());
+    for (const auto& row : g_pc_rows) {
+        rows.push_back({row.label, row.names, row.current});
+    }
+    return rows;
 }
 
 bool OnSubPage() {

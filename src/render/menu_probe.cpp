@@ -269,11 +269,9 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
             layout.bar_runs.emplace_back(run_start, last_ink + 1);
         }
     }
+    // A list's gold text can read as brackets, so this doesn't take the rows away: the menu mouse
+    // uses each only on the page it belongs to.
     FindTree(layout, [&](u32 x, u32 y) { return at(x, y) == Gold; });
-    if (layout.tree_selected) {
-        // The node labels aren't list rows.
-        bands.clear();
-    }
     for (const Band& band : bands) {
         // Items are indented under their headings (x 412 against 384).
         if (band.left < 400 || band.left > 445) {

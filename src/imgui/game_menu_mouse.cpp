@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string>
 #include <vector>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_timer.h>
@@ -316,8 +317,33 @@ float ColourDistance(const Probe::CardColours& a, const Probe::CardColours& b) {
     return d / (Probe::CardCells * 3);
 }
 
+/// Which kind of page shows, from the game's own menu object, not the picture: map art and gold
+/// text read as prompt boxes, rows and brackets from one frame to the next.
+enum class Page : u8 {
+    Other, ///< Not the pause menu's (title menu, dialogs): rows and prompt boxes as the picture says.
+    Hub,   ///< The pause screen's three cards.
+    Card,  ///< A card opened: map, surveillance target or skill tree. No rows, no card outlines.
+    List,  ///< Options or PC Settings.
+};
+
+/// Overlay thread. A moment without the game's menu update (a slow frame) doesn't change the page.
+Page CurrentPage() {
+    static Page last = Page::Other;
+    static Clock::time_point last_seen{};
+    const auto now = Clock::now();
+    if (!::Core::GameUi::Latest()) {
+        return now - last_seen < std::chrono::milliseconds{500} ? last : Page::Other;
+    }
+    last_seen = now;
+    last = ::Core::GameUi::OnSubPage()       ? Page::List
+           : ::Core::GameUi::OnPauseHub()    ? Page::Hub
+           : ::Core::GameUi::OnPauseScreen() ? Page::Card
+                                             : Page::Other;
+    return last;
+}
+
 /// Overlay thread, each frame the pause menu shows.
-void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_prompt) {
+void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_prompt, Page page) {
     struct Switch {
         int slot = -1;
         Probe::CardColours target{}, other{}, last[2]{};
@@ -326,13 +352,7 @@ void Cards(const Probe::Layout& layout, const Frame& f, ImVec2 mouse, bool over_
         bool retried = false;
     };
     static Switch s;
-    // The hub: "Spc Details" bottom left and its prompt bar ("[G] Options and Saves" ...) bottom
-    // right; the card pages have "[E] Back" where Details is and no bar. Not by the Back zone:
-    // "[Q] Upgrades Available" shows there on the hub, and every card click then did nothing
-    // (user's log 11-04: back true in all 295 probes of the hub).
-    const bool hub = ::Core::GameUi::OnPauseScreen() && !g_tree.load() &&
-                     layout.zones[static_cast<int>(Probe::Zone::Details)] &&
-                     !layout.bar_runs.empty();
+    const bool hub = page == Page::Hub && !g_tree.load();
     int card = -1;
     if (hub && !over_prompt) {
         for (int c = 2; c >= 0 && card < 0; --c) {
@@ -414,27 +434,25 @@ void EndTree() {
     }
 }
 
-/// Overlay thread, each frame the pause menu shows: the page is the tree once its brackets were
-/// in three probes running, until they are gone for 600 ms (they blink while gliding).
-void Tree(const Probe::Layout& layout) {
+/// Overlay thread, each frame the pause menu shows: only an opened card can be the tree (Options'
+/// gold text read as brackets and took the mouse away). It is the tree once brackets were in six
+/// probes running, and stays so until the card closes or they are gone for 1.5 s: they blink while
+/// gliding, and each false end brought the pointer back for a moment.
+void Tree(const Probe::Layout& layout, Page page) {
     static Clock::time_point tree_seen{}, probe_seen{};
     static int run = 0;
     const auto now = Clock::now();
-    // The pause screen's Powers card shows the tree with its brackets too (and card art can
-    // look like them): the page itself has at most "Spc Upgrade" in the right prompt bar, the
-    // pause screen its three prompts.
-    const bool page = layout.tree_selected && layout.bar_runs.size() <= 1;
+    const bool brackets = page == Page::Card && layout.tree_selected.has_value();
     if (layout.taken != probe_seen) {
         probe_seen = layout.taken;
-        run = page ? run + 1 : 0;
+        run = brackets ? run + 1 : 0;
     }
     const bool was = g_tree.load();
-    if (page && (was || run >= 3)) {
+    if (brackets && (was || run >= 6)) {
         tree_seen = now;
     }
-    // The pause screen's bar back: off at once (the pointer returns with the page).
-    const bool tree = (was || run >= 3) && layout.bar_runs.size() <= 1 &&
-                      now - tree_seen < std::chrono::milliseconds{600};
+    const bool tree = page == Page::Card && (was || run >= 6) &&
+                      now - tree_seen < std::chrono::milliseconds{1500};
     if (tree != was) {
         LOG_INFO(Frontend, "Menu mouse: skill tree {} (mouse drives its cursor)",
                  tree ? "on" : "off");
@@ -482,11 +500,31 @@ public:
             highlight_alpha = 0.0f;
             return;
         }
-        const auto layout = Probe::Latest();
+        auto layout = Probe::Latest();
         if (!layout) {
             Reset();
             return;
         }
+        const Page page = CurrentPage();
+        const bool list_page = page == Page::List || page == Page::Other;
+        // A probe that misses the rows for a moment (the page fading, a row changing) doesn't
+        // take the hover away.
+        if (list_page) {
+            if (!layout->items.empty()) {
+                held_items = layout->items;
+                held_selected = layout->selected;
+                held_at = layout->taken;
+            } else if (layout->taken - held_at < std::chrono::milliseconds{300}) {
+                layout->items = held_items;
+                layout->selected = held_selected;
+            }
+        } else {
+            layout->items.clear();
+            layout->selected = -1;
+            g_follow.store(false);
+            g_pending_step.store(Button::None);
+        }
+        Tree(*layout, page);
         ImGuiViewport* viewport = ImGui::GetMainViewport();
         const Frame f = GameFrame(viewport);
         const auto& io = ImGui::GetIO();
@@ -504,12 +542,30 @@ public:
         g_over_value.store(over_value);
         g_over_selected.store(hovered >= 0 && hovered == layout->selected);
         int zone = -1;
-        // On the hub what shows in the Back zone is the upgrades notice, not a back button.
-        const bool hub_bar =
-            layout->zones[static_cast<int>(Probe::Zone::Details)] && !layout->bar_runs.empty();
+        // Text in a box's place only makes it a button on a page that has that button. On an
+        // opened card the picture under the boxes moves (the map), so one must stay for 5 probes.
+        const auto zone_allowed = [&](Probe::Zone z) {
+            switch (page) {
+            case Page::Hub:
+                // What shows in the Back zone here is the upgrades notice.
+                return z != Probe::Zone::Back;
+            case Page::Card:
+                return z != Probe::Zone::OptionsAndSaves;
+            case Page::List:
+                return z == Probe::Zone::Back || z == Probe::Zone::Details;
+            default:
+                return true;
+            }
+        };
+        const bool new_probe = layout->taken != zones_probe;
+        zones_probe = layout->taken;
         for (int z = 0; z < static_cast<int>(Probe::Zone::Count); ++z) {
             const auto& r = Probe::ZoneRects[z];
-            if (hub_bar && z == static_cast<int>(Probe::Zone::Back)) {
+            if (new_probe) {
+                zone_runs[z] = layout->zones[z] ? zone_runs[z] + 1 : 0;
+            }
+            if (!zone_allowed(static_cast<Probe::Zone>(z)) ||
+                (page == Page::Card && zone_runs[z] < 5)) {
                 continue;
             }
             if (layout->zones[z] && mouse.x >= r.x0 && mouse.x < r.x1 && mouse.y >= r.y0 &&
@@ -520,8 +576,8 @@ public:
         // The pause screen's right prompt bar: its second text run is "[P] PC Settings" (after
         // "[G] Options and Saves", before "LMB Abandon Mission").
         bool over_pc = false;
-        if (::Core::GameUi::PcPromptInGame() && layout->zones[static_cast<int>(
-                                                      Probe::Zone::OptionsAndSaves)] &&
+        if (page == Page::Hub && ::Core::GameUi::PcPromptInGame() &&
+            layout->zones[static_cast<int>(Probe::Zone::OptionsAndSaves)] &&
             layout->bar_runs.size() >= 2) {
             const auto [x0, x1] = layout->bar_runs[1];
             const float y0 = 990.0f, y1 = 1047.0f;
@@ -557,8 +613,7 @@ public:
             g_over_pc_prompt.store(false);
         }
         g_zone.store(zone);
-        Cards(*layout, f, mouse, zone >= 0 || over_pc);
-        Tree(*layout);
+        Cards(*layout, f, mouse, zone >= 0 || over_pc, page);
         if (drawn_zone >= 0) {
             // A prompt box: a gold frame that breathes, as the PC settings prompt.
             ImDrawList* list = ImGui::GetForegroundDrawList(viewport);
@@ -579,7 +634,7 @@ public:
             last_hovered = hovered;
         }
         const bool moved = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
-        const bool native = SteerNative(*layout, mouse, moved);
+        const bool native = list_page && SteerNative(*layout, mouse, moved);
         g_native.store(native);
         if (!native && hovered >= 0 && moved) {
             if (!g_follow.load()) {
@@ -593,12 +648,18 @@ public:
             Steer(*layout);
         }
         DrawHover(*layout, f, hovered, over_value);
-        DrawHints(f);
+        if (list_page) {
+            DrawHints(f);
+        }
+        const bool pc_page = ::Core::GameUi::PcPageShown();
+        if (pc_page) {
+            DrawPcPanel(f, *layout, hovered);
+        }
         // The Options page's PS4 controller diagram, while the keyboard and mouse are in use
         // (the key icons show): our keys over it. Only with the page's list rows showing: the
         // map page's art read as a diagram too (2026-11-01).
-        const bool card = layout->diagram && layout->items.size() >= 4 &&
-                          Render::TexReplace::PicturesActive();
+        const bool card = page == Page::List && !pc_page && layout->diagram &&
+                          layout->items.size() >= 4 && Render::TexReplace::PicturesActive();
         card_alpha = std::clamp(card_alpha + (card ? 1.0f : -1.0f) * io.DeltaTime / 0.2f, 0.0f,
                                 1.0f);
         if (card_alpha > 0.0f) {
@@ -861,6 +922,84 @@ private:
         GameStyle::KeyChip(list, font, size, {x, y}, "WHEEL", "Scroll", s);
     }
 
+    /// The PC Settings page's every value at a glance, right of its list: what is on stands out,
+    /// and the row being worked lists its choices with the current one in gold.
+    void DrawPcPanel(const Frame& f, const Probe::Layout& layout, int hovered) {
+        const auto now = Clock::now();
+        if (pc_rows.empty() || now - pc_rows_at > std::chrono::milliseconds{100}) {
+            pc_rows = ::Core::GameUi::PcRowsView();
+            pc_rows_at = now;
+        }
+        if (pc_rows.empty()) {
+            return;
+        }
+        ImDrawList* list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+        ImFont* font = ImGui::Core::GetGameMenuFont();
+        const float s = f.scale;
+        const int count = static_cast<int>(pc_rows.size());
+        // Rows of the picture and of the page go together only when all were found.
+        const bool mapped = static_cast<int>(layout.items.size()) == count;
+        const int active = !mapped ? -1 : hovered >= 0 ? hovered : layout.selected;
+        constexpr float RowHeight = 38.0f;
+        constexpr float Top = 150.0f;
+        const float rows_top = Top + 56.0f;
+        const float bottom = rows_top + count * RowHeight + 66.0f;
+        const ImVec2 min = f(1088.0f, Top), max = f(1816.0f, bottom);
+        const float r = 10.0f * s;
+        list->AddRectFilled(min, max, IM_COL32(12, 12, 16, 244), r);
+        list->AddRect(min, max, IM_COL32(255, 255, 255, 36), r, 0, std::max(1.0f, s));
+        list->AddRectFilled(min, {max.x, min.y + 3.0f * s}, GameStyle::Gold);
+        GameStyle::GlowText(list, font, 30.0f * s, f(1112.0f, Top + 14.0f), GameStyle::Gold,
+                            "CURRENT SETTINGS", 0.3f);
+        const float size = 24.0f * s;
+        const float value_size = 20.0f * s;
+        const auto name_of = [](const ::Core::GameUi::PcRowView& row) -> const std::string& {
+            static const std::string none;
+            return row.current >= 0 && row.current < static_cast<int>(row.names.size())
+                       ? row.names[row.current]
+                       : none;
+        };
+        float y = rows_top;
+        for (int i = 0; i < count; ++i) {
+            const auto& row = pc_rows[i];
+            if (i == active) {
+                list->AddRectFilled(f(1096.0f, y - 3.0f), f(1808.0f, y + RowHeight - 5.0f),
+                                    GameStyle::WithAlpha(GameStyle::Gold, 0.16f), 4.0f * s);
+            }
+            list->AddText(font, size, f(1112.0f, y), GameStyle::White, row.label.c_str());
+            const std::string& value = name_of(row);
+            const bool off = value == "Off";
+            const ImU32 colour = off ? IM_COL32(150, 150, 155, 255) : GameStyle::Gold;
+            const ImVec2 k = font->CalcTextSizeA(value_size, FLT_MAX, 0.0f, value.c_str());
+            const float pad = 9.0f * s;
+            const ImVec2 box_max = f(1792.0f, y + 30.0f);
+            const ImVec2 box_min{box_max.x - k.x - 2 * pad, f(0.0f, y - 2.0f).y};
+            list->AddRectFilled(box_min, box_max,
+                                off ? IM_COL32(255, 255, 255, 10)
+                                    : GameStyle::WithAlpha(GameStyle::Gold, 0.18f),
+                                5.0f * s);
+            list->AddRect(box_min, box_max, GameStyle::WithAlpha(colour, 0.85f), 5.0f * s, 0,
+                          std::max(1.0f, 1.5f * s));
+            list->AddText(font, value_size,
+                          {box_min.x + pad, box_min.y + (box_max.y - box_min.y - k.y) * 0.5f},
+                          colour, value.c_str());
+            y += RowHeight;
+        }
+        // The active row's choices.
+        if (active >= 0) {
+            const auto& row = pc_rows[active];
+            float x = f(1112.0f, 0.0f).x;
+            const float line = f(0.0f, y + 16.0f).y;
+            for (int i = 0; i < static_cast<int>(row.names.size()); ++i) {
+                list->AddText(font, value_size, {x, line},
+                              i == row.current ? GameStyle::Gold : IM_COL32(170, 170, 175, 255),
+                              row.names[i].c_str());
+                x += font->CalcTextSizeA(value_size, FLT_MAX, 0.0f, row.names[i].c_str()).x +
+                     22.0f * s;
+            }
+        }
+    }
+
     /// The keyboard and mouse controls, in the place of the game's controller diagram (x 1100 to
     /// 1800, y 395 to 660 in its 1080p frame), in the game's label style.
     void DrawControlsCard(const Frame& f, float alpha) {
@@ -922,6 +1061,13 @@ private:
         }
     }
 
+    std::vector<::Core::GameUi::PcRowView> pc_rows;
+    Clock::time_point pc_rows_at{};
+    std::vector<Probe::Item> held_items;
+    int held_selected = -1;
+    Clock::time_point held_at{};
+    Clock::time_point zones_probe{};
+    std::array<int, static_cast<int>(Probe::Zone::Count)> zone_runs{};
     u64 native_menu = 0;
     u32 native_generation = 0;
     bool native_calibrated = false;

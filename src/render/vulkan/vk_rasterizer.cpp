@@ -2768,7 +2768,10 @@ void Rasterizer::OnFence() {
     // The game is about to learn the work before this is done, and may read what it wrote.
     page_manager.FlushDeferredProtects();
     texture_cache.ProcessDownloadImages();
+    const u64 start = __rdtsc();
     buffer_cache.PrefetchReadbacks();
+    fence_ticks += __rdtsc() - start;
+    ++fence_count;
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
@@ -5708,6 +5711,10 @@ void Rasterizer::LogStageBTime() {
         const auto dispatch = [&](u32 i) { return dispatch_ticks[i] * ms_per_tick / frames; };
         const auto [memo_hits, memo_misses] = buffer_cache.TakeWrittenMemoStats();
         const auto long_way = buffer_cache.TakeWrittenLongWay();
+        LOG_INFO(Render_Vulkan, "In-order tasks: {:.0f} fences a frame, {:.2f} ms a frame copying back ahead",
+                 fence_count / frames, fence_ticks * ms_per_tick / frames);
+        fence_ticks = 0;
+        fence_count = 0;
         LOG_INFO(Render_Vulkan,
                  "Dispatches ms a frame: lookup {:.2f}, bind {:.2f}, barriers {:.2f}, push {:.2f}, "
                  "record {:.2f}, reset {:.2f}; written buffers a frame: {:.0f} found ready, {:.0f} "

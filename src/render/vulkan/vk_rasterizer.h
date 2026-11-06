@@ -919,6 +919,8 @@ private:
     }
     u64 b_log_frame{};
     u64 b_log_tsc{};
+    u64 fence_ticks{};
+    u64 fence_count{};
     std::chrono::steady_clock::time_point b_log_time{};
     bool draw_was_repeat{};
     void LogStageBTime();

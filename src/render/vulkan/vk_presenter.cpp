@@ -897,7 +897,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         upscaler->SetOutputSize(frame->width, frame->height, render_width, render_height);
     }
     if (!menu_probed) {
-        RequestMenuProbe(instance, runtime, draw_scheduler, image, false);
+        // Blue first as well, whatever its format says: taken as RGBA, the gold selected row read
+        // as blue and went missing with DLSS off (11 rows of 12, 11-06).
+        RequestMenuProbe(instance, runtime, draw_scheduler, image, true);
     }
 
     // Continue with host-side passes that draw the displayed (scaled) frame.

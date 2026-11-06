@@ -26,6 +26,9 @@ bool ClickGoesBack();
 /// The skill tree shows: the mouse drives its cursor (captured, no pointer).
 bool CapturesMouse();
 
+/// A left or right arrow key changed the selected row's value, on the PC Settings page.
+void NoteValueKey(int step);
+
 /// sdl_window, left button in menu mode: true when handled here (a value stepped, or a click on
 /// a row not selected yet, which only selects it); the release of a press handled here is too.
 /// False: Cross, as before.

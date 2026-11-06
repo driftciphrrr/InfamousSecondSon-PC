@@ -744,8 +744,6 @@ public:
         DrawHover(*layout, f, hovered, over_value);
         if (::Core::GameUi::PcPageShown()) {
             DrawPcValues(*layout, f);
-        } else {
-            game_drew_value.clear();
         }
         if (list_page) {
             DrawHints(f);
@@ -1107,8 +1105,8 @@ private:
         GameStyle::KeyChip(list, font, size, {x, y}, "WHEEL", "Scroll", s);
     }
 
-    /// The game's rows start with no value drawn, and draw it once it is changed: until then they
-    /// get ours in the same place, as the game right-aligns them.
+    /// What each row is set to, where the game right-aligns its values. Its own rows are blank
+    /// (the value texts are): this is the only value text on the page.
     void DrawPcValues(const Probe::Layout& layout, const Frame& f) {
         const auto now = Clock::now();
         if (pc_values.empty() || now - pc_values_at > std::chrono::milliseconds{100}) {
@@ -1123,14 +1121,6 @@ private:
         const float size = 28.0f * f.scale;
         for (int i = 0; i < static_cast<int>(pc_values.size()); ++i) {
             const auto& item = layout.items[i];
-            // Once the game drew a row's value it keeps it: one over the other was unreadable.
-            game_drew_value.resize(pc_values.size());
-            if (item.has_value) {
-                game_drew_value[i] = true;
-            }
-            if (game_drew_value[i]) {
-                continue;
-            }
             const char* text = pc_values[i].c_str();
             const ImVec2 k = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
             const ImVec2 at = f(981.0f, (item.top + item.bottom) * 0.5f);
@@ -1215,7 +1205,6 @@ private:
     bool rest_pending = false;
     Clock::time_point rest_from{};
     std::vector<std::string> pc_values;
-    std::vector<bool> game_drew_value;
     Clock::time_point pc_values_at{};
     int card_probes = 0;
     int card_brackets = 0;
@@ -1394,6 +1383,12 @@ void SyncPause() {
         SDL_Event event{};
         event.type = SDL_EVENT_MENU_MODE_ON;
         SDL_PushEvent(&event);
+    }
+}
+
+void NoteValueKey(int step) {
+    if (::Core::GameUi::PcPageShown()) {
+        ::Core::GameUi::PcStepAsked(g_selected_row.load(), step);
     }
 }
 

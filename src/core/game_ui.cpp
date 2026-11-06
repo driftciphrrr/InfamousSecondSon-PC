@@ -691,7 +691,9 @@ std::vector<u8> MakePcRows(const u8* builder) {
         AddText(label, row.label);
         for (size_t v = 0; v < row.names.size(); ++v) {
             const u64 id = NameHash("u_pc_" + row.key + "=" + std::to_string(v));
-            AddText(id, row.names[v]);
+            // Blank: the game's row keeps the text it first asked for, so it showed DLAA with
+            // Balanced set (11-06). The menu mouse draws what each row is set to.
+            AddText(id, " ");
             pc.value_hashes.push_back(id);
             g_value_of[id] = {g_pc_rows.size(), static_cast<int>(v)};
         }
@@ -748,7 +750,7 @@ void HandleValueTexts() {
                     return true;
                 }
                 if (step.due == 0) {
-                    step.due = g_menu_updates + 20;
+                    step.due = g_menu_updates + 8;
                     return false;
                 }
                 if (g_pc_rows[step.row].current != step.from) {
@@ -1344,10 +1346,22 @@ std::optional<int> OptionsSelection() {
         return fail("no script variables yet", 0);
     }
     const auto* env = reinterpret_cast<const u8*>(g_hooks->module_env);
-    const s32 selected = Read<s32>(env, FrameVars + SelectedSlot);
-    if (Read<u64>(env, FrameVars + ItemsSlot) == 0) {
-        return fail("no lines in the variables at", g_hooks->module_env);
+    // The frame's variables: in it, or behind a pointer at that place (read 0 in it on 11-06).
+    const u8* vars = env + FrameVars;
+    constexpr u64 LowestPointer = 0x100000000ull;
+    if (Read<u64>(vars, ItemsSlot) < LowestPointer) {
+        vars = Read<const u8*>(env, FrameVars);
+        MEMORY_BASIC_INFORMATION info{};
+        if (reinterpret_cast<u64>(vars) < LowestPointer ||
+            VirtualQuery(vars, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT ||
+            (info.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READWRITE)) == 0) {
+            return fail("no script variables behind", reinterpret_cast<u64>(vars));
+        }
+        if (Read<u64>(vars, ItemsSlot) < LowestPointer) {
+            return fail("no lines in the variables at", reinterpret_cast<u64>(vars));
+        }
     }
+    const s32 selected = Read<s32>(vars, SelectedSlot);
     if (selected < 0 || selected > 255) {
         return fail("selected line out of range", static_cast<u32>(selected));
     }

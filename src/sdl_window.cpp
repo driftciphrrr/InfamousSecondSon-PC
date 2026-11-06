@@ -536,6 +536,9 @@ void WindowSDL::WaitEvent() {
                                               Common::Perf::FrameNumber());
                 }
                 ImGui::GameMenuMouse::CancelFollow();
+                if (!event.key.repeat && (button == Button::Left || button == Button::Right)) {
+                    ImGui::GameMenuMouse::NoteValueKey(button == Button::Right ? 1 : -1);
+                }
                 if (!event.key.repeat && held == menu_keys.end()) {
                     menu_keys.emplace(event.key.key, button);
                     ImGui::GameMenuMouse::Hold(static_cast<u32>(button), true);

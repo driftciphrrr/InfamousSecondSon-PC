@@ -3313,8 +3313,11 @@ void Rasterizer::BindBuffer(const Shader::Info& stage, const Shader::BufferResou
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
                     RepeatSpan(BufInvalidate, invalidate_start);
                 }
-                if (used_size != 0) {
+                // Unordered dispatches leave the barrier out whatever a look would find.
+                if (used_size != 0 &&
+                    !(unordered_dispatch && runtime.OnlyGuestDispatchesSinceBarrier())) {
                     needs_barrier |= NeedsBufferBarrier(runtime.IsBufferAccessed(
+                        buffer, used_offset, used_size, desc.is_written));|= NeedsBufferBarrier(runtime.IsBufferAccessed(
                         buffer, used_offset, used_size, desc.is_written));
                 }
             }
@@ -5705,12 +5708,14 @@ void Rasterizer::LogStageBTime() {
                  part(5), count(5), part(6), count(6));
         const auto dispatch = [&](u32 i) { return dispatch_ticks[i] * ms_per_tick / frames; };
         const auto [memo_hits, memo_misses] = buffer_cache.TakeWrittenMemoStats();
+        const auto long_way = buffer_cache.TakeWrittenLongWay();
         LOG_INFO(Render_Vulkan,
                  "Dispatches ms a frame: lookup {:.2f}, bind {:.2f}, barriers {:.2f}, push {:.2f}, "
                  "record {:.2f}, reset {:.2f}; written buffers a frame: {:.0f} found ready, {:.0f} "
-                 "the long way",
+                 "the long way ({:.0f} not resident, {:.0f} CPU modified, {:.0f} not all marked)",
                  dispatch(0), dispatch(1), dispatch(2), dispatch(3), dispatch(4), dispatch(5),
-                 memo_hits / frames, memo_misses / frames);
+                 memo_hits / frames, memo_misses / frames, long_way[0] / frames,
+                 long_way[1] / frames, long_way[2] / frames);
     }
     dispatch_ticks = {};
     b_ticks = {};

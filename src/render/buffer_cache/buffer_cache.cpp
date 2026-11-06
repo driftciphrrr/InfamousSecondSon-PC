@@ -1153,7 +1153,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             // still needs nothing if all of it is still marked: only a copy back over it must
             // learn of the write, as the long way tells it.
             bool ready = memo->gpu_generation == memo_gpu_generation;
-            if (!ready && !is_texel_buffer && AB_TEST_ON("written_memo_ranges") &&
+            if (!ready && AB_TEST_ON("written_memo_ranges") &&
                 IsFullyMarked(device_addr, size, memo_gpu_generation)) {
                 MarkReadbacksStale(device_addr, size);
                 memo->gpu_generation = memo_gpu_generation;
@@ -1172,14 +1172,19 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         // Not the same binding, as with the particle updates' moving ranges: 1150-1420 a frame went
         // the long way in the 11-06 log, ~1 ms of the dispatches' 1.6 ms binding. The long way does
         // nothing for one that's resident, not CPU modified and already all marked, so that's all
-        // that is asked of it: no upload walk and no marking. INFAMOUS_AB=written_ranges_fast.
-        if (!is_texel_buffer && AB_TEST_ON("written_ranges_fast")) {
+        // that is asked of it: no upload walk and no marking. Written texel buffers too: only reads of
+        // them copy images in. INFAMOUS_AB=written_ranges_fast.
+        if (AB_TEST_ON("written_ranges_fast")) {
             const u64 first_page = first_block >> blocks_per_arena_page_shift;
             const u64 last_page = last_block >> blocks_per_arena_page_shift;
             const Buffer* const known = address_space[first_page];
-            if (known && known == address_space[last_page] && IsResident(first_block, last_block) &&
-                !memory_tracker->IsRegionCpuModified(device_addr, size) &&
-                IsFullyMarked(device_addr, size, memo_gpu_generation)) {
+            const bool here = known && known == address_space[last_page] &&
+                              IsResident(first_block, last_block);
+            const bool cpu = here && memory_tracker->IsRegionCpuModified(device_addr, size);
+            const bool marked = here && !cpu && IsFullyMarked(device_addr, size, memo_gpu_generation);
+            ++written_long_way[!here ? 0 : cpu ? 1 : 2];
+            if (marked) {
+                --written_long_way[2];
                 MarkReadbacksStale(device_addr, size);
                 --written_memo_misses;
                 ++written_memo_hits;
@@ -1189,7 +1194,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 }
                 *memo = {.addr = device_addr,
                          .size = size,
-                         .texel = false,
+                         .texel = is_texel_buffer,
                          .arena = known,
                          .gpu_generation = memo_gpu_generation};
                 return {known, known->Offset(device_addr)};

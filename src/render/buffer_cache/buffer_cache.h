@@ -149,6 +149,10 @@ public:
         std::array<u64, 128> copy_pages{};
     };
 
+    [[nodiscard]] std::array<u64, 3> TakeWrittenLongWay() {
+        return std::exchange(written_long_way, {});
+    }
+
     /// Written bindings found ready by the memo and not, since the last call.
     [[nodiscard]] std::pair<u64, u64> TakeWrittenMemoStats() {
         return {std::exchange(written_memo_hits, 0), std::exchange(written_memo_misses, 0)};
@@ -422,6 +426,8 @@ private:
     std::array<WrittenMemo, 512> written_memo{};
     u64 written_memo_hits{};
     u64 written_memo_misses{};
+    /// Why the rest went the long way: not resident, CPU modified, not all marked.
+    std::array<u64, 3> written_long_way{};
 
     /// Buffers shaders bound for writing lately, and the game thread faults that read back
     /// memory inside them, for the readback summary: a binding marks all of its memory GPU

@@ -570,11 +570,11 @@ struct SignalImpl : public PageManager::Impl {
         }
         // A heap block written again within two frames is a part the game fills every frame: its
         // neighbours open with it, for fewer faults and fewer page protects a frame.
-        // INFAMOUS_HEAP_BLOCK_GROW=0 off.
+        // Opt-in, INFAMOUS_HEAP_BLOCK_GROW=1: faults halved (163 to 85 a frame) but in-order upload stops went from 0 to 6 a frame, parts' uploads from 409 to 660 and more frames took over 25 ms (11-06 log), and the draw thread is the limit.
         static constexpr u64 GrownBlock = 256_KB;
         static const bool grow = [] {
             const char* env = std::getenv("INFAMOUS_HEAP_BLOCK_GROW");
-            return !(env && env[0] == '0');
+            return env && env[0] == '1';
         }();
         static std::array<std::atomic<u32>, 4096> faulted_in{};
         const u32 frame = static_cast<u32>(Common::Perf::FrameNumber());

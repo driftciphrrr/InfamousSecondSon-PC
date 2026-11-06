@@ -525,11 +525,11 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         if (value == "auto") {
             value = std::thread::hardware_concurrency() <= 8 ? "1" : "3";
         }
-        if (value == "1" || value == "2" || value == "3") {
+        if (value == "1" || value == "2" || value == "3" || value == "4" || value == "5") {
             _putenv_s("INFAMOUS_DRAW_WORKERS", value.c_str());
         } else if (value != "0") {
             LOG_WARNING(Config,
-                        "settings.ini: draw_workers = {} isn't valid (auto or 0 to 3), left 0",
+                        "settings.ini: draw_workers = {} isn't valid (auto or 0 to 5), left 0",
                         value);
         }
     }

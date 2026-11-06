@@ -71,6 +71,21 @@ struct Rasterizer::DrawWorker {
     /// the recording thread replayed it, and stage B waited for that when each run started.
     std::array<std::array<CommandSegment, MaxPieces>, 2> piece_sets;
     u32 piece_set{};
+    /// Pieces each set holds from its last use: only those need resetting.
+    std::array<u32, 2> piece_set_used{};
+    /// Registers before the part, passed along the parts: this part goes through only the packets
+    /// of the part before it and takes the earlier changes from that part (else the last of N
+    /// parts goes through (N-1)/N of the run before its first draw). Valid once chain_done is the
+    /// run's number.
+    bool chain_on{};
+    bool chain_publish{};
+    u32 chain_from{};
+    u64 chain_run{};
+    const DrawWorker* chain_prev{};
+    std::vector<u32> chain_regs;
+    std::vector<u32> chain_changed;
+    std::array<u64, AmdGpu::RegDirty::NumMaskWords> chain_touched{};
+    alignas(64) std::atomic<u64> chain_done{};
     CommandSegment* pieces = piece_sets[0].data();
     u32 num_pieces{};
     /// The packet index each piece but the last ended at, left to stage B, and why.
@@ -1796,13 +1811,16 @@ struct PackedBlock {
 
 /// Applies a packet's register blocks to a copy of the registers.
 inline void ApplyPackedBlocks(const u8* in, u32 num_blocks, u32* reg_words,
-                              u64* touched = nullptr) {
+                              u64* touched = nullptr, u32* changed_words = nullptr) {
     for (u32 i = 0; i < num_blocks; ++i) {
         PackedBlock header;
         std::memcpy(&header, in, sizeof(header));
         in += sizeof(header);
         if (touched) {
             touched[header.block / 64] |= u64{1} << (header.block % 64);
+        }
+        if (changed_words) {
+            changed_words[header.block] |= header.changed;
         }
         u32* dst = reg_words + header.block * AmdGpu::RegDirty::BlockWords;
         for (u32 bits = header.changed; bits != 0; bits &= bits - 1) {
@@ -4907,12 +4925,27 @@ std::thread::id Rasterizer::GetGpuCommandProcessorThread() {
 namespace {
 
 /// Runs shorter than this are made by stage B alone: splitting them costs more than it saves.
-constexpr u32 MinStretchDraws = 48;
+/// INFAMOUS_MIN_RUN, 48 as before.
+const u32 MinStretchDraws = [] {
+    const char* env = std::getenv("INFAMOUS_MIN_RUN");
+    const u32 draws = env ? static_cast<u32>(std::atoi(env)) : 24;
+    return std::max(draws, 16u);
+}();
 /// The least draws a part gets.
-constexpr u32 MinPartDraws = 16;
+const u32 MinPartDraws = MinStretchDraws / 2;
 constexpr u32 MaxStretchDraws = 4096;
-/// Each part's share of the stream buffer, for the memory its draws copy.
+/// Each part's share of the stream buffer, for the memory its draws copy: by its draws, as short
+/// runs would otherwise wrap the ring many times more often.
 constexpr u64 WorkerStreamBytes = 1ULL << 20;
+constexpr u64 WorkerStreamUnit = 256ULL << 10;
+/// Pauses a worker spins between runs before sleeping: long enough for the next run on PCs with
+/// threads to spare (waking took a good part of the short runs), short on the rest.
+const u32 WorkerSpins = [] {
+    const char* env = std::getenv("INFAMOUS_WORKER_SPINS");
+    return env ? static_cast<u32>(std::atoi(env))
+               : std::thread::hardware_concurrency() >= 12 ? 32768u
+                                                           : 4096u;
+}();
 
 /// Why a worker left a draw to stage B.
 enum WorkerStop : u32 {
@@ -4980,6 +5013,8 @@ void Rasterizer::StartDrawWorkers(u32 count) {
             .db_extent = &worker->db_extent,
         };
         worker->set_writes.reserve(Shader::NUM_BUFFERS + Shader::NUM_IMAGES * 2);
+        worker->chain_regs.resize(AmdGpu::Regs::NumRegs);
+        worker->chain_changed.resize(AmdGpu::RegDirty::NumBlocks);
         return worker;
     };
     own_worker = make(0);
@@ -5005,7 +5040,7 @@ void Rasterizer::DrawWorkerLoop(DrawWorker& w, std::stop_token token) {
         u32 job = w.job.load(std::memory_order_acquire);
         // Runs come a few times a frame: spin briefly, then sleep.
         for (u32 spins = 0; job == seen && !token.stop_requested(); ++spins) {
-            if (spins < 4096) {
+            if (spins < WorkerSpins) {
                 _mm_pause();
             } else {
                 w.job.wait(seen, std::memory_order_acquire);
@@ -5024,7 +5059,7 @@ void Rasterizer::DrawWorkerLoop(DrawWorker& w, std::stop_token token) {
 
 void Rasterizer::ApplyPacketState(const u8* data, AmdGpu::Regs& regs,
                                   std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS>& cb,
-                                  AmdGpu::CbDbExtent& db, u64* touched) {
+                                  AmdGpu::CbDbExtent& db, u64* touched, u32* changed_words) {
     PipePacket packet;
     std::memcpy(&packet, data, sizeof(packet));
     const u8* state = data + sizeof(packet);
@@ -5042,7 +5077,8 @@ void Rasterizer::ApplyPacketState(const u8* data, AmdGpu::Regs& regs,
     } else {
         return;
     }
-    ApplyPackedBlocks(state + state_bytes, packet.num_blocks, regs.reg_array.data(), touched);
+    ApplyPackedBlocks(state + state_bytes, packet.num_blocks, regs.reg_array.data(), touched,
+                      changed_words);
 }
 
 /// Ends the worker's current piece in `accesses` and `images`: its entries are sorted and made
@@ -5111,8 +5147,59 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
         w.run_touched = {};
     }
     u64* const run_touched = w.ends_run ? w.run_touched.data() : nullptr;
-    for (u32 i = 0; i < w.begin; ++i) {
-        ApplyPacketState(stretch_packets[i], *w.regs, w.cb_extent, w.db_extent, run_touched);
+    if (!w.chain_on) {
+        for (u32 i = 0; i < w.begin; ++i) {
+            ApplyPacketState(stretch_packets[i], *w.regs, w.cb_extent, w.db_extent, run_touched);
+        }
+    } else if (w.begin != 0) {
+        const auto for_blocks = [](const auto& mask, auto&& func) {
+            for (u32 word = 0; word < mask.size(); ++word) {
+                for (u64 bits = mask[word]; bits != 0; bits &= bits - 1) {
+                    func(word * 64 + static_cast<u32>(std::countr_zero(bits)));
+                }
+            }
+        };
+        constexpr u32 BlockWords = AmdGpu::RegDirty::BlockWords;
+        u32* const regs = w.regs->reg_array.data();
+        for_blocks(w.chain_touched, [&](u32 block) { w.chain_changed[block] = 0; });
+        w.chain_touched = {};
+        // Later packets win: the part before's changes only fill the words these leave.
+        for (u32 i = w.chain_from; i < w.begin; ++i) {
+            ApplyPacketState(stretch_packets[i], *w.regs, w.cb_extent, w.db_extent,
+                             w.chain_touched.data(), w.chain_changed.data());
+        }
+        if (const DrawWorker* prev = w.chain_prev) {
+            for (u32 spins = 0; prev->chain_done.load(std::memory_order_acquire) != w.chain_run;
+                 ++spins) {
+                if (spins < 4096) {
+                    _mm_pause();
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+            for_blocks(prev->chain_touched, [&](u32 block) {
+                const u32 fill = prev->chain_changed[block] & ~w.chain_changed[block];
+                const u32 at = block * BlockWords;
+                for (u32 bits = fill; bits != 0; bits &= bits - 1) {
+                    const u32 word = at + static_cast<u32>(std::countr_zero(bits));
+                    regs[word] = prev->chain_regs[word];
+                }
+                w.chain_changed[block] |= fill;
+                w.chain_touched[block / 64] |= u64{1} << (block % 64);
+            });
+        }
+        if (w.chain_publish) {
+            for_blocks(w.chain_touched, [&](u32 block) {
+                std::memcpy(w.chain_regs.data() + block * BlockWords, regs + block * BlockWords,
+                            BlockWords * sizeof(u32));
+            });
+            w.chain_done.store(w.chain_run, std::memory_order_release);
+        }
+        if (run_touched) {
+            for (u32 word = 0; word < w.chain_touched.size(); ++word) {
+                run_touched[word] |= w.chain_touched[word];
+            }
+        }
     }
     w.dynamic_state = {};
     w.dynamic_state.Invalidate();
@@ -5234,9 +5321,13 @@ bool Rasterizer::RunRepeatStretch() {
         return false;
     }
     auto& stream_buffer = buffer_cache.GetStreamBuffer();
-    // Aligned for both kinds of binding made from it; the shares are at MB offsets from here.
+    // 2 KB a draw, in 256 KB units.
+    const u64 stream_share = std::clamp<u64>(
+        Common::AlignUp(u64{count} / parts * 2048, WorkerStreamUnit), WorkerStreamUnit,
+        WorkerStreamBytes);
+    // Aligned for both kinds of binding made from it; the shares are at 256 KB offsets from here.
     const auto [stream_data, stream_offset] = stream_buffer.Map(
-        parts * WorkerStreamBytes,
+        parts * stream_share,
         std::max<u64>(instance.UniformMinAlignment(), instance.StorageMinAlignment()));
     if (!stream_data) {
         return false;
@@ -5275,31 +5366,39 @@ bool Rasterizer::RunRepeatStretch() {
     const auto part_worker = [&](u32 part) -> DrawWorker& {
         return part == 0 ? *own_worker : *draw_workers[part - 1];
     };
+    const bool chain_on = AB_TEST_ON("prefix_chain");
+    ++chain_run;
     for (u32 part = 0; part < parts; ++part) {
         DrawWorker& w = part_worker(part);
         // Its set must have been recorded before it is filled again: the one the last run didn't
         // use mostly has been by now.
+        w.piece_set_used[w.piece_set] = w.num_pieces;
         if (AB_TEST_ON("piece_sets")) {
             w.piece_set ^= 1;
             w.pieces = w.piece_sets[w.piece_set].data();
         }
-        for (u32 k = 0; k < DrawWorker::MaxPieces; ++k) {
+        for (u32 k = 0; k < w.piece_set_used[w.piece_set]; ++k) {
             w.pieces[k].Reset();
         }
+        w.pieces[0].Reset();
         w.pieces[0].Arm();
-        // Stage B's own part is weighted (own_part_quarters / 4 of a worker's): it starts at
-        // once while the workers wake, and it waited for them otherwise.
+        // Stage B's own part is weighted (own_part_share / 16 of a worker's).
         const auto split = [&](u32 p) {
-            const u64 total = own_part_quarters + 4ull * (parts - 1);
-            const u64 at = p == 0 ? 0 : own_part_quarters + 4ull * (p - 1);
+            const u64 total = own_part_share + 16ull * (parts - 1);
+            const u64 at = p == 0 ? 0 : own_part_share + 16ull * (p - 1);
             return static_cast<u32>(u64{count} * at / total);
         };
         w.begin = split(part);
         w.end = part + 1 == parts ? count : split(part + 1);
+        w.chain_on = chain_on;
+        w.chain_run = chain_run;
+        w.chain_from = part >= 2 ? split(part - 1) : 0;
+        w.chain_prev = part >= 2 ? &part_worker(part - 1) : nullptr;
+        w.chain_publish = part >= 1 && part + 1 < parts;
         w.stream = {
-            .data = stream_data + part * WorkerStreamBytes,
-            .base_offset = stream_offset + part * WorkerStreamBytes,
-            .size = WorkerStreamBytes,
+            .data = stream_data + part * stream_share,
+            .base_offset = stream_offset + part * stream_share,
+            .size = stream_share,
             .used = 0,
         };
     }
@@ -5310,6 +5409,8 @@ bool Rasterizer::RunRepeatStretch() {
         w.job.notify_one();
     }
     lap(worker_stats.ns_setup);
+    const u64 own_before = worker_stats.ns_own;
+    const u64 join_before = worker_stats.ns_join;
     RunWorkerPart(*own_worker);
     lap(worker_stats.ns_own);
     for (u32 part = 1; part < parts; ++part) {
@@ -5324,6 +5425,17 @@ bool Rasterizer::RunRepeatStretch() {
         }
     }
     lap(worker_stats.ns_join);
+    // Stage B takes more when it waited for the workers, less when they waited for it. A step a
+    // run: runs differ, it should only follow what lasts.
+    if (own_part_quarters == 0 && count >= 128) {
+        const u64 own_ns = worker_stats.ns_own - own_before;
+        const u64 join_ns = worker_stats.ns_join - join_before;
+        if (join_ns * 8 > own_ns) {
+            own_part_share = std::min(own_part_share + 1, 40u);
+        } else if (join_ns * 32 < own_ns) {
+            own_part_share = std::max(own_part_share - 1, 8u);
+        }
+    }
     stream_buffer.Commit();
 
     // In order: each part's draws are recorded, and where a part stopped, stage B makes the rest
@@ -5641,8 +5753,10 @@ void Rasterizer::LogDrawWorkers() {
              static_cast<double>(s.broken_by_pass) / frames,
              static_cast<double>(s.broken_by_memory) / frames,
              static_cast<double>(s.broken_by_images) / frames, reasons.empty() ? "-" : reasons);
-    LOG_INFO(Render_Vulkan, "Draw workers: {:.1f} render passes a frame begun again for a run",
-             static_cast<double>(s.passes_resumed) / frames);
+    LOG_INFO(Render_Vulkan,
+             "Draw workers: {:.1f} render passes a frame begun again for a run; stage B's part "
+             "{}/16 of a worker's",
+             static_cast<double>(s.passes_resumed) / frames, own_part_share);
     std::string lost;
     for (u32 i = 0; i < NumWorkerStops; ++i) {
         if (s.lost_by[i] != 0 || s.pass_by[i] != 0 || s.memory_by[i] != 0) {

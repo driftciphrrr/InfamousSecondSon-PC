@@ -715,8 +715,8 @@ std::vector<Page> MakePages(int refresh) {
               "With the draw thread and lookup ahead: more threads share runs of similar draws "
               "(Auto: 1 on 4-core processors, 3 on more).",
               Kind::Choice,
-              {"auto", "0", "1", "2", "3"},
-              {"Auto", "Off", "1", "2", "3"},
+              {"auto", "0", "1", "2", "3", "4", "5"},
+              {"Auto", "Off", "1", "2", "3", "4", "5"},
               "auto"},
              {"Advanced", "early_idle", "Overlap frames",
               "With the draw thread: starts the next frame while this one is still recorded.",

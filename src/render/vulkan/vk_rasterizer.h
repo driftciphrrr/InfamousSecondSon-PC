@@ -869,11 +869,16 @@ private:
     }();
     /// Stage B's own part of a run, in quarters of a worker's (INFAMOUS_OWN_PART_QUARTERS, 4 =
     /// even split).
+    /// Set: the share stays there. Otherwise it follows how long stage B waits at each join.
     const u32 own_part_quarters = [] {
         const char* env = std::getenv("INFAMOUS_OWN_PART_QUARTERS");
-        const u32 quarters = env ? static_cast<u32>(std::atoi(env)) : 5;
-        return quarters == 0 ? 4u : std::min(quarters, 16u);
+        const u32 quarters = env ? static_cast<u32>(std::atoi(env)) : 0;
+        return std::min(quarters, 16u);
     }();
+    /// Stage B's own part now, in 16ths of a worker's.
+    u32 own_part_share = own_part_quarters ? own_part_quarters * 4 : 20;
+    /// Numbers runs, for the parts passing register state along (DrawWorker::chain_done).
+    u64 chain_run{};
     /// The open render pass when the run began, without its clears (RunRepeatStretch).
     RenderState stretch_state{};
     struct StretchBase {
@@ -978,7 +983,8 @@ private:
     /// Applies a packet's register blocks and render target extents to a register copy.
     static void ApplyPacketState(const u8* data, AmdGpu::Regs& regs,
                                  std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS>& cb,
-                                 AmdGpu::CbDbExtent& db, u64* touched = nullptr);
+                                 AmdGpu::CbDbExtent& db, u64* touched = nullptr,
+                                 u32* changed_words = nullptr);
     void LogDrawWorkers();
 
     /// Declared last: its thread is stopped before the state above goes.

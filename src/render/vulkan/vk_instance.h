@@ -532,6 +532,9 @@ private:
     vk::PhysicalDeviceShaderClockFeaturesKHR shader_clock_features;
     vk::DriverIdKHR driver_id;
     vk::UniqueDebugUtilsMessengerEXT debug_callback{};
+    /// VK_EXT_device_address_binding_report: every GPU address range given to or taken from an
+    /// object, kept for a device-lost report (DescribeBoundAddress).
+    vk::UniqueDebugUtilsMessengerEXT address_binding_callback{};
     std::string vendor_name;
     VmaAllocator allocator{};
     vk::Queue present_queue;
@@ -570,6 +573,7 @@ private:
     u32 multi_draw_max{};
     bool gpu_checkpoints{};
     bool device_fault{};
+    bool address_binding_report{};
     bool supports_memory_budget{};
     bool supports_block_texel_view{};
     u64 total_memory_budget{};

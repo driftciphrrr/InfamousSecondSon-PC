@@ -22,8 +22,73 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <mutex>
 
 namespace Render::Vk {
+
+namespace {
+/// GPU address ranges bound to and freed from objects (VK_EXT_device_address_binding_report).
+struct AddressBinding {
+    u64 base;
+    u64 size;
+    u64 handle;
+    u32 object_type;
+    bool bound;
+    std::chrono::steady_clock::time_point when;
+};
+std::mutex g_binding_mutex;
+std::array<AddressBinding, 32768> g_bindings{};
+size_t g_binding_next = 0;
+
+VKAPI_ATTR VkBool32 VKAPI_CALL AddressBindingCallback(vk::DebugUtilsMessageSeverityFlagBitsEXT,
+                                                      vk::DebugUtilsMessageTypeFlagsEXT,
+                                                      const vk::DebugUtilsMessengerCallbackDataEXT* hpp_data,
+                                                      void*) {
+    const auto* data = reinterpret_cast<const VkDebugUtilsMessengerCallbackDataEXT*>(hpp_data);
+    for (auto* next = static_cast<const VkBaseInStructure*>(data->pNext); next;
+         next = next->pNext) {
+        if (next->sType != VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT) {
+            continue;
+        }
+        const auto* binding = reinterpret_cast<const VkDeviceAddressBindingCallbackDataEXT*>(next);
+        const bool has_object = data->objectCount > 0 && data->pObjects;
+        std::scoped_lock lock{g_binding_mutex};
+        g_bindings[g_binding_next] = {
+            binding->baseAddress,
+            binding->size,
+            has_object ? data->pObjects[0].objectHandle : 0,
+            has_object ? static_cast<u32>(data->pObjects[0].objectType) : 0,
+            binding->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT,
+            std::chrono::steady_clock::now()};
+        g_binding_next = (g_binding_next + 1) % g_bindings.size();
+    }
+    return VK_FALSE;
+}
+
+/// The last few events whose range holds `address`, newest first.
+std::string DescribeBoundAddress(u64 address) {
+    std::scoped_lock lock{g_binding_mutex};
+    const auto now = std::chrono::steady_clock::now();
+    std::string text;
+    u32 found = 0;
+    for (size_t i = 0; i < g_bindings.size() && found < 3; ++i) {
+        const auto& b =
+            g_bindings[(g_binding_next + g_bindings.size() - 1 - i) % g_bindings.size()];
+        if (b.size == 0 || address < b.base || address >= b.base + b.size) {
+            continue;
+        }
+        ++found;
+        text += fmt::format("; {} {} {:#x} at {:#x}+{:#x} {} ms ago",
+                            b.bound ? "BOUND to" : "FREED from",
+                            vk::to_string(static_cast<vk::ObjectType>(b.object_type)), b.handle,
+                            b.base, b.size,
+                            std::chrono::duration_cast<std::chrono::milliseconds>(now - b.when)
+                                .count());
+    }
+    return found ? text : std::string{"; no object bound there in the last 32768 events"};
+}
+} // Anonymous namespace
 
 /// Diagnostic (INFAMOUS_DIAG_NO_ROBUST_BUFFERS=1): buffer reads and writes out of bounds are not
 /// made safe, to measure what the checks cost the GPU. Out of bounds access may lose the device.
@@ -191,9 +256,12 @@ void ReportDeviceLost() {
                              addresses[i].reportedAddress, addresses[i].addressPrecision,
                              vk::to_string(static_cast<vk::DeviceFaultAddressTypeEXT>(
                                  addresses[i].addressType)),
-                             fault_address_describer
-                                 ? fault_address_describer(addresses[i].reportedAddress)
-                                 : std::string{"?"});
+                             (fault_address_describer
+                                  ? fault_address_describer(addresses[i].reportedAddress)
+                                  : std::string{"?"}) +
+                                 (instance.address_binding_report
+                                      ? DescribeBoundAddress(addresses[i].reportedAddress)
+                                      : std::string{}));
             }
             for (u32 i = 0; i < counts.vendorInfoCount; ++i) {
                 LOG_CRITICAL(Render_Vulkan, "Device fault: {} (code {:#x}, data {:#x})",
@@ -288,6 +356,18 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
       physical_devices{EnumeratePhysicalDevices(instance)} {
     if (enable_validation) {
         debug_callback = CreateDebugCallback(*instance);
+    }
+    // Address binding reports (enabled with the device if supported) come through a messenger
+    // of their own; the instance always has debug utils.
+    if (auto [result, messenger] = instance->createDebugUtilsMessengerEXTUnique(
+            vk::DebugUtilsMessengerCreateInfoEXT{
+                .messageSeverity = vk::DebugUtilsMessageSeverityFlagBitsEXT::eInfo |
+                                   vk::DebugUtilsMessageSeverityFlagBitsEXT::eVerbose,
+                .messageType = vk::DebugUtilsMessageTypeFlagBitsEXT::eDeviceAddressBinding,
+                .pfnUserCallback = AddressBindingCallback,
+            });
+        result == vk::Result::eSuccess) {
+        address_binding_callback = std::move(messenger);
     }
     const std::size_t num_physical_devices = static_cast<u16>(physical_devices.size());
     ASSERT_MSG(num_physical_devices > 0, "No physical devices found");
@@ -578,6 +658,18 @@ bool Instance::CreateDevice() {
         device_fault = fault_chain.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault &&
                        add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
     }
+    // Which object a faulting GPU address belonged to, alive or freed. Only reported events,
+    // a few hundred a second while textures come and go.
+    if (std::ranges::find(available_extensions, VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME) !=
+        available_extensions.end()) {
+        const auto report_chain =
+            physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                         vk::PhysicalDeviceAddressBindingReportFeaturesEXT>();
+        address_binding_report =
+            report_chain.get<vk::PhysicalDeviceAddressBindingReportFeaturesEXT>()
+                .reportAddressBinding &&
+            add_extension(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
+    }
     const bool calibrated_timestamps =
         TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
 
@@ -837,6 +929,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceFaultFeaturesEXT{
             .deviceFault = true,
         },
+        vk::PhysicalDeviceAddressBindingReportFeaturesEXT{
+            .reportAddressBinding = true,
+        },
         vk::PhysicalDeviceMultiDrawFeaturesEXT{
             .multiDraw = true,
         },
@@ -896,6 +991,9 @@ bool Instance::CreateDevice() {
     }
     if (!device_fault) {
         device_chain.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
+    }
+    if (!address_binding_report) {
+        device_chain.unlink<vk::PhysicalDeviceAddressBindingReportFeaturesEXT>();
     }
 
     // VK_NVX_binary_import (DLSS) needs free address space below 1 TB, held out of the game's

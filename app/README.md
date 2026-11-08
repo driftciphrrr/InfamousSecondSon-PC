@@ -33,8 +33,11 @@ with `eboot.bin` and `sce_sys`) and remembers it. It accepts CUSA00004 and CUSA0
 resolve a CUSA folder or its parent automatically. The `--game` option accepts either that folder
 or its `eboot.bin`.
 
-Everything the app keeps is in `%APPDATA%\InfamousSecondSon`: saves, the shader caches, the log
-(`log\InfamousSecondSon.log`) and `settings.ini`.
+Everything the app keeps is in `%LOCALAPPDATA%\InfamousSecondSon`: `settings.ini` and
+`input_config` at the top, `saves`, `logs` (`logs\InfamousSecondSon.log`), `cache` and
+`screenshots`, and the console's internal files under `system`. On the first start after the move
+from `%APPDATA%\InfamousSecondSon`, settings, controls and this game's saves are copied over; the
+old folder is left as it was.
 
 ## Settings
 

@@ -44,7 +44,7 @@ Upscaler::Upscaler(const Instance& instance_)
         .minLod = 0.0f,
         .maxLod = 0.0f,
     }));
-    const std::array<vk::DescriptorSetLayoutBinding, 5> bindings{{
+    const std::array<vk::DescriptorSetLayoutBinding, 6> bindings{{
         {.binding = 0,
          .descriptorType = vk::DescriptorType::eSampledImage,
          .descriptorCount = 1,
@@ -66,6 +66,10 @@ Upscaler::Upscaler(const Instance& instance_)
          .descriptorType = vk::DescriptorType::eSampledImage,
          .descriptorCount = 1,
          .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        {.binding = 5,
+         .descriptorType = vk::DescriptorType::eSampledImage,
+         .descriptorCount = 1,
+         .stageFlags = vk::ShaderStageFlagBits::eCompute},
     }};
     set_layout = Check<"create dlss composite set layout">(device.createDescriptorSetLayoutUnique({
         .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
@@ -77,7 +81,7 @@ Upscaler::Upscaler(const Instance& instance_)
     const vk::PushConstantRange push_range{
         .stageFlags = vk::ShaderStageFlagBits::eCompute,
         .offset = 0,
-        .size = 2 * sizeof(u32),
+        .size = 3 * sizeof(u32),
     };
     pipeline_layout = Check<"create dlss composite layout">(device.createPipelineLayoutUnique({
         .setLayoutCount = 1,
@@ -123,7 +127,7 @@ void Upscaler::SetOutputSize(u32 width, u32 height, u32 render_width, u32 render
     float bias = 0.0f;
     static const bool lod_bias_on = [] {
         const char* v = std::getenv("INFAMOUS_DLSS_LOD_BIAS");
-        return !(v && std::string_view{v} == "off");
+        return v && std::string_view{v} == "on";
     }();
     if (lod_bias_on && on && g_user_on.load(std::memory_order_relaxed)) {
         bias = std::round(std::log2(static_cast<float>(render_width) / width) * 16.0f) / 16.0f;
@@ -323,9 +327,116 @@ void Upscaler::KeepBase(vk::CommandBuffer cmdbuf, vk::Image target, vk::Format f
     base_valid = true;
 }
 
+Upscaler::HudTargets Upscaler::PrepareHud(vk::CommandBuffer cmdbuf, vk::Format color_format,
+                                          vk::Format depth_format) {
+    const vk::Extent2D size = image_size;
+    const bool has_stencil = depth_format == vk::Format::eD32SfloatS8Uint ||
+                             depth_format == vk::Format::eD24UnormS8Uint ||
+                             depth_format == vk::Format::eD16UnormS8Uint;
+    const vk::ImageAspectFlags depth_aspect =
+        has_stencil ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
+                    : vk::ImageAspectFlags{vk::ImageAspectFlagBits::eDepth};
+    if (!hud_color || hud_size != size || hud_color_format != color_format ||
+        hud_depth_format != depth_format) {
+        if (hud_color) {
+            retired.emplace_back(flips, std::move(hud_color));
+        }
+        if (hud_depth) {
+            retired.emplace_back(flips, std::move(hud_depth));
+        }
+        const auto make = [&](vk::Format format, vk::ImageUsageFlags usage,
+                               vk::ImageAspectFlags aspect, const char* name) {
+            auto t = std::make_unique<Target>();
+            t->image = Render::UniqueImage(device, instance.GetAllocator());
+            t->image.Create(vk::ImageCreateInfo{
+                .imageType = vk::ImageType::e2D,
+                .format = format,
+                .extent{size.width, size.height, 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = vk::SampleCountFlagBits::e1,
+                .usage = usage,
+                .initialLayout = vk::ImageLayout::eUndefined,
+            });
+            SetObjectName(device, static_cast<vk::Image>(t->image), "{}", name);
+            t->view = Check<"create dlss hud view">(device.createImageViewUnique({
+                .image = t->image,
+                .viewType = vk::ImageViewType::e2D,
+                .format = format,
+                .subresourceRange{.aspectMask = aspect, .levelCount = 1, .layerCount = 1},
+            }));
+            return t;
+        };
+        hud_color = make(color_format,
+                         vk::ImageUsageFlagBits::eColorAttachment |
+                             vk::ImageUsageFlagBits::eSampled |
+                             vk::ImageUsageFlagBits::eTransferDst,
+                         vk::ImageAspectFlagBits::eColor, "DLSS full size HUD");
+        hud_depth = make(depth_format,
+                         vk::ImageUsageFlagBits::eDepthStencilAttachment |
+                             vk::ImageUsageFlagBits::eTransferDst,
+                         depth_aspect, "DLSS full size HUD depth");
+        hud_size = size;
+        hud_color_format = color_format;
+        hud_depth_format = depth_format;
+        LOG_INFO(Render_Vulkan, "DLSS upscale: HUD drawn at {}x{}", size.width, size.height);
+    }
+    const vk::ImageSubresourceRange depth_range{.aspectMask = depth_aspect,
+                                                .levelCount = 1,
+                                                .layerCount = 1};
+    const auto barrier = [&](vk::Image image, const vk::ImageSubresourceRange& range,
+                             vk::ImageLayout from, vk::ImageLayout to,
+                             vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src,
+                             vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst) {
+        const vk::ImageMemoryBarrier2 b{
+            .srcStageMask = src_stage,
+            .srcAccessMask = src,
+            .dstStageMask = dst_stage,
+            .dstAccessMask = dst,
+            .oldLayout = from,
+            .newLayout = to,
+            .image = image,
+            .subresourceRange = range,
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &b,
+        });
+    };
+    // Whatever read or wrote them last frame is done before the clear (fully overwritten).
+    barrier(hud_color->image, ColorRange, vk::ImageLayout::eUndefined,
+            vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eAllCommands,
+            vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eColorAttachmentWrite,
+            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
+    barrier(hud_depth->image, depth_range, vk::ImageLayout::eUndefined,
+            vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eAllCommands,
+            vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
+    cmdbuf.clearColorImage(hud_color->image, vk::ImageLayout::eTransferDstOptimal,
+                           vk::ClearColorValue{std::array{0.0f, 0.0f, 0.0f, 0.0f}}, ColorRange);
+    cmdbuf.clearDepthStencilImage(hud_depth->image, vk::ImageLayout::eTransferDstOptimal,
+                                  vk::ClearDepthStencilValue{0.0f, 0}, depth_range);
+    barrier(hud_color->image, ColorRange, vk::ImageLayout::eTransferDstOptimal,
+            vk::ImageLayout::eColorAttachmentOptimal, vk::PipelineStageFlagBits2::eTransfer,
+            vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eColorAttachmentRead);
+    const vk::ImageLayout depth_layout = has_stencil
+                                             ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                             : vk::ImageLayout::eDepthAttachmentOptimal;
+    barrier(hud_depth->image, depth_range, vk::ImageLayout::eTransferDstOptimal, depth_layout,
+            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+            vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                vk::PipelineStageFlagBits2::eLateFragmentTests,
+            vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+                vk::AccessFlagBits2::eDepthStencilAttachmentRead);
+    hud_drawn = false;
+    return HudTargets{hud_color->view.get(), hud_depth->view.get(), size, has_stencil};
+}
+
 CompositeJob Upscaler::TakeJob(vk::ImageView hud_view) {
     ready = false;
     const bool with_base = std::exchange(base_valid, false);
+    const bool with_hud = std::exchange(hud_drawn, false) && hud_color && hud_size == image_size;
     return CompositeJob{
         .pipeline = pipeline.get(),
         .layout = pipeline_layout.get(),
@@ -336,6 +447,8 @@ CompositeJob Upscaler::TakeJob(vk::ImageView hud_view) {
         .out_view = out->view.get(),
         .size = image_size,
         .sharpness = std::clamp(g_sharpness.load(std::memory_order_relaxed), 0.0f, 1.0f),
+        .hud_full_image = with_hud ? static_cast<vk::Image>(hud_color->image) : vk::Image{},
+        .hud_full_view = with_hud ? hud_color->view.get() : vk::ImageView{},
     };
 }
 
@@ -364,7 +477,26 @@ void RecordComposite(vk::CommandBuffer cmdbuf, const CompositeJob& job) {
     const vk::DescriptorImageInfo base_info{
         .imageView = job.base_view ? job.base_view : job.hud_view,
         .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
-    const std::array<vk::WriteDescriptorSet, 4> writes{{
+    const vk::DescriptorImageInfo hud_full_info{
+        .imageView = job.hud_full_view ? job.hud_full_view : job.hud_view,
+        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    if (job.hud_full_image) {
+        const vk::ImageMemoryBarrier2 hud_to_read{
+            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .image = job.hud_full_image,
+            .subresourceRange = ColorRange,
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &hud_to_read,
+        });
+    }
+    const std::array<vk::WriteDescriptorSet, 5> writes{{
         {.dstBinding = 0,
          .descriptorCount = 1,
          .descriptorType = vk::DescriptorType::eSampledImage,
@@ -381,13 +513,18 @@ void RecordComposite(vk::CommandBuffer cmdbuf, const CompositeJob& job) {
          .descriptorCount = 1,
          .descriptorType = vk::DescriptorType::eSampledImage,
          .pImageInfo = &base_info},
+        {.dstBinding = 5,
+         .descriptorCount = 1,
+         .descriptorType = vk::DescriptorType::eSampledImage,
+         .pImageInfo = &hud_full_info},
     }};
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, job.pipeline);
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, job.layout, 0, writes);
     const struct {
         u32 with_base;
         float sharpness;
-    } push{job.base_view ? 1u : 0u, job.sharpness};
+        u32 with_hud_full;
+    } push{job.base_view ? 1u : 0u, job.sharpness, job.hud_full_view ? 1u : 0u};
     cmdbuf.pushConstants(job.layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
     cmdbuf.dispatch((job.size.width + 7) / 8, (job.size.height + 7) / 8, 1);
     const vk::ImageMemoryBarrier2 to_read{

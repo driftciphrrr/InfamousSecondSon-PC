@@ -59,11 +59,23 @@ void VLog(Class log_class, Level level, const char* file, int line, const char* 
     }
     fmt::memory_buffer msg;
     fmt::vformat_to(fmt::appender(msg), format, args);
-    const std::string_view fn = std::string_view(func) == "operator()" ? "lambda" : func;
-    logger->log(ToSpdlog(level), "[{}] <{}> ({}) {}:{} {}: {}", NameOf(log_class),
-                NameOf(ToSpdlog(level)), Common::GetCurrentThreadName(),
-                spdlog::source_loc::basename(file), line, fn,
-                std::string_view(msg.data(), msg.size()));
+    // inFAMOUS Second Son PC log line: time (from the sink), level, area, thread, message; the
+    // source location only for warnings and worse, where it helps find the cause.
+    static constexpr std::array level_tags{"TRACE", "DEBUG", "INFO ", "WARN ", "ERROR", "FATAL",
+                                           "OFF  "};
+    std::string_view thread = Common::GetCurrentThreadName();
+    if (thread.starts_with("InfamousSecondSon:")) {
+        thread.remove_prefix(sizeof("InfamousSecondSon:") - 1);
+    }
+    const auto tag = level_tags[std::min<size_t>(static_cast<size_t>(level), level_tags.size() - 1)];
+    const std::string_view text{msg.data(), msg.size()};
+    if (level >= Level::Warning) {
+        logger->log(ToSpdlog(level), "{} {:<14} {:<16} {} ({}:{})", tag, NameOf(log_class), thread,
+                    text, spdlog::source_loc::basename(file), line);
+    } else {
+        logger->log(ToSpdlog(level), "{} {:<14} {:<16} {}", tag, NameOf(log_class), thread, text);
+    }
+    (void)func;
 }
 
 template <typename T>
@@ -120,7 +132,7 @@ void Setup(std::string_view log_filename) {
     g_file_sink = std::make_shared<LogFileSink>(
         (GetUserPath(Common::FS::PathType::LogDir) / log_filename).string(), false,
         EmulatorSettings.GetLogSizeLimit());
-    g_file_sink->set_pattern("%^%v%$");
+    g_file_sink->set_pattern("%H:%M:%S.%e %v");
 
     UpdateSinks();
 }

@@ -581,7 +581,8 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
           // dlss_preset = auto (default: NVIDIA's transformer model for the mode), k, m, l or j.
           std::tuple{"dlss_preset", "INFAMOUS_DLSS_PRESET",
                      std::array<const char*, 5>{"auto", "k", "m", "l", "j"}},
-          // dlss_lod_bias = on (default) or off: scene textures as sharp as the upscaled output.
+          // dlss_lod_bias = off (default) or on: scene textures as sharp as the upscaled output.
+          // Experimental: with it the GPU device was lost at world load on 2K first starts (11-08).
           std::tuple{"dlss_lod_bias", "INFAMOUS_DLSS_LOD_BIAS",
                      std::array<const char*, 5>{"on", "off", "on", "off", "on"}},
           // dlss_sharpness = off (default), low, medium or high: sharpening of DLSS's picture.

@@ -734,7 +734,7 @@ bool ParseBoolText(std::string text) {
 }
 
 std::string PlayTime(std::string_view game_id) {
-    std::ifstream file{Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "play_time.txt"};
+    std::ifstream file{Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "play_time.txt"};
     std::string line;
     while (std::getline(file, line)) {
         const auto at = line.find(game_id);
@@ -753,7 +753,7 @@ std::string PlayTime(std::string_view game_id) {
 
 std::string LastSaved(std::string_view game_id) {
     std::error_code ec;
-    const auto dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "home" / "1000" /
+    const auto dir = Common::FS::GetUserPath(Common::FS::PathType::HomeDir) / "1000" /
                      "savedata" / std::string{game_id};
     std::filesystem::file_time_type newest{};
     for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {

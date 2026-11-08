@@ -228,7 +228,7 @@ void EmulatorSettingsImpl::SetFontsDir(const std::filesystem::path& dir) {
 
 std::filesystem::path EmulatorSettingsImpl::GetAddonInstallDir() {
     if (m_general.addon_install_dir.value.empty()) {
-        return Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "addcont";
+        return Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "addcont";
     }
     return m_general.addon_install_dir.value;
 }
@@ -296,7 +296,7 @@ bool EmulatorSettingsImpl::Save(const std::string& serial) {
         } else {
             // ── Global config.json ─────────────────────────────────────
             const auto path =
-                Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "config.json";
+                Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "config.json";
 
             SetConfigVersion(Common::g_scm_rev);
 
@@ -350,7 +350,7 @@ bool EmulatorSettingsImpl::Load(const std::string& serial) {
     try {
         if (serial.empty()) {
             // ── Global config ──────────────────────────────────────────
-            const auto userDir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+            const auto userDir = Common::FS::GetUserPath(Common::FS::PathType::SystemDir);
             const auto configPath = userDir / "config.json";
 
             if (std::ifstream in{configPath}; in.good()) {
@@ -373,7 +373,7 @@ bool EmulatorSettingsImpl::Load(const std::string& serial) {
                 mergeGroup(m_gpu, "GPU");
                 mergeGroup(m_vulkan, "Vulkan");
             } else {
-                if (std::filesystem::exists(Common::FS::GetUserPath(Common::FS::PathType::UserDir) /
+                if (std::filesystem::exists(Common::FS::GetUserPath(Common::FS::PathType::SystemDir) /
                                             "config.toml")) {
                     SDL_MessageBoxButtonData btns[2]{
                         {0, 0, "Update"},
@@ -482,7 +482,7 @@ bool EmulatorSettingsImpl::TransferSettings() {
     toml::value og_data;
     json new_data = json::object();
     try {
-        auto path = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "config.toml";
+        auto path = Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "config.toml";
         std::ifstream ifs;
         ifs.exceptions(std::ifstream::failbit | std::ifstream::badbit);
         ifs.open(path, std::ios_base::binary);

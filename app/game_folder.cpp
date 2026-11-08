@@ -39,7 +39,7 @@ std::filesystem::path ExecutableGamePathFile() {
 }
 
 std::filesystem::path UserGamePathFile() {
-    return Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "game_path.txt";
+    return Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "game_path.txt";
 }
 
 std::vector<std::filesystem::path> GamePathFiles() {

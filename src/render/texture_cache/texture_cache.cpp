@@ -1286,12 +1286,12 @@ void TextureCache::DumpRecentImages() {
     char stamp[32];
     std::strftime(stamp, sizeof(stamp), "frame_%Y%m%d_%H%M%S", &local);
     const auto folder =
-        Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "textures" / stamp;
+        Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "textures" / stamp;
     // Pictures with alpha now in the cache, whenever last used: remembered texture lookups don't
     // touch an image, so "used in the last few frames" missed nearly all of what is on screen
     // (13 textures, none of the UI, 11-04). Only hashes no earlier dump has are written, so a
     // press takes a moment and the folder holds what's new; list.txt names them all.
-    const auto textures = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "textures";
+    const auto textures = Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "textures";
     static std::unordered_set<u64> seen = [&textures] {
         std::unordered_set<u64> set;
         std::error_code error;

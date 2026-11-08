@@ -30,6 +30,7 @@ enum class PathType {
     HomeDir,          // PS4 home directory
     CustomModulesDir, // Where custom modules are stored.
     LicensesDir,      // Where license files are stored.
+    SystemDir,        // The console's own files (users, keys, internal configs, dumps).
 };
 
 constexpr auto PORTABLE_DIR = "user";
@@ -37,7 +38,7 @@ constexpr auto PORTABLE_DIR = "user";
 constexpr auto APP_DIR = "InfamousSecondSon";
 
 // Sub-directories contained within a user data directory
-constexpr auto LOG_DIR = "log";
+constexpr auto LOG_DIR = "logs";
 constexpr auto SCREENSHOTS_DIR = "screenshots";
 constexpr auto SHADER_DIR = "shader";
 constexpr auto GAMEDATA_DIR = "data";
@@ -53,7 +54,8 @@ constexpr auto CUSTOM_CONFIGS = "custom_configs";
 constexpr auto CACHE_DIR = "cache";
 constexpr auto FONTS_DIR = "fonts";
 constexpr auto TROPHY_DIR = "trophy";
-constexpr auto HOME_DIR = "home";
+constexpr auto HOME_DIR = "saves";
+constexpr auto SYSTEM_DIR = "system";
 constexpr auto CUSTOM_MODULES_DIR = "custom_modules";
 constexpr auto LICENSES_DIR = "licenses";
 

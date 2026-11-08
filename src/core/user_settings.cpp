@@ -35,7 +35,7 @@ void UserSettingsImpl::SetInstance(std::shared_ptr<UserSettingsImpl> instance) {
 }
 
 bool UserSettingsImpl::Save() const {
-    const auto path = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "users.json";
+    const auto path = Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "users.json";
     try {
         json j;
         j["Users"] = m_userManager.GetUsers();
@@ -69,7 +69,7 @@ bool UserSettingsImpl::Save() const {
 }
 
 bool UserSettingsImpl::Load() {
-    const auto path = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "users.json";
+    const auto path = Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "users.json";
     try {
         if (!std::filesystem::exists(path)) {
             if (m_userManager.GetUsers().user.empty())

@@ -76,7 +76,7 @@ void Initialize(const ::Render::Vk::Instance& instance, const Frontend::WindowSD
                 const u32 image_count, vk::Format surface_format,
                 const vk::AllocationCallbacks* allocator) {
 
-    const auto config_path = GetUserPath(Common::FS::PathType::UserDir) / "imgui.ini";
+    const auto config_path = GetUserPath(Common::FS::PathType::SystemDir) / "imgui.ini";
     const auto log_path = GetUserPath(Common::FS::PathType::LogDir) / "imgui_log.txt";
 
     CreateContext();

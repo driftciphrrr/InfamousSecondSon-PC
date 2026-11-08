@@ -752,6 +752,22 @@ private:
     /// UpdateDynamicState: register state serial its values were worked out at, and counts.
     mutable u64 dynamic_state_memo_serial{};
     mutable bool dynamic_state_memo_valid{};
+    /// DLSS upscaling: the HUD drawn at the output size (Dlss::Upscaler::PrepareHud). Armed at
+    /// the resolve; the phase starts at the draw that resets the scene depth (depth only, always
+    /// passing, writing) and ends at the first draw into another colour target.
+    bool hud_armed{};
+    bool hud_phase{};
+    bool hud_redirect{};
+    vk::ImageView hud_color_view{};
+    vk::ImageView hud_depth_view{};
+    vk::Format hud_color_format{};
+    vk::Format hud_depth_format{};
+    vk::Extent2D hud_size{};
+    bool hud_has_stencil{};
+    float hud_scale_x = 1.0f;
+    float hud_scale_y = 1.0f;
+    void* hud_upscaler{}; ///< Dlss::Upscaler of the armed frame.
+    void UpdateHudRedirect(const GraphicsPipeline* pipeline);
     mutable u64 dynamic_state_hits{};
     mutable u64 dynamic_state_misses{};
     /// Stage A's queue and sync epoch for the packet stage B is running (IsUnorderedDispatch).

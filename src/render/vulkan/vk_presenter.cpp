@@ -449,8 +449,16 @@ static std::atomic<bool> g_menu_probe_busy{false};
 
 /// `image` is the frame the menu is drawn in: the display buffer, or with DLSS upscaling the
 /// HUD layer (render size, red and blue swapped as the game keeps its frame: `swapped`).
+/// An image outside the texture cache to probe instead (the full size HUD, in the colour
+/// attachment layout, which it is left in).
+struct RawProbeImage {
+    vk::Image image;
+    vk::Format format;
+    vk::Extent2D size;
+};
 static void RequestMenuProbe(const Instance& instance, Runtime& runtime, Scheduler& scheduler,
-                             Render::Image& image, bool swapped) {
+                             Render::Image& image, bool swapped,
+                             const RawProbeImage* raw = nullptr) {
     namespace Probe = Render::MenuProbe;
     static u64 frames = 0;
     // Only while the menu shows: the layer that asks for it stops drawing when the menu closes.
@@ -459,20 +467,22 @@ static void RequestMenuProbe(const Instance& instance, Runtime& runtime, Schedul
         g_menu_probe_busy.exchange(true)) {
         return;
     }
-    const vk::Format format = image.info.pixel_format;
+    const vk::Format format = raw ? raw->format : image.info.pixel_format;
+    const u32 image_width = raw ? raw->size.width : image.info.size.width;
+    const u32 image_height = raw ? raw->size.height : image.info.size.height;
     const bool bgra_format =
         format == vk::Format::eB8G8R8A8Unorm || format == vk::Format::eB8G8R8A8Srgb;
     const bool rgba = format == vk::Format::eR8G8B8A8Unorm || format == vk::Format::eR8G8B8A8Srgb;
     const bool bgra = bgra_format != swapped;
-    const float sx = static_cast<float>(image.info.size.width) / 1920.0f;
-    const float sy = static_cast<float>(image.info.size.height) / 1080.0f;
+    const float sx = static_cast<float>(image_width) / 1920.0f;
+    const float sy = static_cast<float>(image_height) / 1080.0f;
     const u32 x0 = static_cast<u32>(Probe::RegionLeft * sx);
     const u32 y0 = static_cast<u32>(Probe::RegionTop * sy);
     const u32 width = std::min<u32>(static_cast<u32>((Probe::RegionRight - Probe::RegionLeft) * sx),
-                                    image.info.size.width - std::min(x0, image.info.size.width));
+                                    image_width - std::min(x0, image_width));
     const u32 height =
         std::min<u32>(static_cast<u32>((Probe::RegionBottom - Probe::RegionTop) * sy),
-                      image.info.size.height - std::min(y0, image.info.size.height));
+                      image_height - std::min(y0, image_height));
     if ((!bgra_format && !rgba) || width == 0 || height == 0) {
         g_menu_probe_busy.store(false);
         return;
@@ -497,7 +507,49 @@ static void RequestMenuProbe(const Instance& instance, Runtime& runtime, Schedul
         .imageOffset = {static_cast<s32>(x0), static_cast<s32>(y0), 0},
         .imageExtent = {width, height, 1},
     };
-    runtime.DownloadImage(&image, &readback->buffer, std::span{&copy, 1});
+    if (raw) {
+        const auto cmdbuf = scheduler.CommandBuffer();
+        const auto to = [&](vk::ImageLayout from, vk::ImageLayout layout, vk::PipelineStageFlags2 src_stage,
+                             vk::AccessFlags2 src, vk::PipelineStageFlags2 dst_stage,
+                             vk::AccessFlags2 dst) {
+            const vk::ImageMemoryBarrier2 b{
+                .srcStageMask = src_stage,
+                .srcAccessMask = src,
+                .dstStageMask = dst_stage,
+                .dstAccessMask = dst,
+                .oldLayout = from,
+                .newLayout = layout,
+                .image = raw->image,
+                .subresourceRange{.aspectMask = vk::ImageAspectFlagBits::eColor,
+                                  .levelCount = 1,
+                                  .layerCount = 1},
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1,
+                                                       .pImageMemoryBarriers = &b});
+        };
+        to(vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eTransferSrcOptimal,
+           vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+           vk::AccessFlagBits2::eColorAttachmentWrite, vk::PipelineStageFlagBits2::eCopy,
+           vk::AccessFlagBits2::eTransferRead);
+        cmdbuf.copyImageToBuffer(raw->image, vk::ImageLayout::eTransferSrcOptimal,
+                                 readback->buffer.Handle(), copy);
+        to(vk::ImageLayout::eTransferSrcOptimal, vk::ImageLayout::eColorAttachmentOptimal,
+           vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead,
+           vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+           vk::AccessFlagBits2::eColorAttachmentWrite);
+        const vk::BufferMemoryBarrier2 host{
+            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+            .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+            .buffer = readback->buffer.Handle(),
+            .size = VK_WHOLE_SIZE,
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{.bufferMemoryBarrierCount = 1,
+                                                   .pBufferMemoryBarriers = &host});
+    } else {
+        runtime.DownloadImage(&image, &readback->buffer, std::span{&copy, 1});
+    }
     MenuProbeReadback* const target = readback;
     scheduler.DeferPriorityOperation([target, bgra, sx, sy] {
         Probe::Analyse(std::span<const u8>{target->buffer.mapped_data.data(),
@@ -883,7 +935,14 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                 auto& hud = texture_cache.GetImage(hud_id);
                 // The menu is in the HUD layer: the display buffer isn't drawn while DLSS
                 // upscales.
-                RequestMenuProbe(instance, runtime, draw_scheduler, hud, true);
+                // Text drawn at the output size is only in the full size HUD.
+                if (upscaler->HudPending()) {
+                    const RawProbeImage raw{upscaler->HudImage(), hud.info.pixel_format,
+                                            upscaler->HudSize()};
+                    RequestMenuProbe(instance, runtime, draw_scheduler, hud, true, &raw);
+                } else {
+                    RequestMenuProbe(instance, runtime, draw_scheduler, hud, true);
+                }
                 menu_probed = true;
                 runtime.Transit(&hud, vk::ImageLayout::eShaderReadOnlyOptimal,
                                 vk::PipelineStageFlagBits2::eComputeShader,

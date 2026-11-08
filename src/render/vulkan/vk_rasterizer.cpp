@@ -152,6 +152,11 @@ struct Rasterizer::DrawWorker {
 };
 
 
+/// The HUD drawn at the output size (Rasterizer::UpdateHudRedirect): screen-space positions of
+/// clip-disabled draws scale with it. Set on the thread making the draws.
+static thread_local float t_hud_push_scale_x = 1.0f;
+static thread_local float t_hud_push_scale_y = 1.0f;
+
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
     // is encountered and implemented in the recompiler.
@@ -160,6 +165,10 @@ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     push_data.xscale = regs.viewport_control.xscale_enable ? regs.viewports[0].xscale : 1.f;
     push_data.yoffset = regs.viewport_control.yoffset_enable ? regs.viewports[0].yoffset : 0.f;
     push_data.yscale = regs.viewport_control.yscale_enable ? regs.viewports[0].yscale : 1.f;
+    push_data.xoffset *= t_hud_push_scale_x;
+    push_data.xscale *= t_hud_push_scale_x;
+    push_data.yoffset *= t_hud_push_scale_y;
+    push_data.yscale *= t_hud_push_scale_y;
     // DLSS's jitter for the scene's draws (vk_dlss.h), 0 for the rest.
     const auto [jitter_x, jitter_y] = Dlss::SceneJitter(regs);
     push_data.jitter_x = jitter_x;
@@ -592,6 +601,29 @@ bool Rasterizer::DlssResolve() {
             runtime.ClearImage(&out, Render::SubresourceRange{},
                                vk::ClearValue{.color = vk::ClearColorValue{
                                                   std::array{0.0f, 0.0f, 0.0f, 0.0f}}});
+        }
+        // The HUD at the window size instead of scaled up with the frame (text was blurred in
+        // every mode but DLAA). INFAMOUS_HUD_FULL_SIZE=0 draws it at the render size as before.
+        static const bool hud_full_size = [] {
+            const char* env = std::getenv("INFAMOUS_HUD_FULL_SIZE");
+            return !(env && env[0] == '0');
+        }();
+        const vk::Extent2D output = upscaler->OutputSize();
+        hud_armed = false;
+        hud_phase = false;
+        if (hud_full_size && (output.width != width || output.height != height)) {
+            const auto targets =
+                upscaler->PrepareHud(cmdbuf, out.info.pixel_format, depth->info.pixel_format);
+            hud_color_view = targets.color;
+            hud_depth_view = targets.depth;
+            hud_size = targets.size;
+            hud_has_stencil = targets.has_stencil;
+            hud_color_format = out.info.pixel_format;
+            hud_depth_format = depth->info.pixel_format;
+            hud_scale_x = static_cast<float>(targets.size.width) / static_cast<float>(width);
+            hud_scale_y = static_cast<float>(targets.size.height) / static_cast<float>(height);
+            hud_upscaler = upscaler;
+            hud_armed = true;
         }
     }
     out.flags |= Render::ImageFlagBits::GpuModified;
@@ -2213,6 +2245,51 @@ void Rasterizer::FindBufferBoundsAhead(const GraphicsPipeline* pipeline) {
     pipeline_cache.GetBufferBounds(*vs);
 }
 
+void Rasterizer::UpdateHudRedirect(const GraphicsPipeline* pipeline) {
+    const bool was = hud_redirect;
+    hud_redirect = false;
+    if (hud_armed) {
+        const auto& regs = liverpool->ActiveRegs();
+        const auto& key = pipeline->GetGraphicsKey();
+        const bool depth_valid = regs.depth_buffer.DepthValid();
+        const bool scene_depth = depth_valid && regs.depth_buffer.DepthAddress() == Dlss::DepthAddr;
+        // The game resets its depth before the HUD: a depth-only draw that always passes.
+        const bool marker = key.mrt_mask == 0 && scene_depth && regs.depth_control.depth_enable &&
+                            regs.depth_control.depth_write_enable &&
+                            regs.depth_control.depth_func == AmdGpu::CompareFunc::Always;
+        const bool to_hud =
+            key.mrt_mask == 1 &&
+            regs.color_buffers[0].Address() ==
+                Dlss::g_hud_layer_addr.load(std::memory_order_relaxed);
+        if (!hud_phase && marker) {
+            hud_phase = true;
+        }
+        if (hud_phase) {
+            bool formats_match = true;
+            if (to_hud) {
+                const auto& cb = key.color_buffers[0];
+                const auto format = instance.GetSupportedFormat(
+                    LiverpoolToVK::SurfaceFormat(cb.data_format, cb.num_format),
+                    vk::FormatFeatureFlagBits2::eColorAttachment);
+                formats_match = format == hud_color_format && key.color_samples[0] <= 1;
+            }
+            if (marker || (to_hud && formats_match && (scene_depth || !depth_valid))) {
+                hud_redirect = true;
+            } else if (key.mrt_mask != 0 && !to_hud) {
+                // Past the HUD: the copy to the display buffer and the next frame.
+                hud_armed = false;
+                hud_phase = false;
+            }
+        }
+    }
+    t_hud_push_scale_x = hud_redirect ? hud_scale_x : 1.0f;
+    t_hud_push_scale_y = hud_redirect ? hud_scale_y : 1.0f;
+    if (hud_redirect != was) {
+        // Viewports and scissors are worked out again for the other size.
+        dynamic_state_memo_valid = false;
+    }
+}
+
 void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
     draw_was_repeat = false;
     RENDERER_TRACE;
@@ -2273,6 +2350,7 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
         TraceSkip("D", "no pipeline (shader translating or not drawable)");
         return;
     }
+    UpdateHudRedirect(pipeline);
     if (IsSkippedVertexShader(pipeline)) [[unlikely]] {
         repeat_draw.valid = false;
         TraceSkip("D", "vertex shader in skip_vertex_shaders");
@@ -2455,6 +2533,7 @@ void Rasterizer::DrawIndirectNow(bool is_indexed, const IndirectDraw& indirect) 
         TraceSkip("DI", "no pipeline (shader translating or not drawable)");
         return;
     }
+    UpdateHudRedirect(pipeline);
     if (IsSkippedVertexShader(pipeline)) [[unlikely]] {
         TraceSkip("DI", "vertex shader in skip_vertex_shaders");
         return;
@@ -4050,7 +4129,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     render_memo_hit = false;
     render_memo_candidate = false;
     bool verify_memo = false;
-    if (Render::FastPaths::Enabled() && !render_memo_off) {
+    if (Render::FastPaths::Enabled() && !render_memo_off && !hud_armed) {
         if (RenderMemoMatches(pipeline)) {
             ++render_memo_hits;
             if (++render_memo_check % 64 != 0) {
@@ -4237,6 +4316,24 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     if (state.num_layers == std::numeric_limits<u16>::max()) {
         state.num_layers = 1;
     }
+    if (hud_redirect) {
+        // Into the output size HUD targets (UpdateHudRedirect) instead of the game's.
+        auto& color = state.color_attachments[0];
+        color.image_view = hud_color_view;
+        color.image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+        color.is_clear = false;
+        color.clear_value = {};
+        auto& depth = state.depth_stencil_attachment;
+        if (depth.image_view) {
+            depth.image_view = hud_depth_view;
+            depth.image_layout = hud_has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                                 : vk::ImageLayout::eDepthAttachmentOptimal;
+        }
+        state.width = hud_size.width;
+        state.height = hud_size.height;
+        state.num_layers = 1;
+        static_cast<Dlss::Upscaler*>(hud_upscaler)->HudDrawn();
+    }
 
     if (verify_memo && !(state == render_memo.state)) {
         render_memo_off = true;
@@ -4258,6 +4355,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         !state.depth_stencil_attachment.stencil_clear &&
         std::ranges::none_of(std::span{state.color_attachments}.first(state.num_color_attachments),
                              [](const auto& attachment) { return attachment.is_clear; });
+    // A memo of the HUD targets would come back for the game's own target later.
+    render_memo_candidate = render_memo_candidate && !hud_redirect;
     return state;
 }
 
@@ -4604,6 +4703,12 @@ void Rasterizer::UpdateViewportScissorState() const {
             viewport.height = yscale * 2.0f;
         }
 
+        if (hud_redirect && !regs.IsClipDisabled()) {
+            viewport.x *= hud_scale_x;
+            viewport.y *= hud_scale_y;
+            viewport.width *= hud_scale_x;
+            viewport.height *= hud_scale_y;
+        }
         viewports.push_back(viewport);
 
         auto vp_scsr = scsr;
@@ -4616,6 +4721,20 @@ void Rasterizer::UpdateViewportScissorState() const {
                                               regs.viewport_scissors[i].bottom_right_x);
             vp_scsr.bottom_right_y = std::min(AmdGpu::Scissor::Clamp(vp_scsr.bottom_right_y),
                                               regs.viewport_scissors[i].bottom_right_y);
+        }
+        if (hud_redirect) {
+            const auto scale = [](s32 v, float s) {
+                return static_cast<s32>(std::floor(static_cast<float>(v) * s));
+            };
+            const s32 x0 = scale(vp_scsr.top_left_x, hud_scale_x);
+            const s32 y0 = scale(vp_scsr.top_left_y, hud_scale_y);
+            const s32 x1 = static_cast<s32>(std::ceil(static_cast<float>(vp_scsr.top_left_x + static_cast<s32>(vp_scsr.GetWidth())) * hud_scale_x));
+            const s32 y1 = static_cast<s32>(std::ceil(static_cast<float>(vp_scsr.top_left_y + static_cast<s32>(vp_scsr.GetHeight())) * hud_scale_y));
+            scissors.push_back({
+                .offset = {x0, y0},
+                .extent = {static_cast<u32>(std::max(x1 - x0, 0)), static_cast<u32>(std::max(y1 - y0, 0))},
+            });
+            continue;
         }
         scissors.push_back({
             .offset = {vp_scsr.top_left_x, vp_scsr.top_left_y},
@@ -5276,6 +5395,10 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
 
 bool Rasterizer::RunRepeatStretch() {
     const auto& last = repeat_draw;
+    // Draw parts don't know about the HUD targets (UpdateHudRedirect).
+    if (hud_armed) {
+        return false;
+    }
     if (draw_workers.empty() || !AB_TEST_ON("draw_workers") || in_stretch || !last.valid || !last.pipeline ||
         !last.pipeline->UsesPushDescriptors() || last.has_huge_binding ||
         !Render::FastPaths::Enabled() || Trace::Active() || repeat_draw_off ||

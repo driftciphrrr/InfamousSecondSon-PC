@@ -134,7 +134,7 @@ static void MoveFolder(fs::path const& _from, fs::path const& _to) {
 static void CheckAndMigrateSaves(TransferOption option) {
     auto const new_save_dir = EmulatorSettings.GetHomeDir() / "1000" / "savedata";
     auto const old_save_dir =
-        Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "savedata" / "1";
+        Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "savedata" / "1";
     if (fs::exists(old_save_dir) && !fs::is_empty(old_save_dir)) {
         try {
             switch (option) {
@@ -163,7 +163,7 @@ static void CheckAndMigrateSaves(TransferOption option) {
 static void CheckAndMigrateTrophies(TransferOption option) {
     auto const user_dir = EmulatorSettings.GetHomeDir() / "1000";
     auto const old_trophy_base_dir =
-        Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "game_data";
+        Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "game_data";
     auto const new_trophy_global_dir = Common::FS::GetUserPath(Common::FS::PathType::TrophyDir);
     try {
         for (auto const& entry : fs::directory_iterator(old_trophy_base_dir)) {

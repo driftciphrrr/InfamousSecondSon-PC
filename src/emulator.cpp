@@ -769,7 +769,7 @@ void Emulator::UpdatePlayTime(const std::string_view serial) {
         return;
     }
 
-    const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+    const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::SystemDir);
     const auto filePath = (user_dir / "play_time.txt").string();
 
     std::ifstream in(filePath);

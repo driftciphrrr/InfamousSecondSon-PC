@@ -283,7 +283,7 @@ using FMaskResourceList = boost::container::static_vector<FMaskResource, NUM_FMA
 inline bool SceneLodBiasInShaders() {
     static const bool on = [] {
         const char* v = std::getenv("INFAMOUS_DLSS_LOD_BIAS");
-        return !(v && std::string_view{v} == "off");
+        return v && std::string_view{v} == "on";
     }();
     return on;
 }

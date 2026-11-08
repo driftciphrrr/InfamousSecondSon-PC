@@ -346,7 +346,7 @@ static HostOverrideState LoadHostOverrideState() {
         // Explicit override path - useful for dev / testing.
         path = path_env;
     } else {
-        path = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "host_overrides.json";
+        path = Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "host_overrides.json";
     }
     std::ifstream f(path);
     if (!f.is_open()) {

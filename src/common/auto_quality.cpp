@@ -21,7 +21,7 @@ std::optional<Record> session;
 u64 unsaved = 0;
 
 std::filesystem::path FilePath() {
-    return Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "auto_quality.ini";
+    return Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "auto_quality.ini";
 }
 
 void Save(const Record& record) {

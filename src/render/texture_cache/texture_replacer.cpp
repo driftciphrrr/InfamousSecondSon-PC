@@ -209,7 +209,7 @@ TextureReplacer::TextureReplacer(const Render::Vk::Instance& instance_, Render::
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_} {
     const char* dump_env = std::getenv("INFAMOUS_DUMP_TEXTURES");
     dump_enabled = dump_env && dump_env[0] == '1';
-    const auto textures_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "textures";
+    const auto textures_dir = Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "textures";
     if (dump_enabled) {
         dump_dir = textures_dir / "dump";
         std::filesystem::create_directories(dump_dir);
@@ -232,7 +232,7 @@ TextureReplacer::~TextureReplacer() = default;
 
 void TextureReplacer::ScanReplacements() {
     const auto replace_dir =
-        Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "textures" / "replace";
+        Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "textures" / "replace";
     std::error_code error;
     for (const auto& entry : std::filesystem::directory_iterator{replace_dir, error}) {
         const auto& path = entry.path();
@@ -428,7 +428,7 @@ bool TextureReplacer::DumpForTrace(Image& image, u64 name, const std::filesystem
 void TextureReplacer::Dump(Image& image, u64 hash) {
     if (!dump_enabled && IsPromptShape(image)) {
         static const auto prompt_dir = [] {
-            auto dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "textures" /
+            auto dir = Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "textures" /
                        "prompts";
             std::error_code error;
             std::filesystem::create_directories(dir, error);

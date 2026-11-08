@@ -19,10 +19,14 @@ layout(set = 0, binding = 3) uniform sampler linear_sampler;
 // its resolve blended onto the scene. Pixels they changed come from the layer, the rest from
 // the full size DLSS output.
 layout(set = 0, binding = 4) uniform texture2D layer_base;
+// The HUD drawn at the output size (vk_rasterizer HUD redirect), premultiplied with coverage in
+// alpha, laid over everything else (with_hud_full).
+layout(set = 0, binding = 5) uniform texture2D hud_full;
 layout(push_constant) uniform Mode {
     uint with_base;
     // Contrast adaptive sharpening of the DLSS output (AMD's RCAS), 0 = off, 1 = the most.
     float sharpness;
+    uint with_hud_full;
 };
 
 vec3 SrgbToLinear(vec3 c) {
@@ -151,6 +155,10 @@ void main() {
         }
     } else {
         encoded = clamp(hud.rgb + (1.0 - hud.a) * base, 0.0, 1.0);
+    }
+    if (with_hud_full != 0u) {
+        const vec4 full = texelFetch(sampler2D(hud_full, linear_sampler), pos, 0);
+        encoded = clamp(full.rgb + (1.0 - full.a) * encoded, 0.0, 1.0);
     }
     // The game keeps its frame red / blue swapped; its final copy to the display buffer, which
     // this pass stands in for, swaps them back.

@@ -135,7 +135,8 @@ void LogMessage(sl::LogType type, const char* msg) {
     } else if (type == sl::LogType::eWarn) {
         LOG_WARNING(Render_Vulkan, "Streamline: {}", text);
     } else {
-        LOG_INFO(Render_Vulkan, "Streamline: {}", text);
+        // NGX's info lines are most of a log; kept at debug level (log_filter to see them).
+        LOG_DEBUG(Render_Vulkan, "Streamline: {}", text);
     }
 }
 

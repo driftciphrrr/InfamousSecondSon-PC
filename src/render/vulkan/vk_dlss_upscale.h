@@ -39,6 +39,9 @@ struct CompositeJob {
     vk::ImageView out_view;
     vk::Extent2D size;
     float sharpness; ///< RCAS on the DLSS output, 0 = off (g_sharpness).
+    /// The HUD drawn at the output size this frame (color attachment layout), or null.
+    vk::Image hud_full_image;
+    vk::ImageView hud_full_view;
 };
 /// Records the composite (barriers and dispatch) into `cmdbuf`.
 void RecordComposite(vk::CommandBuffer cmdbuf, const CompositeJob& job);
@@ -68,6 +71,33 @@ public:
     /// the game changed come from the layer, the rest from the full size DLSS output.
     void KeepBase(vk::CommandBuffer cmdbuf, vk::Image target, vk::Format format, vk::Extent2D size);
 
+    /// The HUD at the output size: the draws after the game resets depth at the end of its frame
+    /// (the HUD, menus, text) go into these instead of its render-size target, so text is drawn
+    /// at the window's resolution, not scaled up. Resolve: made if needed and cleared, left in
+    /// the attachment layouts. Depth has the format of the game's depth target.
+    struct HudTargets {
+        vk::ImageView color;
+        vk::ImageView depth;
+        vk::Extent2D size;
+        bool has_stencil;
+    };
+    HudTargets PrepareHud(vk::CommandBuffer cmdbuf, vk::Format color_format,
+                          vk::Format depth_format);
+    /// Rasterizer: a draw went into the HUD targets this frame.
+    void HudDrawn() {
+        hud_drawn = true;
+    }
+    /// Presenter, before TakeJob: the full size HUD was drawn into for this frame.
+    bool HudPending() const {
+        return hud_drawn && hud_color && hud_size == image_size;
+    }
+    vk::Image HudImage() const {
+        return hud_color ? static_cast<vk::Image>(hud_color->image) : vk::Image{};
+    }
+    vk::Extent2D HudSize() const {
+        return hud_size;
+    }
+
     /// Flip: this frame's DLSS output is waiting.
     bool Ready() const {
         return ready;
@@ -94,6 +124,12 @@ private:
     vk::Extent2D base_size{};
     vk::Format base_format{};
     bool base_valid{}; ///< This frame's target was filled (else it was cleared).
+    std::unique_ptr<Target> hud_color;
+    std::unique_ptr<Target> hud_depth;
+    vk::Format hud_color_format{};
+    vk::Format hud_depth_format{};
+    vk::Extent2D hud_size{};
+    bool hud_drawn{};
     vk::Extent2D output_size{};
     vk::Extent2D image_size{};
     bool ready{};

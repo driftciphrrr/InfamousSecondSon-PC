@@ -37,7 +37,7 @@ void KeyManager::SetInstance(std::shared_ptr<KeyManager> instance) {
 // ------------------- Load / Save -------------------
 bool KeyManager::TransferTrophyKey() {
     try {
-        auto path = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "config.toml";
+        auto path = Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "config.toml";
         if (!std::filesystem::exists(path)) {
             return false;
         }
@@ -71,7 +71,7 @@ bool KeyManager::TransferTrophyKey() {
 
 bool KeyManager::LoadFromFile() {
     try {
-        const auto userDir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        const auto userDir = Common::FS::GetUserPath(Common::FS::PathType::SystemDir);
         const auto keysPath = userDir / "keys.json";
 
         if (!std::filesystem::exists(keysPath)) {
@@ -114,7 +114,7 @@ bool KeyManager::LoadFromFile() {
 
 bool KeyManager::SaveToFile() {
     try {
-        const auto userDir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        const auto userDir = Common::FS::GetUserPath(Common::FS::PathType::SystemDir);
         const auto keysPath = userDir / "keys.json";
 
         json j;

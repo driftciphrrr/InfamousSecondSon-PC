@@ -538,8 +538,10 @@ bool Rasterizer::DlssResolve() {
                                        false, vk::Format::eR32Sfloat);
     const auto color_eval = eval_image(*in, vk::ImageLayout::eShaderReadOnlyOptimal, false,
                                        in->info.pixel_format);
+    const u32 span = scheduler.BeginGpuSpan(cmdbuf);
     const bool evaluated =
         Dlss::Evaluate(cmdbuf, color_eval, motion_eval, depth_eval, target, jx, jy, false);
+    scheduler.EndGpuSpan(cmdbuf, span, 0);
     // Streamline binds its own compute state: nothing may be taken as still bound.
     scheduler.GetDynamicState().Invalidate();
     if (!evaluated) {

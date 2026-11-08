@@ -676,6 +676,13 @@ public:
     }
 
     /// Returns the current command buffer tick.
+    /// GPU time of one piece of the frame (kind 0 DLSS evaluate, 1 composite + post pass): a pair in the given
+    /// (current, directly recorded) command buffer, summed by kind and logged every 10 s.
+    /// Begin returns NoSpan when no pair is free; End then does nothing.
+    static constexpr u32 NoSpan = ~0u;
+    u32 BeginGpuSpan(vk::CommandBuffer cmdbuf);
+    void EndGpuSpan(vk::CommandBuffer cmdbuf, u32 pair, u32 kind);
+
     [[nodiscard]] u64 CurrentTick() const noexcept {
         return work_semaphore.CurrentTick();
     }
@@ -803,6 +810,23 @@ private:
     static constexpr u32 NumTimestampPairs = 256;
     /// Timestamp queries, two for each command buffer measured, used in turn.
     vk::UniqueQueryPool timestamp_pool;
+    /// GPU spans (BeginGpuSpan): their own pairs, read once the command buffer is done.
+    static constexpr u32 NumSpanPairs = 64;
+    static constexpr u32 NumSpanKinds = 2;
+    vk::UniqueQueryPool span_pool;
+    u32 next_span_pair{};
+    struct PendingSpan {
+        u64 tick;
+        u32 pair;
+        u32 kind;
+    };
+    std::deque<PendingSpan> pending_spans;
+    std::array<double, NumSpanKinds> span_us{};
+    std::array<u64, NumSpanKinds> span_count{};
+    u64 span_report_frame{};
+    std::chrono::steady_clock::time_point last_span_report{};
+    std::mutex span_mutex;
+    void CollectGpuSpans();
     double timestamp_period_ns{};
     u64 timestamp_mask{};
     u32 next_timestamp_pair{};

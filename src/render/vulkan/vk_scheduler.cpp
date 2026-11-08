@@ -152,6 +152,16 @@ void Scheduler::MeasureGpuTime() {
         return;
     }
     timestamp_pool = std::move(pool);
+    {
+        const vk::QueryPoolCreateInfo span_ci = {
+            .queryType = vk::QueryType::eTimestamp,
+            .queryCount = NumSpanPairs * 2,
+        };
+        if (auto [span_result, span] = instance.GetDevice().createQueryPoolUnique(span_ci);
+            span_result == vk::Result::eSuccess) {
+            span_pool = std::move(span);
+        }
+    }
     timestamp_period_ns = physical_device.getProperties().limits.timestampPeriod;
     timestamp_mask = valid_bits >= 64 ? ~u64{0} : (u64{1} << valid_bits) - 1;
 
@@ -1039,6 +1049,7 @@ void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value) {
 
     work_semaphore.Refresh();
     CollectGpuTimes();
+    CollectGpuSpans();
     if (work_profile) {
         CollectWorkTimes();
     }
@@ -1236,6 +1247,74 @@ void DynamicState::Commit(const Instance& instance, const RecordCmd& cmdbuf) {
         // theirs, as draws always did before binding only pipelines that changed.
         dirty_state.graphics_pipeline = true;
     }
+}
+
+} // namespace Render::Vk
+
+namespace Render::Vk {
+
+u32 Scheduler::BeginGpuSpan(vk::CommandBuffer cmdbuf) {
+    std::scoped_lock lock{span_mutex};
+    if (!span_pool || pending_spans.size() + 1 >= NumSpanPairs) {
+        return NoSpan;
+    }
+    const u32 pair = next_span_pair;
+    next_span_pair = (next_span_pair + 1) % NumSpanPairs;
+    cmdbuf.resetQueryPool(*span_pool, pair * 2, 2);
+    // Written once everything recorded before is done: the span is its own work only.
+    cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *span_pool, pair * 2);
+    return pair;
+}
+
+void Scheduler::EndGpuSpan(vk::CommandBuffer cmdbuf, u32 pair, u32 kind) {
+    if (pair == NoSpan || kind >= NumSpanKinds) {
+        return;
+    }
+    std::scoped_lock lock{span_mutex};
+    cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *span_pool, pair * 2 + 1);
+    pending_spans.push_back({CurrentTick(), pair, kind});
+}
+
+void Scheduler::CollectGpuSpans() {
+    std::scoped_lock lock{span_mutex};
+    while (!pending_spans.empty() && work_semaphore.IsFree(pending_spans.front().tick)) {
+        const auto span = pending_spans.front();
+        pending_spans.pop_front();
+        std::array<u64, 2> times{};
+        const auto result = instance.GetDevice().getQueryPoolResults(
+            *span_pool, span.pair * 2, 2, sizeof(times), times.data(), sizeof(u64),
+            vk::QueryResultFlagBits::e64);
+        const u64 start = times[0] & timestamp_mask;
+        const u64 end = times[1] & timestamp_mask;
+        if (result == vk::Result::eSuccess && end > start) {
+            span_us[span.kind] += static_cast<double>(end - start) * timestamp_period_ns / 1000.0;
+            ++span_count[span.kind];
+        }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (last_span_report == std::chrono::steady_clock::time_point{}) {
+        last_span_report = now;
+        span_report_frame = Common::Perf::FrameNumber();
+        return;
+    }
+    if (now - last_span_report < std::chrono::seconds{10}) {
+        return;
+    }
+    last_span_report = now;
+    const u64 frame = Common::Perf::FrameNumber();
+    const double frames = static_cast<double>(std::max<u64>(frame - span_report_frame, 1));
+    span_report_frame = frame;
+    static constexpr std::array<const char*, NumSpanKinds> names{"DLSS evaluate",
+                                                                 "DLSS composite and post pass"};
+    for (u32 kind = 0; kind < NumSpanKinds; ++kind) {
+        if (span_count[kind] != 0) {
+            LOG_INFO(Render_Vulkan, "GPU span a frame: {} {:.2f} ms ({:.2f} ms each)", names[kind],
+                     span_us[kind] / 1000.0 / frames,
+                     span_us[kind] / 1000.0 / static_cast<double>(span_count[kind]));
+        }
+    }
+    span_us = {};
+    span_count = {};
 }
 
 } // namespace Render::Vk

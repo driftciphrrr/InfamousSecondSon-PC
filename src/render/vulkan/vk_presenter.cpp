@@ -909,9 +909,11 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     runtime.FlushBarriers();
 
     if (dlss_job) {
+        const u32 span = draw_scheduler.BeginGpuSpan(cmdbuf);
         Dlss::RecordComposite(cmdbuf, *dlss_job);
         pp_settings.srgb_input = false;
         pp_pass.Render(cmdbuf, dlss_job->out_view, dlss_job->size, *frame, pp_settings);
+        draw_scheduler.EndGpuSpan(cmdbuf, span, 1);
     } else {
         image_view = fsr_pass.Render(cmdbuf, image_view, image_size,
                                      {frame->width, frame->height}, fsr_settings, frame->is_hdr);

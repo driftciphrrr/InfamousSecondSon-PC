@@ -4333,6 +4333,31 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         state.height = hud_size.height;
         state.num_layers = 1;
         static_cast<Dlss::Upscaler*>(hud_upscaler)->HudDrawn();
+        // The HUD targets are outside the texture cache's tracking: a new pass on them waits for
+        // the one before (the depth reset, or a HUD pass a barrier split).
+        const auto& open = scheduler.GetRenderState();
+        const bool same_pass = scheduler.OpenRenderPass() != 0 && open.num_color_attachments > 0 &&
+                               open.color_attachments[0].image_view == hud_color_view;
+        if (!same_pass) {
+            scheduler.EndRendering();
+            constexpr auto stages = vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+                                    vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                    vk::PipelineStageFlagBits2::eLateFragmentTests;
+            const vk::MemoryBarrier2 barrier{
+                .srcStageMask = stages,
+                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+                                 vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                .dstStageMask = stages,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                                 vk::AccessFlagBits2::eColorAttachmentWrite |
+                                 vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                 vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+            };
+            scheduler.Cmd().pipelineBarrier2(vk::DependencyInfo{
+                .memoryBarrierCount = 1,
+                .pMemoryBarriers = &barrier,
+            });
+        }
     }
 
     if (verify_memo && !(state == render_memo.state)) {

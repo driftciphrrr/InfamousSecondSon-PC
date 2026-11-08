@@ -493,6 +493,9 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
           // position_guard = false leaves the character skinning shader's far-off vertices as
           // they are (Shader::PositionGuard; the Betty fire scene hung a GTX 1650 without it).
           std::tuple{"position_guard", "INFAMOUS_POSITION_GUARD", true},
+          // hud_full_size = false draws the HUD and text at the render size again while DLSS
+          // upscales (scaled up with the frame, softer).
+          std::tuple{"hud_full_size", "INFAMOUS_HUD_FULL_SIZE", true},
           // debug_profiler = true samples where the busiest threads spend their time, for the log.
           std::tuple{"debug_profiler", "INFAMOUS_SAMPLER", false}}) {
         bool enabled = default_on;

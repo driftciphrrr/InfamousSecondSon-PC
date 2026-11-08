@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <deque>
 #include <memory>
 
@@ -129,7 +130,7 @@ private:
     vk::Format hud_color_format{};
     vk::Format hud_depth_format{};
     vk::Extent2D hud_size{};
-    bool hud_drawn{};
+    std::atomic<bool> hud_drawn{}; ///< Draw thread sets, presenter reads.
     vk::Extent2D output_size{};
     vk::Extent2D image_size{};
     bool ready{};

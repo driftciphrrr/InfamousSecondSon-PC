@@ -43,12 +43,10 @@ static auto UserPaths = [] {
         // First start after the move from %APPDATA%: the player's own files come along (copied:
         // the old folder stays as it was), the console's internal ones are made new.
         if (!std::filesystem::exists(user_dir / "settings.ini", ec) &&
-            std::filesystem::exists(old_dir / "settings.ini", ec)) {
+            std::filesystem::exists(old_dir / "settings.ini", ec)) try {
             std::filesystem::create_directories(user_dir / SYSTEM_DIR, ec);
             const auto copy_options = std::filesystem::copy_options::recursive |
                                       std::filesystem::copy_options::skip_existing;
-            std::filesystem::copy(old_dir / "settings.ini", user_dir / "settings.ini",
-                                  copy_options, ec);
             std::filesystem::copy(old_dir / "input_config", user_dir / "input_config",
                                   copy_options, ec);
             for (const char* name : {"game_path.txt", "game_path_CUSA00223.txt", "play_time.txt",
@@ -58,6 +56,7 @@ static auto UserPaths = [] {
             }
             // Saves of this game only, byte for byte.
             for (const auto& entry : std::filesystem::directory_iterator(old_dir / "home", ec)) {
+                const auto user_home = user_dir / HOME_DIR / entry.path().filename();
                 for (const char* title : {"CUSA00223", "CUSA00004"}) {
                     const auto from = entry.path() / "savedata" / title;
                     if (std::filesystem::is_directory(from, ec)) {
@@ -67,7 +66,17 @@ static auto UserPaths = [] {
                         std::filesystem::copy(from, to, copy_options, ec);
                     }
                 }
+                if (std::filesystem::exists(user_home, ec)) {
+                    // As a new user's folder is made (UserManager::CreateDefaultUsers).
+                    std::filesystem::create_directories(user_home / "trophy", ec);
+                    std::filesystem::create_directories(user_home / "inputs", ec);
+                }
             }
+            // Last: its presence marks the copy as made.
+            std::filesystem::copy(old_dir / "settings.ini", user_dir / "settings.ini",
+                                  copy_options, ec);
+        } catch (...) {
+            // Runs before logging: a failed copy just leaves the new folder to start fresh.
         }
     }
 

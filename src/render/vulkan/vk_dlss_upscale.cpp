@@ -436,7 +436,7 @@ Upscaler::HudTargets Upscaler::PrepareHud(vk::CommandBuffer cmdbuf, vk::Format c
 CompositeJob Upscaler::TakeJob(vk::ImageView hud_view) {
     ready = false;
     const bool with_base = std::exchange(base_valid, false);
-    const bool with_hud = std::exchange(hud_drawn, false) && hud_color && hud_size == image_size;
+    const bool with_hud = hud_drawn.exchange(false) && hud_color && hud_size == image_size;
     return CompositeJob{
         .pipeline = pipeline.get(),
         .layout = pipeline_layout.get(),

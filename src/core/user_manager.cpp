@@ -131,7 +131,7 @@ static void MoveFolder(fs::path const& _from, fs::path const& _to) {
     }
 }
 
-static void CheckAndMigrateSaves(TransferOption option) {
+[[maybe_unused]] static void CheckAndMigrateSaves(TransferOption option) {
     auto const new_save_dir = EmulatorSettings.GetHomeDir() / "1000" / "savedata";
     auto const old_save_dir =
         Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "savedata" / "1";
@@ -160,7 +160,7 @@ static void CheckAndMigrateSaves(TransferOption option) {
     }
 }
 
-static void CheckAndMigrateTrophies(TransferOption option) {
+[[maybe_unused]] static void CheckAndMigrateTrophies(TransferOption option) {
     auto const user_dir = EmulatorSettings.GetHomeDir() / "1000";
     auto const old_trophy_base_dir =
         Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "game_data";
@@ -262,11 +262,8 @@ Users UserManager::CreateDefaultUsers() {
             std::filesystem::create_directory(user_dir / "savedata");
             std::filesystem::create_directory(user_dir / "trophy");
             std::filesystem::create_directory(user_dir / "inputs");
-            if (u.user_id == 1000) {
-                TransferOption user_choice = AskMigrationOption();
-                CheckAndMigrateSaves(user_choice);
-                CheckAndMigrateTrophies(user_choice);
-            }
+            // Saves from the old %APPDATA% folder are copied at start (Common::FS UserPaths); the
+            // emulator's own "Save Migration" question from its older layout is never asked.
         }
     }
 

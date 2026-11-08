@@ -2108,8 +2108,10 @@ Value IREmitter::ImageSampleRaw(const Value& image_handle, const Value& sampler_
 }
 
 Value IREmitter::ImageSampleImplicitLod(const Value& handle, const Value& coords, const F32& bias,
-                                        const Value& offset, TextureInstInfo info) {
-    return Inst(Opcode::ImageSampleImplicitLod, Flags{info}, handle, coords, bias, offset);
+                                        const Value& offset, const F32& lod_clamp,
+                                        TextureInstInfo info) {
+    return Inst(Opcode::ImageSampleImplicitLod, Flags{info}, handle, coords, bias, offset,
+                lod_clamp);
 }
 
 Value IREmitter::ImageSampleExplicitLod(const Value& handle, const Value& coords, const F32& lod,
@@ -2119,9 +2121,9 @@ Value IREmitter::ImageSampleExplicitLod(const Value& handle, const Value& coords
 
 Value IREmitter::ImageSampleDrefImplicitLod(const Value& handle, const Value& coords,
                                             const F32& dref, const F32& bias, const Value& offset,
-                                            TextureInstInfo info) {
+                                            const F32& lod_clamp, TextureInstInfo info) {
     return Inst(Opcode::ImageSampleDrefImplicitLod, Flags{info}, handle, coords, dref, bias,
-                offset);
+                offset, lod_clamp);
 }
 
 Value IREmitter::ImageSampleDrefExplicitLod(const Value& handle, const Value& coords,

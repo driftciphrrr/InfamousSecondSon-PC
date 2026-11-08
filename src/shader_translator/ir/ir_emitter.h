@@ -377,7 +377,7 @@ public:
 
     [[nodiscard]] Value ImageSampleImplicitLod(const Value& handle, const Value& body,
                                                const F32& bias, const Value& offset,
-                                               TextureInstInfo info);
+                                               const F32& lod_clamp, TextureInstInfo info);
 
     [[nodiscard]] Value ImageSampleExplicitLod(const Value& handle, const Value& body,
                                                const F32& lod, const Value& offset,
@@ -385,7 +385,8 @@ public:
 
     [[nodiscard]] Value ImageSampleDrefImplicitLod(const Value& handle, const Value& body,
                                                    const F32& dref, const F32& bias,
-                                                   const Value& offset, TextureInstInfo info);
+                                                   const Value& offset, const F32& lod_clamp,
+                                                   TextureInstInfo info);
 
     [[nodiscard]] Value ImageSampleDrefExplicitLod(const Value& handle, const Value& body,
                                                    const F32& dref, const F32& lod,

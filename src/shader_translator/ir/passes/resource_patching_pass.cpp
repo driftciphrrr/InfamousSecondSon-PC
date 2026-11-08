@@ -833,12 +833,12 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
             if (explicit_lod) {
                 return ir.ImageSampleDrefExplicitLod(handle, coords, dref, lod, offset, inst_info);
             }
-            return ir.ImageSampleDrefImplicitLod(handle, coords, dref, bias, offset, inst_info);
+            return ir.ImageSampleDrefImplicitLod(handle, coords, dref, bias, offset, lod_clamp, inst_info);
         }
         if (explicit_lod) {
             return ir.ImageSampleExplicitLod(handle, coords, lod, offset, inst_info);
         }
-        return ir.ImageSampleImplicitLod(handle, coords, bias, offset, inst_info);
+        return ir.ImageSampleImplicitLod(handle, coords, bias, offset, lod_clamp, inst_info);
     }();
 
     auto converted = ApplyReadNumberConversionVec4(ir, texel, image.GetNumberConversion());

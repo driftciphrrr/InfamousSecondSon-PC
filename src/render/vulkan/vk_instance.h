@@ -205,6 +205,11 @@ public:
     }
 
     /// Returns true when VK_AMD_shader_image_load_store_lod is supported.
+    /// MinLod image operands: the GCN sample_cl instructions' LOD clamp.
+    bool IsShaderMinLodSupported() const {
+        return features.shaderResourceMinLod;
+    }
+
     bool IsImageLoadStoreLodSupported() const {
         return image_load_store_lod;
     }

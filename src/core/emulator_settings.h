@@ -307,7 +307,7 @@ struct InputSettings {
     Setting<bool> motion_controls_enabled{true}; // specific
     Setting<bool> use_unified_input_config{true};
     Setting<std::string> default_controller_id{""};
-    Setting<bool> background_controller_input{false}; // specific
+    Setting<bool> background_controller_input{true}; // specific
     Setting<bool> ime_accessibility_enabled{false};   // specific
     Setting<bool> ime_url_mail_short_panel{false};    // specific
     Setting<bool> is_circle_enter{false};             // specific
@@ -389,9 +389,10 @@ struct GPUSettings {
     Setting<u32> internal_screen_height{720};
     Setting<bool> null_gpu{false};
     Setting<bool> copy_gpu_buffers{false};
-    Setting<u32> readbacks_mode{GpuReadbacksMode::Disabled};
+    // Precise: the game reads back what the GPU wrote (fire, particles and power effects need it).
+    Setting<u32> readbacks_mode{GpuReadbacksMode::Precise};
     Setting<bool> readback_linear_images_enabled{false};
-    Setting<bool> direct_memory_access_enabled{false};
+    Setting<bool> direct_memory_access_enabled{true};
     Setting<bool> dump_shaders{false};
     Setting<bool> patch_shaders{false};
     Setting<u32> vblank_frequency{60};
@@ -402,7 +403,7 @@ struct GPUSettings {
     Setting<u32> fps_limit{45};
     Setting<bool> hdr_allowed{false};
     Setting<bool> fsr_enabled{false};
-    Setting<bool> rcas_enabled{true};
+    Setting<bool> rcas_enabled{false};
     Setting<int> rcas_attenuation{250};
     Setting<bool> userfaultfd{false};
     Setting<bool> inline_fetch_shader{false};

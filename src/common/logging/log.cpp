@@ -63,7 +63,8 @@ void VLog(Class log_class, Level level, const char* file, int line, const char* 
     // source location only for warnings and worse, where it helps find the cause.
     static constexpr std::array level_tags{"TRACE", "DEBUG", "INFO ", "WARN ", "ERROR", "FATAL",
                                            "OFF  "};
-    std::string_view thread = Common::GetCurrentThreadName();
+    std::string thread_name = Common::GetCurrentThreadName();
+    std::string_view thread = thread_name;
     if (thread.starts_with("InfamousSecondSon:")) {
         thread.remove_prefix(sizeof("InfamousSecondSon:") - 1);
     }

@@ -814,6 +814,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
                         : inst_info.force_level0 ? ir.Imm32(0.0f)
                                                  : IR::F32{};
     const IR::F32 lod_clamp = inst_info.has_lod_clamp ? get_addr_reg(addr_reg++) : IR::F32{};
+    info.uses_lod_clamp |= bool(inst_info.has_lod_clamp);
 
     auto texel = [&] -> IR::Value {
         if (is_msaa) {

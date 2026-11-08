@@ -149,6 +149,9 @@ struct Info : InfoPersistent {
 
     bool has_storage_images{};
     bool has_discard{};
+    /// Some sample has a LOD clamp (MinLod operand and capability; only then, so that shaders
+    /// without one translate byte for byte as before: hand-written game shaders depend on it).
+    bool uses_lod_clamp{};
     bool has_image_gather{};
     bool has_image_query{};
     bool has_flatbuf{};

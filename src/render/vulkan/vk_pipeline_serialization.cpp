@@ -45,9 +45,9 @@ std::string ShaderBinaryKey(u64 pgm_hash, size_t perm_idx) {
 // they are played, at up to a few hundred milliseconds each.
 // dlss_lod_bias = off translates as the build before the bias: same key, same cache.
 constexpr std::string_view ShaderCacheRevisionNoBias =
-    "ee42372657621d64d517c066659054812a90e572-legacymad-rsq-drawfields-nojitter-minlod";
+    "ee42372657621d64d517c066659054812a90e572-legacymad-rsq-drawfields-nojitter-minlod2";
 constexpr std::string_view ShaderCacheRevisionBias =
-    "ee42372657621d64d517c066659054812a90e572-legacymad-rsq-drawfields-nojitter-scenelodbias3-minlod";
+    "ee42372657621d64d517c066659054812a90e572-legacymad-rsq-drawfields-nojitter-scenelodbias3-minlod2";
 } // Anonymous namespace
 
 std::string_view PipelineCacheRevision() {

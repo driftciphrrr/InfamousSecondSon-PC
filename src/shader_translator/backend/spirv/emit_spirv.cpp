@@ -264,7 +264,7 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
     ctx.AddCapability(spv::Capability::Image1D);
     ctx.AddCapability(spv::Capability::Sampled1D);
     ctx.AddCapability(spv::Capability::ImageQuery);
-    if (profile.supports_min_lod) {
+    if (profile.supports_min_lod && info.uses_lod_clamp) {
         ctx.AddCapability(spv::Capability::MinLod);
     }
     ctx.AddCapability(spv::Capability::Int8);

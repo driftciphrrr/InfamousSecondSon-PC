@@ -72,7 +72,7 @@ struct ImageOperands {
     /// GCN *_cl samples' LOD clamp (the game streams mips: finer ones may not be there yet).
     /// Last, as SPIR-V orders operands by mask bit.
     void AddMinLod(EmitContext& ctx, const IR::Value& lod_clamp) {
-        if (!lod_clamp.IsEmpty() && ctx.profile.supports_min_lod) {
+        if (!lod_clamp.IsEmpty() && ctx.profile.supports_min_lod && ctx.info.uses_lod_clamp) {
             Add(spv::ImageOperandsMask::MinLod, ctx.Def(lod_clamp));
         }
     }

@@ -163,7 +163,8 @@ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // DLSS's jitter for the scene's draws (vk_dlss.h), 0 for the rest.
     const auto [jitter_x, jitter_y] = Dlss::SceneJitter(regs);
     push_data.jitter_x = jitter_x;
-    push_data.jitter_y = jitter_y;
+    // Vertex shaders don't read the jitter any more: this slot is the pixel shaders' LOD bias.
+    push_data.jitter_y = Dlss::SceneLodBias(regs);
     return push_data;
 }
 

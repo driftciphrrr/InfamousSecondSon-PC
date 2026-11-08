@@ -602,7 +602,6 @@ private:
     struct RecentSampler {
         AmdGpu::Sampler sharp{};
         bool is_depth{};
-        u32 bias_bits{}; ///< g_extra_lod_bias it was made with.
         u64 tick = ~u64{0};
         vk::Sampler handle{};
     };

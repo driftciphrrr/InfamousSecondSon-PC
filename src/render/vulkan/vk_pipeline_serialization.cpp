@@ -13,6 +13,7 @@
 #include "common/serdes.h"
 #include "shader_translator/frontend/fetch_shader.h"
 #include "shader_translator/info.h"
+#include "shader_translator/resource.h"
 #include "shader_translator/shader_fixes.h"
 #include "render/cache_storage.h"
 #include "render/vulkan/vk_instance.h"
@@ -42,11 +43,15 @@ std::string ShaderBinaryKey(u64 pgm_hash, size_t perm_idx) {
 // and is changed to the next such build whenever it changes again. Keying the cache to every
 // build dropped it with each update, and some games compile hundreds of compute shaders while
 // they are played, at up to a few hundred milliseconds each.
-constexpr std::string_view ShaderCacheRevision = "ee42372657621d64d517c066659054812a90e572-legacymad-rsq-drawfields-nojitter";
+// dlss_lod_bias = off translates as the build before the bias: same key, same cache.
+constexpr std::string_view ShaderCacheRevisionNoBias =
+    "ee42372657621d64d517c066659054812a90e572-legacymad-rsq-drawfields-nojitter";
+constexpr std::string_view ShaderCacheRevisionBias =
+    "ee42372657621d64d517c066659054812a90e572-legacymad-rsq-drawfields-nojitter-scenelodbias3";
 } // Anonymous namespace
 
 std::string_view PipelineCacheRevision() {
-    return ShaderCacheRevision;
+    return Shader::SceneLodBiasInShaders() ? ShaderCacheRevisionBias : ShaderCacheRevisionNoBias;
 }
 
 void RegisterPipelineData(const ComputePipelineKey& key,
@@ -375,7 +380,7 @@ void PipelineCache::WarmUp() {
     std::vector<u8> revision_data{};
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "profile", profile_data);
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "revision", revision_data);
-    const std::string_view revision{ShaderCacheRevision};
+    const std::string_view revision{PipelineCacheRevision()};
     const bool same_build = std::string_view{reinterpret_cast<const char*>(revision_data.data()),
                                              revision_data.size()} == revision;
     Shader::Profile cached_profile{};

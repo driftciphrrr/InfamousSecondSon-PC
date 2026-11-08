@@ -881,15 +881,12 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
     const auto words = std::bit_cast<std::array<u64, 2>>(sharp);
     const u64 quick = (words[0] * 0x9E3779B97F4A7C15ull) ^ (words[1] + u64{is_depth});
     auto& recent = recent_samplers[(quick ^ (quick >> 31)) % recent_samplers.size()];
-    // DLSS's LOD bias is part of the sampler: a new mode gets samplers of its own.
-    const u32 bias_bits = std::bit_cast<u32>(g_extra_lod_bias.load(std::memory_order_relaxed));
-    if (recent.tick == gc_tick && recent.is_depth == is_depth && recent.bias_bits == bias_bits &&
+    if (recent.tick == gc_tick && recent.is_depth == is_depth &&
         std::memcmp(&recent.sharp, &sharp, sizeof(sharp)) == 0) {
         return recent.handle;
     }
     // Compare and plain uses of one S# need separate samplers.
-    const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)),
-                                 u64{is_depth} | (u64{bias_bits} << 1));
+    const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)), u64{is_depth});
     const auto [it, new_sampler] = samplers.try_emplace(hash);
     if (new_sampler) {
         it->second = slot_samplers.Insert(instance, sharp, border_color_base, is_depth);
@@ -900,7 +897,7 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
 
     Sampler& sampler = slot_samplers[it->second];
     sampler_lru_cache.Touch(sampler, gc_tick);
-    recent = {sharp, is_depth, bias_bits, gc_tick, sampler.Handle()};
+    recent = {sharp, is_depth, gc_tick, sampler.Handle()};
     return sampler.Handle();
 }
 
@@ -909,13 +906,11 @@ std::optional<vk::Sampler> TextureCache::FindSampler(const AmdGpu::Sampler& shar
     const auto words = std::bit_cast<std::array<u64, 2>>(sharp);
     const u64 quick = (words[0] * 0x9E3779B97F4A7C15ull) ^ (words[1] + u64{is_depth});
     const auto& recent = recent_samplers[(quick ^ (quick >> 31)) % recent_samplers.size()];
-    const u32 bias_bits = std::bit_cast<u32>(g_extra_lod_bias.load(std::memory_order_relaxed));
-    if (recent.tick == gc_tick && recent.is_depth == is_depth && recent.bias_bits == bias_bits &&
+    if (recent.tick == gc_tick && recent.is_depth == is_depth &&
         std::memcmp(&recent.sharp, &sharp, sizeof(sharp)) == 0) {
         return recent.handle;
     }
-    const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)),
-                                 u64{is_depth} | (u64{bias_bits} << 1));
+    const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)), u64{is_depth});
     const auto it = samplers.find(hash);
     if (it == samplers.end()) {
         return std::nullopt;

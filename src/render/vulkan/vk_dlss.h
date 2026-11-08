@@ -366,6 +366,27 @@ inline void JitterFlipped() {
     }
 }
 
+/// How much sharper than the render size the scene's textures are sampled: log2(render / output)
+/// while upscaling, 0 otherwise. Without NVIDIA's further -1, which assumes many jitter positions:
+/// the game has two.
+inline std::atomic<float> g_scene_lod_bias{0.0f};
+
+/// The bias for a draw: those the upscaler rebuilds, on the scene's depth buffer at the render
+/// size (not the minimap's, at the same address), not fullscreen passes, and not what is drawn
+/// after the resolve into its target (the HUD and effects, which nothing rebuilds: they'd alias).
+/// Doesn't look at depth enables, so that draws toggling them keep making repeats.
+inline float SceneLodBias(const AmdGpu::Regs& regs) {
+    const float bias = g_scene_lod_bias.load(std::memory_order_relaxed);
+    if (bias == 0.0f || regs.depth_buffer.DepthAddress() != DepthAddr ||
+        regs.primitive_type == AmdGpu::PrimitiveType::RectList ||
+        regs.color_buffers[0].Address() == g_hud_layer_addr.load(std::memory_order_relaxed)) {
+        return 0.0f;
+    }
+    const u32 width = g_render_width.load(std::memory_order_relaxed);
+    const u32 pitch = regs.depth_buffer.Pitch();
+    return pitch >= width && pitch < width + 64 ? bias : 0.0f;
+}
+
 /// The offset for a draw: the scene's draws only, those testing against its depth buffer at
 /// the render size (the minimap's 768x768 depth shares the address later in the frame).
 inline std::pair<float, float> SceneJitter(const AmdGpu::Regs& regs) {

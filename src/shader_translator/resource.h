@@ -7,6 +7,8 @@
 #include "shader_translator/ir/type.h"
 #include "render/amdgpu/resource.h"
 
+#include <cstdlib>
+#include <string_view>
 #include <array>
 #include <boost/container/static_vector.hpp>
 
@@ -276,6 +278,16 @@ struct FMaskResource {
 };
 using FMaskResourceList = boost::container::static_vector<FMaskResource, NUM_FMASKS>;
 
+/// settings.ini dlss_lod_bias (INFAMOUS_DLSS_LOD_BIAS): off leaves the upscaler's LOD bias out of
+/// pixel shaders, so their translations are the same as before it existed (and so is the cache key).
+inline bool SceneLodBiasInShaders() {
+    static const bool on = [] {
+        const char* v = std::getenv("INFAMOUS_DLSS_LOD_BIAS");
+        return !(v && std::string_view{v} == "off");
+    }();
+    return on;
+}
+
 struct PushData {
     static constexpr u32 XOffsetIndex = 0;
     static constexpr u32 YOffsetIndex = 1;
@@ -294,6 +306,10 @@ struct PushData {
     /// Added to a vertex shader's clip-space position times w: DLSS's sub-pixel jitter in
     /// place of the game's own (vk_dlss.h). 0 for every draw but the scene's.
     float jitter_x;
+    /// Not read since the jitter went off (EmitEpilogue), so it carries the LOD bias added to pixel
+    /// shaders' implicit-LOD samples (vk_dlss.h SceneLodBias). Keeps its place and name: the block
+    /// is part of every translation, and the hand-written game shaders are used only when a
+    /// translation is the same byte for byte (PipelineCache::GetGameShader).
     float jitter_y;
 
     void AddOffset(u32 binding, u32 offset) {

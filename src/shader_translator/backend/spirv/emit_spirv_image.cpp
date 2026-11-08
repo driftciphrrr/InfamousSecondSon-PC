@@ -153,7 +153,22 @@ Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
     const Id fixed_coords = FixImageCoords<true>(ctx, coords, texture.view_type);
     ImageOperands operands;
-    operands.Add(spv::ImageOperandsMask::Bias, bias);
+    // The upscaler's LOD bias, here and not in the sampler: a sampler's also moves explicit-LOD
+    // reads. Bias operands exist in pixel shaders only, and only for single-sample 1D/2D/3D/Cube
+    // views (SPIR-V; one on another kind is undefined to the driver).
+    Id total_bias = bias;
+    const auto vt = texture.view_type;
+    const bool bias_legal_view =
+        vt == AmdGpu::ImageType::Color1D || vt == AmdGpu::ImageType::Color1DArray ||
+        vt == AmdGpu::ImageType::Color2D || vt == AmdGpu::ImageType::Color2DArray ||
+        vt == AmdGpu::ImageType::Color3D || vt == AmdGpu::ImageType::Cube;
+    if (ctx.hw_stage == HwStage::Fragment && bias_legal_view && SceneLodBiasInShaders()) {
+        const Id scene_bias = ctx.OpLoad(
+            ctx.F32[1], ctx.OpAccessChain(ctx.TypePointer(spv::StorageClass::PushConstant, ctx.F32[1]),
+                                          ctx.push_data_block, ctx.ConstU32(PushData::JitterYIndex)));
+        total_bias = Sirit::ValidId(bias) ? ctx.OpFAdd(ctx.F32[1], bias, scene_bias) : scene_bias;
+    }
+    operands.Add(spv::ImageOperandsMask::Bias, total_bias);
     operands.AddOffset(ctx, texture.view_type, offset);
     const Id sample = ctx.OpImageSampleImplicitLod(result_type, sampled_image, fixed_coords,
                                                    operands.mask, operands.operands);

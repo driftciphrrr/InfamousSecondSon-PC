@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <string_view>
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -117,23 +118,19 @@ void Upscaler::SetOutputSize(u32 width, u32 height, u32 render_width, u32 render
                  render_width, render_height, output_size.width, output_size.height);
         g_hud_layer.store(on, std::memory_order_relaxed);
     }
-    // Textures sampled as sharp as the output: NVIDIA's DLSS guide (3.5) asks for a LOD bias of
-    // log2(render / display) - 1 while DLSS upscales (-1.58 at Quality, -2 at Performance), in
-    // 1/16 steps so small size changes keep the samplers.
+    // Textures sampled as sharp as the output (NVIDIA's DLSS guide, 3.5), in 1/16 steps.
+    // settings.ini dlss_lod_bias = off (INFAMOUS_DLSS_LOD_BIAS=off) turns it off.
     float bias = 0.0f;
-    // Off unless INFAMOUS_DLSS_LOD_BIAS=1: a sampler's bias also moves explicit-LOD reads (Vulkan),
-    // and with it the ground of some areas came out flat grey (2026-10-25).
     static const bool lod_bias_on = [] {
         const char* v = std::getenv("INFAMOUS_DLSS_LOD_BIAS");
-        return v && v[0] == '1';
+        return !(v && std::string_view{v} == "off");
     }();
     if (lod_bias_on && on && g_user_on.load(std::memory_order_relaxed)) {
-        bias = std::round((std::log2(static_cast<float>(render_width) / width) - 1.0f) * 16.0f) /
-               16.0f;
+        bias = std::round(std::log2(static_cast<float>(render_width) / width) * 16.0f) / 16.0f;
     }
-    if (bias != Render::g_extra_lod_bias.load(std::memory_order_relaxed)) {
-        LOG_INFO(Render_Vulkan, "DLSS upscale: texture LOD bias {:.3f}", bias);
-        Render::g_extra_lod_bias.store(bias, std::memory_order_relaxed);
+    if (bias != g_scene_lod_bias.load(std::memory_order_relaxed)) {
+        LOG_INFO(Render_Vulkan, "DLSS upscale: scene texture LOD bias {:.3f}", bias);
+        g_scene_lod_bias.store(bias, std::memory_order_relaxed);
     }
 }
 

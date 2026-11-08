@@ -55,19 +55,26 @@ vec3 SharpenedScene(ivec2 pos, ivec2 size) {
     return clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
 }
 
-vec4 LayerTexel(ivec2 p, ivec2 layer_size) {
-    return texelFetch(sampler2D(hud_layer, linear_sampler), clamp(p, ivec2(0), layer_size - 1),
-                      0);
+// A texel of the HUD layer, or of the layer as it started.
+vec4 LayerTexel(ivec2 p, ivec2 layer_size, bool from_base) {
+    const ivec2 q = clamp(p, ivec2(0), layer_size - 1);
+    return from_base ? texelFetch(sampler2D(layer_base, linear_sampler), q, 0)
+                     : texelFetch(sampler2D(hud_layer, linear_sampler), q, 0);
+}
+
+vec4 LayerTap(vec2 p, bool from_base) {
+    return from_base ? texture(sampler2D(layer_base, linear_sampler), p)
+                     : texture(sampler2D(hud_layer, linear_sampler), p);
 }
 
 // The HUD layer at a point of the output: Catmull-Rom (text and icons sharper than bilinear when
 // the layer is smaller than the output), clamped to its 2x2 neighbourhood so edges don't ring.
 // 1:1 it is the texel itself.
-vec4 SampleLayer(vec2 uv, ivec2 layer_size, bool scaled) {
+vec4 SampleLayer(vec2 uv, ivec2 layer_size, bool scaled, bool from_base) {
     const vec2 texel = uv * vec2(layer_size) - 0.5;
     const vec2 base = floor(texel);
     if (!scaled) {
-        return LayerTexel(ivec2(base + 0.5), layer_size);
+        return LayerTexel(ivec2(base + 0.5), layer_size, from_base);
     }
     const vec2 t = texel - base;
     // Catmull-Rom weights, folded into 3 bilinear taps per axis (9 in all).
@@ -81,20 +88,20 @@ vec4 SampleLayer(vec2 uv, ivec2 layer_size, bool scaled) {
     const vec2 p3 = (base + 2.5) * inv;
     const vec2 p12 = (base + 0.5 + w2 / w12) * inv;
     vec4 sum = vec4(0.0);
-    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p0.x, p0.y)) * w0.x * w0.y;
-    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p12.x, p0.y)) * w12.x * w0.y;
-    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p3.x, p0.y)) * w3.x * w0.y;
-    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p0.x, p12.y)) * w0.x * w12.y;
-    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p12.x, p12.y)) * w12.x * w12.y;
-    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p3.x, p12.y)) * w3.x * w12.y;
-    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p0.x, p3.y)) * w0.x * w3.y;
-    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p12.x, p3.y)) * w12.x * w3.y;
-    sum += texture(sampler2D(hud_layer, linear_sampler), vec2(p3.x, p3.y)) * w3.x * w3.y;
+    sum += LayerTap(vec2(p0.x, p0.y), from_base) * w0.x * w0.y;
+    sum += LayerTap(vec2(p12.x, p0.y), from_base) * w12.x * w0.y;
+    sum += LayerTap(vec2(p3.x, p0.y), from_base) * w3.x * w0.y;
+    sum += LayerTap(vec2(p0.x, p12.y), from_base) * w0.x * w12.y;
+    sum += LayerTap(vec2(p12.x, p12.y), from_base) * w12.x * w12.y;
+    sum += LayerTap(vec2(p3.x, p12.y), from_base) * w3.x * w12.y;
+    sum += LayerTap(vec2(p0.x, p3.y), from_base) * w0.x * w3.y;
+    sum += LayerTap(vec2(p12.x, p3.y), from_base) * w12.x * w3.y;
+    sum += LayerTap(vec2(p3.x, p3.y), from_base) * w3.x * w3.y;
     const ivec2 i = ivec2(base);
-    const vec4 a = LayerTexel(i, layer_size);
-    const vec4 b = LayerTexel(i + ivec2(1, 0), layer_size);
-    const vec4 c = LayerTexel(i + ivec2(0, 1), layer_size);
-    const vec4 d = LayerTexel(i + ivec2(1, 1), layer_size);
+    const vec4 a = LayerTexel(i, layer_size, from_base);
+    const vec4 b = LayerTexel(i + ivec2(1, 0), layer_size, from_base);
+    const vec4 c = LayerTexel(i + ivec2(0, 1), layer_size, from_base);
+    const vec4 d = LayerTexel(i + ivec2(1, 1), layer_size, from_base);
     return clamp(sum, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
 }
 
@@ -125,11 +132,23 @@ void main() {
     const ivec2 layer_size = textureSize(sampler2D(hud_layer, linear_sampler), 0);
     const bool scaled = layer_size != size;
     const vec2 uv = (vec2(pos) + 0.5) / vec2(size);
-    const vec4 hud = SampleLayer(uv, layer_size, scaled);
+    const vec4 hud = SampleLayer(uv, layer_size, scaled, false);
     const vec3 base = SharpenedScene(pos, size);
     vec3 encoded;
     if (with_base != 0u) {
-        encoded = clamp(mix(base, hud.rgb, Changed(uv, layer_size)), 0.0, 1.0);
+        const float changed = Changed(uv, layer_size);
+        if (changed > 0.0) {
+            // Effects drawn after the resolve (rain, wet ground, grading) only exist at the render
+            // size, and taking the layer alone lost the output's detail under them. The detail the
+            // layer lacks (full size output - the layer's start at the same filter) goes back on,
+            // fading out where the change is large enough to be opaque, such as HUD text.
+            const vec3 start = SampleLayer(uv, layer_size, scaled, true).rgb;
+            const vec3 delta = abs(hud.rgb - start);
+            const float opaque = smoothstep(0.1, 0.35, max(max(delta.r, delta.g), delta.b));
+            encoded = clamp(mix(base, hud.rgb + (base - start) * (1.0 - opaque), changed), 0.0, 1.0);
+        } else {
+            encoded = base;
+        }
     } else {
         encoded = clamp(hud.rgb + (1.0 - hud.a) * base, 0.0, 1.0);
     }

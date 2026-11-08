@@ -51,8 +51,8 @@ Sampler::Sampler(const Render::Vk::Instance& instance, const AmdGpu::Sampler& sa
         .addressModeU = LiverpoolToVK::ClampMode(sampler.clamp_x),
         .addressModeV = LiverpoolToVK::ClampMode(sampler.clamp_y),
         .addressModeW = LiverpoolToVK::ClampMode(sampler.clamp_z),
-        .mipLodBias = std::clamp(sampler.LodBias() + g_extra_lod_bias.load(std::memory_order_relaxed),
-                                 -instance.MaxSamplerLodBias(), instance.MaxSamplerLodBias()),
+        .mipLodBias = std::clamp(sampler.LodBias(), -instance.MaxSamplerLodBias(),
+                                 instance.MaxSamplerLodBias()),
         .anisotropyEnable = anisotropy_enable,
         .maxAnisotropy = max_anisotropy,
         // GCN compares per instruction; a plain read of a compare sampler is undefined in Vulkan.

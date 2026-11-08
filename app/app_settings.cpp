@@ -581,6 +581,9 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
           // dlss_preset = auto (default: NVIDIA's transformer model for the mode), k, m, l or j.
           std::tuple{"dlss_preset", "INFAMOUS_DLSS_PRESET",
                      std::array<const char*, 5>{"auto", "k", "m", "l", "j"}},
+          // dlss_lod_bias = on (default) or off: scene textures as sharp as the upscaled output.
+          std::tuple{"dlss_lod_bias", "INFAMOUS_DLSS_LOD_BIAS",
+                     std::array<const char*, 5>{"on", "off", "on", "off", "on"}},
           // dlss_sharpness = off (default), low, medium or high: sharpening of DLSS's picture.
           std::tuple{"dlss_sharpness", "INFAMOUS_DLSS_SHARPNESS",
                      std::array<const char*, 5>{"off", "low", "medium", "high", "off"}}}) {

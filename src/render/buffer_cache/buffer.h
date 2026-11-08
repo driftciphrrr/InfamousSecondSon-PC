@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <string>
 #include <cstddef>
 #include <optional>
 #include <span>
@@ -44,6 +45,9 @@ constexpr vk::BufferUsageFlags ReadFlags =
 constexpr vk::BufferUsageFlags AllFlags =
     ReadFlags | vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eStorageBuffer;
 
+/// Device-lost reports: which recently destroyed buffer a fault address was in.
+std::string DescribeFreedBufferAddress(u64 address);
+
 struct UniqueBuffer {
     explicit UniqueBuffer(vk::Device device, VmaAllocator allocator);
     ~UniqueBuffer();
@@ -53,7 +57,7 @@ struct UniqueBuffer {
 
     UniqueBuffer(UniqueBuffer&& other) noexcept
         : device{other.device}, buffer{std::exchange(other.buffer, VK_NULL_HANDLE)},
-          bda_addr{std::exchange(other.bda_addr, 0)},
+          bda_addr{std::exchange(other.bda_addr, 0)}, bda_size{std::exchange(other.bda_size, 0)},
           allocator{std::exchange(other.allocator, VK_NULL_HANDLE)},
           allocation{std::exchange(other.allocation, VK_NULL_HANDLE)} {}
 
@@ -63,6 +67,7 @@ struct UniqueBuffer {
             device = other.device;
             buffer = std::exchange(other.buffer, VK_NULL_HANDLE);
             bda_addr = std::exchange(other.bda_addr, 0);
+            bda_size = std::exchange(other.bda_size, 0);
             allocator = std::exchange(other.allocator, VK_NULL_HANDLE);
             allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
         }
@@ -77,6 +82,7 @@ struct UniqueBuffer {
     vk::Device device;
     vk::Buffer buffer{};
     vk::DeviceAddress bda_addr{};
+    u64 bda_size{};
     VmaAllocator allocator;
     VmaAllocation allocation{};
 };

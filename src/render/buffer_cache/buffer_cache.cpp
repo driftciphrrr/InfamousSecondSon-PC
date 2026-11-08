@@ -226,6 +226,9 @@ BufferCache::BufferCache(const Render::Vk::Instance& instance_, Render::Vk::Sche
                 describe(*bda_pagetable_buffer, "BDA page table");
             }
         }
+        if (text.empty()) {
+            text = DescribeFreedBufferAddress(address);
+        }
         return text.empty() ? std::string{"in no buffer arena"} : text;
     });
 }

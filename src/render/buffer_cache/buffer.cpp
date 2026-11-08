@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <chrono>
+#include <mutex>
 #include <numeric>
+
+#include <fmt/format.h>
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -71,7 +76,38 @@ UniqueBuffer::~UniqueBuffer() {
     Destroy();
 }
 
+namespace {
+struct FreedBuffer {
+    u64 address;
+    u64 size;
+    std::chrono::steady_clock::time_point when;
+};
+std::mutex freed_mutex;
+std::array<FreedBuffer, 256> freed_buffers{};
+size_t freed_next = 0;
+} // Anonymous namespace
+
+std::string DescribeFreedBufferAddress(u64 address) {
+    std::scoped_lock lock{freed_mutex};
+    std::string text;
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& f : freed_buffers) {
+        if (f.size != 0 && address >= f.address && address < f.address + f.size) {
+            text += fmt::format("{}FREED buffer {:#x}+{:#x} (+{:#x}), {} ms ago; ",
+                                text.empty() ? "" : "or ", f.address, f.size, address - f.address,
+                                std::chrono::duration_cast<std::chrono::milliseconds>(now - f.when)
+                                    .count());
+        }
+    }
+    return text;
+}
+
 void UniqueBuffer::Destroy() {
+    if (bda_addr != 0 && bda_size != 0) {
+        std::scoped_lock lock{freed_mutex};
+        freed_buffers[freed_next] = {bda_addr, bda_size, std::chrono::steady_clock::now()};
+        freed_next = (freed_next + 1) % freed_buffers.size();
+    }
     if (allocation) {
         DeferredFree::Instance().Buffer(allocator, buffer, allocation);
     } else if (buffer) {
@@ -80,6 +116,7 @@ void UniqueBuffer::Destroy() {
     buffer = VK_NULL_HANDLE;
     allocation = VK_NULL_HANDLE;
     bda_addr = 0;
+    bda_size = 0;
 }
 
 void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
@@ -118,6 +155,7 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
         auto bda_result = device.getBufferAddress(bda_info);
         ASSERT_MSG(bda_result != 0, "Failed to get buffer device address");
         bda_addr = bda_result;
+        bda_size = buffer_ci.size;
     }
 }
 

@@ -77,8 +77,17 @@ static constexpr u64 RESIDENCY_CHUNK_SIZE = 256_MB;
 // faulted on it, for at most this many windows of it.
 static constexpr auto HotWindowLife = std::chrono::seconds{5};
 static constexpr size_t MaxHotWindows = 64;
-// A window whose copies ahead go stale is skipped for up to this many chances to copy it.
-static constexpr u8 MaxPrefetchBackoff = 7;
+// A window whose copies ahead go stale is skipped for up to this many chances to copy it (one a
+// fence, several a frame). 7 still copied always-stale windows about once a frame: 26k of 40k
+// copies ahead went stale in 10 s (11-08, 10-17 GB over the bus on the graphics queue).
+// INFAMOUS_PREFETCH_BACKOFF sets it (7 = before).
+static u8 MaxPrefetchBackoffValue() {
+    static const u8 value = [] {
+        const char* env = std::getenv("INFAMOUS_PREFETCH_BACKOFF");
+        return static_cast<u8>(env ? std::clamp(std::atoi(env), 0, 127) : 31);
+    }();
+    return value;
+}
 
 // Small buffers of CPU-modified memory the command buffer already read are copied for the draw
 // rather than uploaded in order. INFAMOUS_SMALL_STREAM=0 turns it off.
@@ -909,7 +918,7 @@ void BufferCache::RatePrefetch(Readback& readback, bool useful) {
     if (useful) {
         hot->backoff = 0;
     } else {
-        hot->backoff = std::min<u8>(static_cast<u8>(hot->backoff * 2 + 1), MaxPrefetchBackoff);
+        hot->backoff = std::min<u8>(static_cast<u8>(hot->backoff * 2 + 1), MaxPrefetchBackoffValue());
         hot->skip = hot->backoff;
     }
 }

@@ -269,6 +269,46 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
             layout.bar_runs.emplace_back(run_start, last_ink + 1);
         }
     }
+    {
+        // The scroll bar's thumb: neutral grey (79 on the 11-06 shot) on its darker track, across
+        // the thumb's columns, the panel left of it darker still. The longest such run of rows.
+        const auto rgb = [&](u32 x, u32 y) {
+            const u32 px = std::min(width - 1, static_cast<u32>(x * scale_x));
+            const u32 py = std::min(height - 1, static_cast<u32>(y * scale_y));
+            const u8* p = pixels.data() + (size_t{py} * pitch_pixels + px) * 4;
+            return std::array<int, 3>{bgra ? p[2] : p[0], p[1], bgra ? p[0] : p[2]};
+        };
+        const auto grey = [&](u32 x, u32 y, int& low) {
+            const auto c = rgb(x, y);
+            low = std::min({c[0], c[1], c[2]});
+            const int high = std::max({c[0], c[1], c[2]});
+            return low >= 45 && high <= 185 && high - low <= 20;
+        };
+        u32 run_start = 0, run = 0, best_start = 0, best = 0;
+        for (u32 y = TrackTop; y < TrackBottom; ++y) {
+            int a = 0, b = 0, c = 0;
+            const auto panel = rgb(1016, y);
+            const int panel_high = std::max({panel[0], panel[1], panel[2]});
+            const bool thumb = grey(ThumbLeft + 3, y, a) && grey((ThumbLeft + ThumbRight) / 2, y, b) &&
+                               grey(ThumbRight - 3, y, c) &&
+                               panel_high + 20 <= std::min({a, b, c});
+            if (thumb) {
+                if (run++ == 0) {
+                    run_start = y;
+                }
+                if (run > best) {
+                    best = run;
+                    best_start = run_start;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        if (best >= 8) {
+            layout.thumb_top = static_cast<float>(best_start);
+            layout.thumb_bottom = static_cast<float>(best_start + best);
+        }
+    }
     // A list's gold text can read as brackets, so this doesn't take the rows away: the menu mouse
     // uses each only on the page it belongs to.
     FindTree(layout, [&](u32 x, u32 y) { return at(x, y) == Gold; });
@@ -307,9 +347,10 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
         }
         LOG_INFO(Render_Vulkan,
                  "Menu probe: {}x{} {} copy, {} text lines, {} rows, row {} selected, diagram "
-                 "{} ({}/{}):{}",
+                 "{} ({}/{}), scroll thumb y {}-{}:{}",
                  width, height, bgra ? "BGRA" : "RGBA", bands.size(), layout.items.size(),
-                 layout.selected, layout.diagram, diagram_left, diagram_right, lines);
+                 layout.selected, layout.diagram, diagram_left, diagram_right, layout.thumb_top,
+                 layout.thumb_bottom, lines);
         LOG_INFO(Render_Vulkan, "Menu probe: prompt boxes L2 {} R2 {} details {} options {} back {}",
                  layout.zones[0], layout.zones[1], layout.zones[2], layout.zones[3],
                  layout.zones[4]);

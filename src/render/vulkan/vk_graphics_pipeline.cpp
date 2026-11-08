@@ -29,6 +29,27 @@ static constexpr std::array LogicalStageToStageBit = {
     vk::ShaderStageFlagBits::eCompute,
 };
 
+bool GraphicsPipeline::IsDepthOnly(const Shader::Info& fs) const {
+    static const bool enabled = [] {
+        const char* env = std::getenv("INFAMOUS_DEPTH_ONLY");
+        return !(env && env[0] == '0');
+    }();
+    if (!enabled || fs.mrt_mask != 0 || key.mrt_mask != 0 || fs.has_discard ||
+        fs.has_storage_images || fs.uses_dma || !fs.buffers.empty() || !fs.images.empty() ||
+        !fs.samplers.empty() || !fs.fmasks.empty()) {
+        return false;
+    }
+    if (std::ranges::any_of(fs.stores.flags, [](u8 f) { return f != 0; })) {
+        return false;
+    }
+    for (u32 i = 0; i < key.num_color_attachments; ++i) {
+        if (key.write_masks[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 GraphicsPipeline::GraphicsPipeline(
     const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
     const Shader::Profile& profile, const GraphicsPipelineKey& key_,
@@ -85,6 +106,18 @@ GraphicsPipeline::GraphicsPipeline(
     for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
         if (infos[stage]) {
             inputs.modules[stage] = modules[stage];
+        }
+    }
+    // A pixel shader that does nothing (the shadow maps' 0x1318ddd4: ~2.7k draws a frame, 1.2 ms
+    // at 2K) on a pass without colour writes: the pipeline gets no fragment stage, so the GPU
+    // only tests and writes depth. Not with discard (NVIDIA's clip distance emulation is one),
+    // outputs, resources or a written colour attachment. INFAMOUS_DEPTH_ONLY=0 keeps it.
+    if (const auto* fs = infos[u32(Shader::SwStage::Fragment)]; fs && IsDepthOnly(*fs)) {
+        inputs.modules[u32(Shader::SwStage::Fragment)] = vk::ShaderModule{};
+        static std::atomic<u32> logged{0};
+        if (logged++ < 4) {
+            LOG_INFO(Render_Vulkan, "Depth only: pixel shader {:#x} does nothing, left out",
+                     fs->pgm_hash);
         }
     }
     const bool is_rect_list = key.prim_type == AmdGpu::PrimitiveType::RectList;

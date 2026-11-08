@@ -75,6 +75,9 @@ std::atomic<bool> g_over_pc_prompt{false};
 std::atomic<bool> g_native{false};
 /// The left press was handled here, so its release is too.
 std::atomic<bool> g_left_handled{false};
+/// The pointer is on the list's scroll bar; a left press on it drags the thumb until released.
+std::atomic<bool> g_over_bar{false};
+std::atomic<bool> g_bar_press{false};
 /// The 1080p y the pointer was at over a row, for clicks (the list may scroll under it).
 std::atomic<float> g_pointer_y{0.0f};
 /// When the selection may be judged again: the last tap's end plus Settle.
@@ -490,6 +493,7 @@ void DrawCardPointer(const Frame& f) {
 }
 
 void ResetHover() {
+    g_over_bar.store(false);
     g_card.store(-1);
     g_over_item.store(false);
     g_over_value.store(false);
@@ -572,9 +576,12 @@ public:
             return;
         }
         const bool list_page = page == Page::List || page == Page::Other;
+        TrackStill(*layout);
+        items_held = false;
         // A probe that misses the rows for a moment (the page fading, a row changing) doesn't
         // take the hover away.
         if (list_page) {
+            items_held = layout->items.empty();
             if (!layout->items.empty()) {
                 held_items = layout->items;
                 held_selected = layout->selected;
@@ -600,7 +607,27 @@ public:
                                      ? layout->selected
                                      : -1);
         }
-        const bool in_list = mouse.x >= 380.0f && mouse.x <= 1005.0f;
+        // The scroll bar right of the list: grabbed and dragged like a PC one (BarDrag).
+        const bool has_thumb = page == Page::List && layout->thumb_top >= 0.0f;
+        const bool over_bar = has_thumb && mouse.x >= Probe::BarGrabLeft &&
+                              mouse.x <= Probe::BarGrabRight &&
+                              mouse.y >= static_cast<float>(Probe::TrackTop) - 6.0f &&
+                              mouse.y <= static_cast<float>(Probe::TrackBottom) + 6.0f;
+        g_over_bar.store(over_bar);
+        const bool pressed_bar = g_bar_press.load() && page == Page::List;
+        if (pressed_bar && !bar_drag) {
+            bar_drag = true;
+            const float h = has_thumb ? layout->thumb_bottom - layout->thumb_top : 40.0f;
+            // Held where it was taken; a press on the track brings the thumb's middle there.
+            bar_grab = has_thumb && mouse.y >= layout->thumb_top && mouse.y <= layout->thumb_bottom
+                           ? mouse.y - layout->thumb_top
+                           : h * 0.5f;
+            bar_step_pending = false;
+        } else if (!pressed_bar && bar_drag) {
+            bar_drag = false;
+            bar_step_pending = false;
+        }
+        const bool in_list = !bar_drag && mouse.x >= 380.0f && mouse.x <= 1005.0f;
         const int hovered = in_list ? ItemAt(*layout, mouse.y) : -1;
         // The PC Settings page: every row is a setting, so a click anywhere on it steps its value
         // (the probe doesn't always see its value text).
@@ -717,9 +744,20 @@ public:
         }
         const bool moved = mouse.x != last_mouse.x || mouse.y != last_mouse.y;
         last_mouse = mouse;
-        bool native = list_page && SteerNative(*layout, mouse, moved);
+        bool native = !bar_drag && list_page && SteerNative(*layout, mouse, moved);
         if (!native && page == Page::List) {
             native = SteerDirect(*layout, hovered, moved);
+            if (bar_drag) {
+                BarDrag(*layout, mouse);
+            }
+        }
+        if (has_thumb && (over_bar || bar_drag)) {
+            // The thumb lit gold under the pointer and while it is held.
+            ImDrawList* list = ImGui::GetForegroundDrawList(viewport);
+            list->AddRectFilled(f(static_cast<float>(Probe::ThumbLeft) - 1.0f, layout->thumb_top),
+                                f(static_cast<float>(Probe::ThumbRight) + 1.0f,
+                                  layout->thumb_bottom),
+                                GameStyle::WithAlpha(GameStyle::Gold, bar_drag ? 0.95f : 0.6f));
         }
         g_native.store(native);
         // The glow is on the row under the pointer at once. The game has no pointer: its selection
@@ -740,7 +778,7 @@ public:
             }
             g_follow.store(true);
         }
-        if (!native) {
+        if (!native && !bar_drag) {
             Steer(*layout);
         }
         DrawHover(*layout, f, hovered, over_value);
@@ -961,10 +999,19 @@ private:
             return true;
         }
         // The script's line number for a line of the picture, while the picture is up to date.
-        if (layout.selected >= 0 && Settled(layout) &&
-            clock_now - direct_seen_at > std::chrono::milliseconds{80}) {
+        // Only from a picture of rows standing still, taken after the selection last changed: one
+        // from a scroll in flight made the PC values land on other rows until it stopped (11-08).
+        if (layout.selected >= 0 && Settled(layout) && !items_held && ListStill() &&
+            clock_now - direct_seen_at > std::chrono::milliseconds{80} &&
+            layout.taken - direct_seen_at > std::chrono::milliseconds{50}) {
             direct_offset = *selection - layout.items[layout.selected].ordinal;
             direct_offset_known = true;
+            direct_offset_at = layout.taken;
+        }
+        if (!OffsetFresh()) {
+            // The rows move (a scroll): the row that comes under a still pointer isn't asked for.
+            direct_hovered = hovered;
+            return true;
         }
         // On coming to a row: keys and the wheel can still move the selection under a pointer that
         // stands still.
@@ -982,19 +1029,141 @@ private:
             act_on_row();
             return true;
         }
-        if (!::Core::GameUi::SetDownStep(target - *selection)) {
+        return StartDirectMove(target, *selection);
+    }
+
+    /// One Down press whose step is the distance to `target` (GameUi::SetDownStep), held until
+    /// the line changes. False if the step can't be set (the D-pad walks instead).
+    bool StartDirectMove(int target, int selection) {
+        if (!::Core::GameUi::SetDownStep(target - selection)) {
             return false;
         }
         direct_busy = true;
         direct_at = Clock::now();
         direct_target = target;
-        direct_from = *selection;
+        direct_from = selection;
         direct_tries = 0;
         direct_down = true;
         g_settled_at.store(std::numeric_limits<Clock::rep>::max());
         // Held until the line changes: a press of one frame can pass the game by.
         Pad()->Button(Button::Down, true);
         return true;
+    }
+
+    /// The probe's rows against the last probe's: standing still for the last two probes, or
+    /// moving (a scroll animating, the page changing).
+    void TrackStill(const Probe::Layout& layout) {
+        if (layout.taken == still_probe) {
+            return;
+        }
+        still_probe = layout.taken;
+        bool same = !layout.items.empty() && layout.items.size() == still_tops.size() &&
+                    layout.selected == still_selected;
+        for (size_t i = 0; same && i < layout.items.size(); ++i) {
+            same = std::abs(layout.items[i].top - still_tops[i]) <= 1.5f;
+        }
+        still_runs = same ? still_runs + 1 : 0;
+        if (!same) {
+            moved_at = layout.taken;
+        }
+        still_tops.resize(layout.items.size());
+        for (size_t i = 0; i < layout.items.size(); ++i) {
+            still_tops[i] = layout.items[i].top;
+        }
+        still_selected = layout.selected;
+    }
+
+    bool ListStill() const {
+        return still_runs >= 1;
+    }
+
+    /// The line offset was taken from rows that stood still after their last move, and they
+    /// still do.
+    bool OffsetFresh() const {
+        return direct_offset_known && ListStill() && !items_held && direct_offset_at > moved_at;
+    }
+
+    /// The scroll bar's thumb held: it follows the pointer. The game's list has no scroll of its
+    /// own (the selection scrolls it), so the selection jumps by as many lines as the thumb is
+    /// from the pointer, learning the thumb's travel a line from each jump, and again once the
+    /// picture shows where the last jump put it.
+    void BarDrag(const Probe::Layout& layout, ImVec2 mouse) {
+        const auto selection = ::Core::GameUi::OptionsSelection();
+        if (!selection || direct_busy || layout.thumb_top < 0.0f || !Settled(layout) ||
+            layout.taken - bar_step_at < std::chrono::milliseconds{40}) {
+            return;
+        }
+        const float thumb_h = std::max(6.0f, layout.thumb_bottom - layout.thumb_top);
+        if (bar_step_pending) {
+            bar_step_pending = false;
+            const int lines = *selection - bar_from_line;
+            const float moved = layout.thumb_top - bar_from_top;
+            if (lines != 0 && std::abs(moved) >= 2.0f) {
+                const float sample = std::abs(moved / static_cast<float>(lines));
+                bar_px_per_line = bar_px_per_line > 0.0f ? 0.5f * (bar_px_per_line + sample)
+                                                         : sample;
+            } else if (lines != 0) {
+                // The thumb didn't move for that jump: it goes by more lines than thought.
+                bar_px_per_line = std::max(2.0f, (bar_px_per_line > 0.0f ? bar_px_per_line
+                                                                         : thumb_h) * 0.5f);
+            }
+        }
+        const float lowest = static_cast<float>(Probe::TrackBottom) - thumb_h;
+        const float want = std::clamp(mouse.y - bar_grab, static_cast<float>(Probe::TrackTop),
+                                      lowest);
+        const float delta = want - layout.thumb_top;
+        const float per_line = bar_px_per_line > 0.0f ? bar_px_per_line : thumb_h;
+        if (std::abs(delta) < std::max(3.0f, per_line * 0.5f)) {
+            return;
+        }
+        const int sign = delta > 0.0f ? 1 : -1;
+        int lines = static_cast<int>(std::lround(delta / per_line));
+        if (lines == 0) {
+            lines = sign;
+        }
+        lines = std::clamp(lines, -48, 48);
+        int target = std::max(0, *selection + lines);
+        // Lines that are headings can't be selected: past them in the jump's direction.
+        const bool pc = ::Core::GameUi::PcPageShown();
+        const int pc_lines = pc ? static_cast<int>(::Core::GameUi::PcValueTexts().size()) : 0;
+        const auto heading = [&](int line) {
+            if (pc) {
+                return ::Core::GameUi::PcRowOfLine(line) < 0;
+            }
+            if (!OffsetFresh() || layout.items.empty()) {
+                return false;
+            }
+            const int first = layout.items.front().ordinal + direct_offset;
+            const int last = layout.items.back().ordinal + direct_offset;
+            if (line < first || line > last) {
+                return false;
+            }
+            return std::ranges::none_of(layout.items, [&](const Probe::Item& item) {
+                return item.ordinal + direct_offset == line;
+            });
+        };
+        if (pc) {
+            target = std::min(target, pc_lines - 1);
+        }
+        for (int i = 0; i < 4 && target >= 0 && heading(target); ++i) {
+            target += sign;
+        }
+        if (pc && (target < 0 || target >= pc_lines || heading(target))) {
+            // A heading at the list's end: back the other way.
+            target = std::clamp(target, 0, pc_lines - 1);
+            for (int i = 0; i < 4 && heading(target); ++i) {
+                target -= sign;
+            }
+        }
+        if (target < 0 || target == *selection) {
+            return;
+        }
+        if (StartDirectMove(target, *selection)) {
+            bar_step_pending = true;
+            bar_from_line = *selection;
+            bar_from_top = layout.thumb_top;
+            bar_step_at = Clock::now();
+        }
     }
 
     /// Moves the game's selection to the clicked row.
@@ -1137,8 +1306,22 @@ private:
             pc_values = ::Core::GameUi::PcValueTexts();
             pc_values_at = now;
         }
-        // The page scrolls: a row of the picture goes by the page's line number.
-        if (!direct_offset_known) {
+        // The page scrolls: a row of the picture goes by the page's line number, known only while
+        // the rows stand still. While they move (the picture a frame or two behind the scroll)
+        // the values are hidden and come back once the rows stop, not drawn on other rows.
+        bool show = OffsetFresh() && !layout.items.empty();
+        if (show) {
+            // The selection gone past the rows shown: the page scrolls on its next frames, before
+            // the picture shows it.
+            if (const auto selection = ::Core::GameUi::OptionsSelection()) {
+                const int first = layout.items.front().ordinal + direct_offset;
+                const int last = layout.items.back().ordinal + direct_offset;
+                show = *selection >= first && *selection <= last;
+            }
+        }
+        const float dt = ImGui::GetIO().DeltaTime;
+        values_alpha = show ? std::min(1.0f, values_alpha + dt / 0.12f) : 0.0f;
+        if (values_alpha <= 0.0f) {
             return;
         }
         ImDrawList* list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
@@ -1154,11 +1337,11 @@ private:
             const char* text = pc_values[line].text.c_str();
             const ImVec2 k = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
             const ImVec2 at = f(981.0f, (item.top + item.bottom) * 0.5f);
+            const ImU32 colour = pc_values[line].locked ? IM_COL32(150, 150, 150, 210)
+                                 : i == layout.selected ? GameStyle::Gold
+                                                        : IM_COL32(236, 236, 236, 255);
             list->AddText(font, size, {at.x - k.x, at.y - k.y * 0.5f},
-                          pc_values[line].locked ? IM_COL32(150, 150, 150, 210)
-                          : i == layout.selected ? GameStyle::Gold
-                                                 : IM_COL32(236, 236, 236, 255),
-                          text);
+                          GameStyle::WithAlpha(colour, values_alpha), text);
         }
     }
 
@@ -1234,6 +1417,24 @@ private:
     int direct_tries = 0;
     bool direct_offset_known = false;
     int direct_offset = 0;
+    Clock::time_point direct_offset_at{};
+    /// TrackStill: the last probe's rows, how many probes in a row they stood still, when they
+    /// last moved; whether this frame's rows are held over from an earlier probe.
+    std::vector<float> still_tops;
+    int still_selected = -2;
+    int still_runs = 0;
+    Clock::time_point still_probe{};
+    Clock::time_point moved_at{};
+    bool items_held = false;
+    float values_alpha = 0.0f;
+    /// BarDrag: the thumb held, where it was taken (pointer y less its top), the last jump.
+    bool bar_drag = false;
+    float bar_grab = 0.0f;
+    bool bar_step_pending = false;
+    int bar_from_line = 0;
+    float bar_from_top = 0.0f;
+    float bar_px_per_line = 0.0f;
+    Clock::time_point bar_step_at{};
     int direct_target = 0;
     int direct_seen = -1;
     Clock::time_point direct_seen_at{};
@@ -1309,6 +1510,11 @@ bool ClickGoesBack() {
 
 bool OnLeftDown() {
     g_left_handled.store(false);
+    if (g_over_bar.load()) {
+        g_bar_press.store(true);
+        g_left_handled.store(true);
+        return true;
+    }
     if (g_over_pc_prompt.load()) {
         ::Core::GameUi::RequestPcPage();
         TapAfter(Button::Triangle, 0);
@@ -1346,6 +1552,7 @@ bool OnLeftDown() {
 }
 
 bool OnLeftUp() {
+    g_bar_press.store(false);
     return g_left_handled.exchange(false);
 }
 
@@ -1434,6 +1641,7 @@ void CancelFollow() {
 
 void Cancel() {
     EndTree();
+    g_bar_press.store(false);
     g_follow.store(false);
     g_pending_step.store(Button::None);
     g_press.store(Press::None);

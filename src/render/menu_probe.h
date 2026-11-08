@@ -35,6 +35,14 @@ constexpr u32 ListBottom = 1000;
 constexpr u32 ListRight = 1010;
 /// Labels and values are told apart by this x.
 constexpr u32 ValueColumn = 690;
+/// The list's scroll bar (measured on the PC Settings page, 11-06): thumb columns, the band a
+/// pointer grabs it in and how far it travels.
+constexpr u32 ThumbLeft = 1026;
+constexpr u32 ThumbRight = 1039;
+constexpr float BarGrabLeft = 1010.0f;
+constexpr float BarGrabRight = 1056.0f;
+constexpr u32 TrackTop = 222;
+constexpr u32 TrackBottom = 990;
 
 struct Item {
     float top;    ///< 1080p y of the text line
@@ -96,6 +104,10 @@ struct Layout {
     /// and Saves", "[P] PC Settings", "LMB Abandon Mission"), split where the gap is wider than
     /// between words.
     std::vector<std::pair<u32, u32>> bar_runs;
+    /// The list's scroll bar thumb (grey, x 1026-1038 in its dark track, y 222-990), 1080p rows;
+    /// -1 when the page has none.
+    float thumb_top = -1.0f;
+    float thumb_bottom = -1.0f;
     std::chrono::steady_clock::time_point taken;
 };
 

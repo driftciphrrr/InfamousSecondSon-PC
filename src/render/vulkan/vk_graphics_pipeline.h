@@ -121,6 +121,7 @@ private:
         std::string debug_str;
     };
 
+    bool IsDepthOnly(const Shader::Info& fs) const;
     void BuildDescSetLayout(bool preloading);
     void Compile(const CompileInputs& inputs);
 

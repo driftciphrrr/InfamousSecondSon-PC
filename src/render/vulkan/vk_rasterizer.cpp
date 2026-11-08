@@ -1158,6 +1158,14 @@ bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 in
                 changed_hw_stages |= 1u << i;
             }
         }
+        // Stages that read V#s from memory (a table the game rewrites between draws) can bind
+        // other buffers with the same registers: their signature decides, as for changed ones.
+        // (12:2x log: a kept pixel shader's constant buffer had moved 3584 bytes.)
+        for (const auto* stage : pipeline->GetStages()) {
+            if (stage && stage->has_flatbuf) {
+                changed_hw_stages |= 1u << static_cast<u32>(stage->hw_stage);
+            }
+        }
         if (last.has_huge_binding) {
             const auto* vertex = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Vertex)];
             changed_hw_stages = vertex ? changed_hw_stages | 1u << static_cast<u32>(vertex->hw_stage)

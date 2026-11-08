@@ -758,6 +758,7 @@ private:
     bool hud_armed{};
     bool hud_phase{};
     bool hud_redirect{};
+    u32 hud_phase_draws{};
     vk::ImageView hud_color_view{};
     vk::ImageView hud_depth_view{};
     vk::Format hud_color_format{};

@@ -1009,8 +1009,11 @@ private:
             direct_offset_at = layout.taken;
         }
         if (!OffsetFresh()) {
-            // The rows move (a scroll): the row that comes under a still pointer isn't asked for.
-            direct_hovered = hovered;
+            // The rows move (a scroll): the row that comes under a still pointer isn't asked for;
+            // one the pointer moved to is, once the rows stand still.
+            if (!moved) {
+                direct_hovered = hovered;
+            }
             return true;
         }
         // On coming to a row: keys and the wheel can still move the selection under a pointer that
@@ -1057,8 +1060,9 @@ private:
             return;
         }
         still_probe = layout.taken;
-        bool same = !layout.items.empty() && layout.items.size() == still_tops.size() &&
-                    layout.selected == still_selected;
+        // The selection moving over still rows (hover) leaves the line offset as it is: only the
+        // rows moving count.
+        bool same = !layout.items.empty() && layout.items.size() == still_tops.size();
         for (size_t i = 0; same && i < layout.items.size(); ++i) {
             same = std::abs(layout.items[i].top - still_tops[i]) <= 1.5f;
         }

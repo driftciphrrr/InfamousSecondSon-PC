@@ -39,6 +39,10 @@ bool GraphicsPipeline::IsDepthOnly(const Shader::Info& fs) const {
         !fs.samplers.empty() || !fs.fmasks.empty()) {
         return false;
     }
+    // NVIDIA's clip distance emulation reads its distances (and discards): any input read keeps it.
+    if (std::ranges::any_of(fs.loads.flags, [](u8 f) { return f != 0; })) {
+        return false;
+    }
     if (std::ranges::any_of(fs.stores.flags, [](u8 f) { return f != 0; })) {
         return false;
     }

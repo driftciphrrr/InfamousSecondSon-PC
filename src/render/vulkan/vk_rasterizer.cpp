@@ -2269,8 +2269,21 @@ void Rasterizer::UpdateHudRedirect(const GraphicsPipeline* pipeline) {
             key.mrt_mask == 1 &&
             regs.color_buffers[0].Address() ==
                 Dlss::g_hud_layer_addr.load(std::memory_order_relaxed);
-        if (!hud_phase && marker) {
+        // The pause menu was still drawn at the render size (11-08: the menu probe copied
+        // 1706x958 in quality): with the game's clock stopped the phase also starts at the first
+        // draw into the layer, and passes into other targets off the scene depth (the pause
+        // screen's own) don't end it. Logged ('HUD in pause') to tell which of those it was.
+        const bool paused = Render::GameMenu::game_paused.load(std::memory_order_relaxed);
+        static std::atomic<u32> pause_lines{0};
+        if (!hud_phase && (marker || (paused && to_hud))) {
             hud_phase = true;
+            hud_phase_draws = 0;
+            if (!marker && pause_lines.load() < 8) {
+                ++pause_lines;
+                LOG_INFO(Render_Vulkan, "HUD in pause: began at a draw into the layer, no depth "
+                                        "reset before it (depth {} scene {})",
+                         depth_valid, scene_depth);
+            }
         }
         if (hud_phase) {
             bool formats_match = true;
@@ -2283,10 +2296,34 @@ void Rasterizer::UpdateHudRedirect(const GraphicsPipeline* pipeline) {
             }
             if (marker || (to_hud && formats_match && (scene_depth || !depth_valid))) {
                 hud_redirect = true;
+                ++hud_phase_draws;
             } else if (key.mrt_mask != 0 && !to_hud) {
-                // Past the HUD: the copy to the display buffer and the next frame.
-                hud_armed = false;
-                hud_phase = false;
+                if (paused && !scene_depth) {
+                    if (pause_lines.load() < 24) {
+                        ++pause_lines;
+                        LOG_INFO(Render_Vulkan,
+                                 "HUD in pause: a pass into {:#x} (depth {}) after {} HUD draws, "
+                                 "going on",
+                                 regs.color_buffers[0].Address(), depth_valid, hud_phase_draws);
+                    }
+                } else {
+                    // Past the HUD: the copy to the display buffer and the next frame.
+                    if (paused && pause_lines.load() < 24) {
+                        ++pause_lines;
+                        LOG_INFO(Render_Vulkan,
+                                 "HUD in pause: ended at a pass into {:#x} on the scene depth "
+                                 "after {} HUD draws",
+                                 regs.color_buffers[0].Address(), hud_phase_draws);
+                    }
+                    hud_armed = false;
+                    hud_phase = false;
+                }
+            } else if (to_hud && paused && pause_lines.load() < 24) {
+                ++pause_lines;
+                LOG_INFO(Render_Vulkan,
+                         "HUD in pause: a draw into the layer kept at render size (format {}, "
+                         "depth {} scene {})",
+                         formats_match, depth_valid, scene_depth);
             }
         }
     }

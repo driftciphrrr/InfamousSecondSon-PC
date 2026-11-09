@@ -48,13 +48,12 @@ namespace Libraries::SaveData {
 
 fs::path SaveInstance::MakeTitleSavePath(Libraries::UserService::OrbisUserServiceUserId user_id,
                                          std::string_view game_serial) {
-    return EmulatorSettings.GetHomeDir() / std::to_string(user_id) / "savedata" / game_serial;
+    return Common::FS::GetSavePath(static_cast<u32>(user_id), game_serial);
 }
 
 fs::path SaveInstance::MakeDirSavePath(OrbisUserServiceUserId user_id, std::string_view game_serial,
                                        std::string_view dir_name) {
-    return EmulatorSettings.GetHomeDir() / std::to_string(user_id) / "savedata" / game_serial /
-           dir_name;
+    return Common::FS::GetSavePath(static_cast<u32>(user_id), game_serial) / dir_name;
 }
 
 uint64_t SaveInstance::GetMaxBlockFromSFO(const PSF& psf) {

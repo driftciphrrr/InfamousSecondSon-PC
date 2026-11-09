@@ -22,6 +22,7 @@
 #include "render/vulkan/vk_pipeline_cache.h"
 #include "render/vulkan/vk_scheduler.h"
 #include "render/texture_cache/texture_cache.h"
+#include "render/game_menu.h"
 
 namespace AmdGpu {
 struct Liverpool;
@@ -756,6 +757,13 @@ private:
     /// the resolve; the phase starts at the draw that resets the scene depth (depth only, always
     /// passing, writing) and ends at the first draw into another colour target.
     bool hud_armed{};
+    /// Repeat draws, draw workers and the render memo skip UpdateHudRedirect, so they wait only
+    /// while HUD draws are redirected (the phase, or the pause menu's rule), not for the whole
+    /// wait for the depth reset: ~44% of Quality frames never showed it and ran 2000 draws the
+    /// slow way (11-09 15:28 log).
+    bool HudBlocksFastPaths() const {
+        return hud_armed && (hud_phase || Render::GameMenu::game_paused.load(std::memory_order_relaxed));
+    }
     bool hud_phase{};
     bool hud_redirect{};
     u32 hud_phase_draws{};

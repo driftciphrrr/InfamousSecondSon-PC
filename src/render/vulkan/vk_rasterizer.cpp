@@ -2395,7 +2395,7 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
     // repeat draws skipped it, the shadow pass that ends the armed state went unseen, and in
     // Quality the workers stayed off for most of the frame (11-09: 'HUD armed' 2.5M draws in 10 s,
     // DLAA faster than Quality).
-    if (repeat_draw.valid && !hud_armed &&
+    if (repeat_draw.valid && !HudBlocksFastPaths() &&
         TryRepeatDraw(regs, is_indexed, index_offset, early_cull, looked_up)) {
         draw_was_repeat = true;
         if (repeat_timing) [[unlikely]] {
@@ -4205,7 +4205,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     render_memo_hit = false;
     render_memo_candidate = false;
     bool verify_memo = false;
-    if (Render::FastPaths::Enabled() && !render_memo_off && !hud_armed) {
+    if (Render::FastPaths::Enabled() && !render_memo_off && !HudBlocksFastPaths()) {
         if (RenderMemoMatches(pipeline)) {
             ++render_memo_hits;
             if (++render_memo_check % 64 != 0) {
@@ -5524,7 +5524,7 @@ bool Rasterizer::RunRepeatStretch() {
         return false;
     };
     // Draw parts don't know about the HUD targets (UpdateHudRedirect).
-    if (hud_armed) {
+    if (HudBlocksFastPaths()) {
         return gate(0);
     }
     if (draw_workers.empty() || !AB_TEST_ON("draw_workers")) {

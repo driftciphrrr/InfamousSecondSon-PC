@@ -604,11 +604,11 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
             }
         }
     }
-    // frames_in_flight = 0 (default), 1 or 2: frames the game may build ahead of the GPU command
+    // frames_in_flight = 0, 1 (default) or 2: frames the game may build ahead of the GPU command
     // thread (AmdGpu::Liverpool::FramesInFlight). 0 is the old wait for the GPU at every frame.
     {
         const auto it = values.find("frames_in_flight");
-        const std::string value = it != values.end() ? Lower(it->second) : "0";
+        const std::string value = it != values.end() ? Lower(it->second) : "1";
         if (value == "0" || value == "1" || value == "2") {
             if (!std::getenv("INFAMOUS_FRAMES_IN_FLIGHT")) {
                 _putenv_s("INFAMOUS_FRAMES_IN_FLIGHT", value.c_str());

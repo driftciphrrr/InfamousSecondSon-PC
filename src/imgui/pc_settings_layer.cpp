@@ -11,7 +11,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <initializer_list>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -434,6 +436,18 @@ void SetUpscaler(bool fsr3, const std::string& mode) {
 }
 
 
+/// Render size changes wait for the pause menu to close (ApplyPendingUpscaler).
+std::mutex g_pending_mutex;
+std::function<void()> g_pending_upscaler;
+void ApplyUpscalerChange(std::function<void()> change) {
+    if (Render::GameMenu::game_paused.load(std::memory_order_relaxed)) {
+        std::scoped_lock lock{g_pending_mutex};
+        g_pending_upscaler = std::move(change);
+        return;
+    }
+    change();
+}
+
 void ApplyLive(const Row& row) {
     const std::string_view key{row.key};
     const bool on = row.values[row.index] == "true";
@@ -459,14 +473,17 @@ void ApplyLive(const Row& row) {
         EmulatorSettings.SetFpsLimit(static_cast<u32>(std::atoi(row.values[row.index].c_str())),
                                      true);
     } else if (key == "render_resolution") {
-        MemoryPatcher::SetRenderScaleLive(std::atoi(row.values[row.index].c_str()));
+        const int percent = std::atoi(row.values[row.index].c_str());
+        ApplyUpscalerChange([percent] { MemoryPatcher::SetRenderScaleLive(percent); });
     } else if (key == "show_fps") {
         EmulatorSettings.SetShowFpsCounter(on, true);
         Overlay::SetSimpleFps(on);
     } else if (key == "dlss") {
         // Any mode, DLAA included: the game's render size changes from its next frame.
         const std::string& mode = row.values[row.index];
-        SetUpscaler(false, mode == "false" ? std::string{} : mode);
+        ApplyUpscalerChange([mode = mode == "false" ? std::string{} : mode] {
+            SetUpscaler(false, mode);
+        });
     } else if (key == "dlss_preset") {
         Render::Vk::Dlss::g_preset.store(Render::Vk::Dlss::PresetFromName(row.values[row.index]),
                                      std::memory_order_relaxed);
@@ -485,7 +502,10 @@ void ApplyLive(const Row& row) {
     } else if (key == "fsr3") {
         // FSR 3 runs in DLSS's place: the same render size switch.
         const std::string& mode = row.values[row.index];
-        SetUpscaler(true, mode == "off" ? std::string{} : mode == "native" ? "dlaa" : mode);
+        ApplyUpscalerChange(
+            [mode = mode == "off" ? std::string{} : mode == "native" ? "dlaa" : mode] {
+                SetUpscaler(true, mode);
+            });
     } else if (key == "fsr3_fg") {
         // The presenter gives or takes FFX's swapchain next frame (Swapchain::ApplyLiveChanges).
         Render::Vk::Fsr3::g_fg_user.store(on, std::memory_order_relaxed);
@@ -1354,6 +1374,17 @@ void SetGameRow(const std::string& key, int index) {
     if (Row* row = FindRow(key); row && index >= 0 &&
                                  index < static_cast<int>(row->values.size())) {
         SetIndex(*row, index);
+    }
+}
+
+void ApplyPendingUpscaler() {
+    std::function<void()> change;
+    {
+        std::scoped_lock lock{g_pending_mutex};
+        change.swap(g_pending_upscaler);
+    }
+    if (change) {
+        change();
     }
 }
 

@@ -2384,7 +2384,11 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
     std::optional<int> early_cull;
     const GraphicsPipeline* looked_up = nullptr;
     const u64 draw_start = repeat_timing ? __rdtsc() : 0;
-    if (repeat_draw.valid &&
+    // While the full-size HUD is armed every draw goes the full way, so UpdateHudRedirect sees it:
+    // repeat draws skipped it, the shadow pass that ends the armed state went unseen, and in
+    // Quality the workers stayed off for most of the frame (11-09: 'HUD armed' 2.5M draws in 10 s,
+    // DLAA faster than Quality).
+    if (repeat_draw.valid && !hud_armed &&
         TryRepeatDraw(regs, is_indexed, index_offset, early_cull, looked_up)) {
         draw_was_repeat = true;
         if (repeat_timing) [[unlikely]] {

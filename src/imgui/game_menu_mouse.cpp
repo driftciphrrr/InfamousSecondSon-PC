@@ -694,13 +694,16 @@ public:
             const float options_x0 = g0 - 12.0f;
             const float options_x1 = g1 + 12.0f;
             const bool over_options = in_run(options_x0, options_x1);
-            over_pc = in_run(p0 - 12.0f, p1 + 12.0f);
+            // "[P] PC Settings" runs off the right edge (its run was 3-34 px wide in the 11-09
+            // logs): the whole space right of the Options prompt is ours there.
+            const float pc_x0 = p1 >= 1910 ? std::min(p0 - 12.0f, g1 + 14.0f) : p0 - 12.0f;
+            over_pc = in_run(pc_x0, p1 + 12.0f);
             if (zone == static_cast<int>(Probe::Zone::OptionsAndSaves)) {
                 zone = -1;
             }
             if (over_pc || over_options) {
                 zone = over_pc ? -1 : static_cast<int>(Probe::Zone::OptionsAndSaves);
-                const float x0 = over_pc ? p0 - 12.0f : options_x0;
+                const float x0 = over_pc ? pc_x0 : options_x0;
                 const float x1 = over_pc ? p1 + 12.0f : options_x1;
                 ImDrawList* list = ImGui::GetForegroundDrawList(viewport);
                 const float breathe =
@@ -1668,6 +1671,9 @@ void SyncPause() {
     // Timelines B and A take the time scale slots the pause menu zeroes; C is slot 0 only.
     const bool paused = scales[1] < 0.01f && scales[2] < 0.01f;
     game_paused.store(paused, std::memory_order_relaxed);
+    if (!paused) {
+        ImGui::PcSettings::ApplyPendingUpscaler();
+    }
     static bool last_paused = false;
     static bool last_mode = false;
     static bool off_sent = false;

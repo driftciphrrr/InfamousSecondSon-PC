@@ -12,6 +12,9 @@ void Unregister();
 
 /// The PC settings page is on screen, taking the keyboard, mouse and controller from the game.
 bool IsOpen();
+/// A render size change asked for while the game's pause menu was up, made now (the menu's
+/// clock runs again): one made with its page open broke the page (11-09).
+void ApplyPendingUpscaler();
 
 /// The pointer is on the "[P] PC Settings" prompt in the game's menu: a click there is the
 /// overlay's, not the menu's Cross.

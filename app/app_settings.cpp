@@ -526,7 +526,10 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         const auto it = values.find("draw_workers");
         std::string value = it != values.end() ? Lower(it->second) : "auto";
         if (value == "auto") {
-            value = std::thread::hardware_concurrency() <= 8 ? "1" : "3";
+            // 5 on 16+ threads (11-09: with 3 the draw thread still made 31% of each run itself,
+            // 2.8 ms a frame, the thread that sets the frame rate, with the PC 44% busy).
+            const u32 threads = std::thread::hardware_concurrency();
+            value = threads <= 8 ? "1" : threads < 16 ? "3" : "5";
         }
         if (value == "1" || value == "2" || value == "3" || value == "4" || value == "5") {
             _putenv_s("INFAMOUS_DRAW_WORKERS", value.c_str());

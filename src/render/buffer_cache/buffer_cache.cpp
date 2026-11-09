@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <intrin.h>
 #include <magic_enum/magic_enum.hpp>
 
 #include "common/ab_test.h"
@@ -1227,7 +1228,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         Common::Perf::Count(Common::Perf::Counter::InOrderUploadsStreamed);
         return CopyToStream(device_addr, size);
     }
+    const u64 long_tick0 = memo ? __rdtsc() : 0;
     EnsureResident(arena, first_block, last_block);
+    const u64 long_tick1 = memo ? __rdtsc() : 0;
     if (is_written) {
         // Before the memory is marked GPU modified, so a game thread about to apply an older copy
         // of it back sees this under the region lock that marking takes.
@@ -1240,10 +1243,17 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         !memory_tracker->IsRegionHotCopied(device_addr, size)) {
         SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
     }
+    const u64 long_tick2 = memo ? __rdtsc() : 0;
     // Buffers written by every draw or dispatch are usually still marked from the last one, and
     // marking them again changes nothing but costs a tree update.
     if (is_written && !gpu_modified_ranges.Contains(device_addr, size)) {
         gpu_modified_ranges.Add(device_addr, size);
+    }
+    if (memo) {
+        const u64 long_tick3 = __rdtsc();
+        written_long_way_ticks[0] += long_tick1 - long_tick0;
+        written_long_way_ticks[1] += long_tick2 - long_tick1;
+        written_long_way_ticks[2] += long_tick3 - long_tick2;
     }
     if (is_written) {
         if (tolerant_writer) [[unlikely]] {

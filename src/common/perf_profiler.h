@@ -36,6 +36,8 @@ enum class Stall : u32 {
     Present,         ///< Presenting a frame to the swapchain.
     FrameWait,       ///< Waiting for a presentation frame to be free to draw the next one into.
     PipeDrain,       ///< GPU command thread waiting for the draw recording thread to run dry.
+    FaultBuffers,    ///< Inside page faults: buffer tracking (copies back counted as readback wait too).
+    FaultImages,     ///< Inside page faults: the texture cache, with the wait for its lock.
     Count,
 };
 

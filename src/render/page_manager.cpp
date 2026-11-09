@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 #include <immintrin.h>
@@ -16,6 +17,7 @@
 #include "common/debug.h"
 #include "common/div_ceil.h"
 #include "common/error.h"
+#include "common/logging/log.h"
 #include "common/multi_level_page_table.h"
 #include "common/perf_profiler.h"
 #include "common/signal_context.h"
@@ -542,6 +544,55 @@ struct SignalImpl : public PageManager::Impl {
             Common::Perf::Count(Common::Perf::Counter::WriteFaultsFollowing);
         }
         recent[page % NumEntries].store(page << 16 | frame, std::memory_order_relaxed);
+        CountFaultBlock(addr);
+    }
+
+    /// Game write faults by 64 KB block, the busiest named every 600 frames: says which memory
+    /// outside the heap and particle arena (opened a block at a time, InvalidateBlock) faults
+    /// often enough to be worth opening the same way.
+    static void CountFaultBlock(VAddr addr) {
+        static constexpr size_t NumEntries = 4096;
+        static constexpr u64 ReportFrames = 600;
+        static std::array<std::atomic<u64>, NumEntries> blocks{};
+        static std::atomic<u64> last_report{0};
+        static std::mutex report_mutex;
+        const u64 block = addr >> 16;
+        auto& entry = blocks[(block ^ (block >> 12)) % NumEntries];
+        u64 seen = entry.load(std::memory_order_relaxed);
+        // Upper 40 bits the block, lower 24 its faults; another block taking the entry restarts it.
+        if ((seen >> 24) == block) {
+            entry.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            entry.store(block << 24 | 1, std::memory_order_relaxed);
+        }
+        const u64 frame = Common::Perf::FrameNumber();
+        u64 last = last_report.load(std::memory_order_relaxed);
+        if (frame < last + ReportFrames || !last_report.compare_exchange_strong(last, frame)) {
+            return;
+        }
+        std::unique_lock lock{report_mutex, std::try_to_lock};
+        if (!lock || last == 0) {
+            return;
+        }
+        std::vector<std::pair<u64, u64>> top;
+        u64 total = 0;
+        for (auto& e : blocks) {
+            const u64 value = e.exchange(0, std::memory_order_relaxed);
+            const u64 count = value & 0xFFFFFF;
+            total += count;
+            if (count != 0) {
+                top.emplace_back(count, value >> 24);
+            }
+        }
+        const size_t shown = std::min<size_t>(top.size(), 10);
+        std::partial_sort(top.begin(), top.begin() + shown, top.end(), std::greater{});
+        std::string text;
+        for (size_t i = 0; i < shown; ++i) {
+            text += fmt::format("{}{:#x} {:.1f}", i ? ", " : "", top[i].second << 16,
+                                static_cast<double>(top[i].first) / (frame - last));
+        }
+        LOG_INFO(Render, "Write faults a frame by 64 KB block ({:.1f} in all, {} blocks): {}",
+                 static_cast<double>(total) / (frame - last), top.size(), text);
     }
 
     /// A thread filling a buffer faults on every page of it, a million times every ten seconds

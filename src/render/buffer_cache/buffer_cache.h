@@ -152,6 +152,11 @@ public:
     [[nodiscard]] std::array<u64, 3> TakeWrittenLongWay() {
         return std::exchange(written_long_way, {});
     }
+    /// rdtsc ticks the written bindings that went the long way spent: residency, syncing (upload
+    /// walk and GPU marking), the GPU-modified range tree.
+    [[nodiscard]] std::array<u64, 3> TakeWrittenLongWayTicks() {
+        return std::exchange(written_long_way_ticks, {});
+    }
 
     /// Written bindings found ready by the memo and not, since the last call.
     [[nodiscard]] std::pair<u64, u64> TakeWrittenMemoStats() {
@@ -428,6 +433,7 @@ private:
     u64 written_memo_misses{};
     /// Why the rest went the long way: not resident, CPU modified, not all marked.
     std::array<u64, 3> written_long_way{};
+    std::array<u64, 3> written_long_way_ticks{};
 
     /// Buffers shaders bound for writing lately, and the game thread faults that read back
     /// memory inside them, for the readback summary: a binding marks all of its memory GPU

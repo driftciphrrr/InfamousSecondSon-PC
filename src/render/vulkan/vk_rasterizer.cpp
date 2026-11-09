@@ -4585,7 +4585,10 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
-    buffer_cache.InvalidateMemory(addr, size, assume_locks);
+    {
+        Common::Perf::ScopedStall stall{Common::Perf::Stall::FaultBuffers};
+        buffer_cache.InvalidateMemory(addr, size, assume_locks);
+    }
     // Most faults are on buffers. With the draw pipeline, a game thread taking the cache's lock
     // for them waited for the draw recording thread, which holds it for every draw: the game's
     // main thread spent two thirds of its time in faults. Images are counted on their pages
@@ -4595,6 +4598,7 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
     if (draw_pipe && !texture_cache.MayHaveImages(pages_start, pages_end - pages_start)) {
         return true;
     }
+    Common::Perf::ScopedStall stall{Common::Perf::Stall::FaultImages};
     const auto cache_lock = LockCacheForGameThread();
     texture_cache.InvalidateMemory(addr, size);
     return true;
@@ -6000,6 +6004,7 @@ void Rasterizer::LogStageBTime() {
         const auto dispatch = [&](u32 i) { return dispatch_ticks[i] * ms_per_tick / frames; };
         const auto [memo_hits, memo_misses] = buffer_cache.TakeWrittenMemoStats();
         const auto long_way = buffer_cache.TakeWrittenLongWay();
+        const auto long_ticks = buffer_cache.TakeWrittenLongWayTicks();
         LOG_INFO(Render_Vulkan, "In-order tasks: {:.0f} fences a frame, {:.2f} ms a frame copying back ahead",
                  fence_count / frames, fence_ticks * ms_per_tick / frames);
         fence_ticks = 0;
@@ -6007,10 +6012,13 @@ void Rasterizer::LogStageBTime() {
         LOG_INFO(Render_Vulkan,
                  "Dispatches ms a frame: lookup {:.2f}, bind {:.2f}, barriers {:.2f}, push {:.2f}, "
                  "record {:.2f}, reset {:.2f}; written buffers a frame: {:.0f} found ready, {:.0f} "
-                 "the long way ({:.0f} not resident, {:.0f} CPU modified, {:.0f} not all marked)",
+                 "the long way ({:.0f} not resident, {:.0f} CPU modified, {:.0f} not all marked; ms resident "
+                 "{:.2f}, sync {:.2f}, ranges {:.2f})",
                  dispatch(0), dispatch(1), dispatch(2), dispatch(3), dispatch(4), dispatch(5),
                  memo_hits / frames, memo_misses / frames, long_way[0] / frames,
-                 long_way[1] / frames, long_way[2] / frames);
+                 long_way[1] / frames, long_way[2] / frames,
+                 long_ticks[0] * ms_per_tick / frames, long_ticks[1] * ms_per_tick / frames,
+                 long_ticks[2] * ms_per_tick / frames);
     }
     dispatch_ticks = {};
     b_ticks = {};

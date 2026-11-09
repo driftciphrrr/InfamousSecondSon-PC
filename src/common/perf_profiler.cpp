@@ -133,6 +133,7 @@ constexpr std::string_view StallNames[] = {
     "texture evict",    "buffer upload",   "buffer download", "readback wait",    "residency",
     "sparse bind",      "page faults",     "page protect",    "gpu page protect", "dma sync",
     "gpu thread busy",  "waiting on game", "present",         "frame wait",       "pipe drain",
+    "fault buffers",    "fault images",
 };
 static_assert(std::size(StallNames) == NumStalls);
 

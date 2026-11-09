@@ -40,12 +40,23 @@ static const char* acb_task_name[] = NAME_ARRAY(ACB_TASK, MAX_NAMES);
 
 namespace {
 
+/// INFAMOUS_COMMANDS_IN_ORDER=0: commands from other threads and flips wait for the draw
+/// recording thread to run dry and run on the GPU command thread, as before.
+bool CommandsInOrder() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("INFAMOUS_COMMANDS_IN_ORDER");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
 /// Times the GPU command thread had to wait for the draw recording thread, by what it was about
 /// to do, logged every 10 s. GPU command thread only.
 struct DrainStats {
     std::array<u32, 256> graphics{};
     std::array<u32, 256> compute{};
     u32 commands{};
+    u32 commands_in_order{};
     u32 submit_done{};
     /// WaitRegMem waits that weren't met at once: on a label or fence the draw recording thread
     /// had yet to write, or on memory the game writes.
@@ -117,6 +128,12 @@ struct DrainStats {
             if (const auto traffic = rasterizer->DrawPipeTraffic(); !traffic.empty()) {
                 LOG_INFO(Render, "Draw pipe: {}", traffic);
             }
+        }
+        if (commands_in_order != 0) {
+            LOG_INFO(Render,
+                     "Commands from other threads over 10 s: {} handed to the draw recording "
+                     "thread in order, not waited for",
+                     commands_in_order);
         }
         if (label_waits != 0 || memory_waits != 0) {
             LOG_INFO(Render,
@@ -220,6 +237,23 @@ void Liverpool::ProcessCommands(bool top_level) {
         }
 
         // Commands from other threads (flips, copies back) work on the caches and the scheduler.
+        // They run on the draw recording thread, in order after every draw handed over before,
+        // where draining this thread for them put them too: this thread goes on with the
+        // game's packets instead of waiting (~1 a frame, ~1.2 ms each, the draw thread then
+        // idle for want of packets, 11-09). INFAMOUS_COMMANDS_IN_ORDER=0: drained as before.
+        if (rasterizer && CommandsInOrder()) {
+            auto* heap = new Common::UniqueFunction<void>(std::move(callback));
+            const bool handed = rasterizer->RunInOrder(
+                [](Render::Vk::Rasterizer&, const u8* data, u32) {
+                    Common::UniqueFunction<void>* command;
+                    std::memcpy(&command, data, sizeof(command));
+                    (*command)();
+                    delete command;
+                },
+                &heap, static_cast<u32>(sizeof(heap)));
+            drain_stats.commands_in_order += handed ? 1 : 0;
+            continue;
+        }
         // Drained right before each: a command sent between a check up front and the loop ran
         // while the draw recording thread was recording, and its flush handed that thread a
         // command buffer of null.
@@ -366,7 +400,10 @@ void Liverpool::Process(std::stop_token stoken) {
                 // The guest hears of submissions being done only when none is left
                 // (WaitGpuIdle, IsGpuIdle), and takes that for leave to reuse the memory their
                 // draws read, so they are made before. Fences and labels drain on their own.
-                if (rasterizer && num_submits == 1 && rasterizer->DrainDrawPipe()) {
+                // With frames in flight, frames retire in order on the draw recording thread
+                // (RetireDecodedFrames) and the guest waits for those, not for idle: no drain.
+                if (rasterizer && num_submits == 1 && FramesInFlight() == 0 &&
+                    rasterizer->DrainDrawPipe()) {
                     ++drain_stats.submit_done;
                 }
                 drain_stats.Report(rasterizer);
@@ -388,7 +425,12 @@ void Liverpool::Process(std::stop_token stoken) {
 
         // Every draw handed over is made before the guest hears the GPU is idle. Its labels and
         // fences are written in order on the draw recording thread.
-        if (rasterizer) {
+        // With frames in flight the guest's next frame waits for an earlier one retired in order
+        // (WaitFramesRetired), not for this: this thread takes the next submission at once while
+        // the draw recording thread still makes this one. Drained here, the two threads took
+        // turns every frame (GPU command thread 47% waiting, draw thread 29% idle, 11-09).
+        const bool overlap = rasterizer && FramesInFlight() > 0;
+        if (rasterizer && !overlap) {
             rasterizer->DrainDrawPipe();
         }
         if (submit_done) {
@@ -409,7 +451,17 @@ void Liverpool::Process(std::stop_token stoken) {
         // a later one wakes this thread again.
         RetireDecodedFrames();
 
-        Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+        if (overlap) {
+            // Idle once the draw recording thread has made everything handed to it.
+            const u8 none = 0;
+            rasterizer->RunInOrder(
+                [](Render::Vk::Rasterizer&, const u8*, u32) {
+                    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+                },
+                &none, 1);
+        } else {
+            Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+        }
     }
 }
 
@@ -534,7 +586,8 @@ bool PipelinedOpcode(PM4ItOpcode opcode, const PM4Header* header, bool guest_mar
         }
         const auto payload = nop->data_block[0];
         if (payload == PM4CmdNop::PayloadType::PatchedFlip) {
-            return false;
+            // Signalled in order on the draw recording thread (CommandsInOrder).
+            return CommandsInOrder();
         }
         return !guest_markers;
     }
@@ -934,7 +987,19 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 case PM4CmdNop::PayloadType::PatchedFlip: {
                     // There is no evidence that GPU CP drives flip events by parsing
                     // special NOP packets. For convenience lets assume that it does.
-                    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                    // Its handlers prepare the frame shown, after the draws before: in order on
+                    // the draw recording thread rather than after waiting for it.
+                    if (rasterizer && CommandsInOrder()) {
+                        const u8 none = 0;
+                        rasterizer->RunInOrder(
+                            [](Render::Vk::Rasterizer&, const u8*, u32) {
+                                Platform::IrqC::Instance()->Signal(
+                                    Platform::InterruptId::GfxFlip);
+                            },
+                            &none, 1);
+                    } else {
+                        Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                    }
                     break;
 
                 }

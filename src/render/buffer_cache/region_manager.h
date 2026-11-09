@@ -98,6 +98,13 @@ inline u64 HotPagesLeftInFrame() {
 inline void BumpHotPageEpoch() {
     hot_page_epoch.fetch_add(1, std::memory_order_relaxed);
 }
+/// Bumped by the command processor's own memory writes (WRITE_DATA, DMA_DATA), in order with the
+/// draws: a small buffer copied for a draw is reused by later draws only within one such span
+/// (BufferCache::CopyToStream).
+inline std::atomic<u64> stream_write_epoch{0};
+inline void BumpStreamWriteEpoch() {
+    stream_write_epoch.fetch_add(1, std::memory_order_relaxed);
+}
 
 /**
  * Allows tracking CPU and GPU modification of pages in a contigious virtual address region.

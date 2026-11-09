@@ -689,6 +689,7 @@ void RunReleaseMem(Render::Vk::Rasterizer& rasterizer, const u8* data, u32 pipe_
 }
 
 void RunWriteData(Render::Vk::Rasterizer& rasterizer, const u8* data, u32) {
+    Render::BumpStreamWriteEpoch();
     const auto* header = reinterpret_cast<const PM4Header*>(data);
     const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(data);
     rasterizer.OnFence();
@@ -697,6 +698,7 @@ void RunWriteData(Render::Vk::Rasterizer& rasterizer, const u8* data, u32) {
 }
 
 void RunDmaData(Render::Vk::Rasterizer& rasterizer, const u8* data, u32) {
+    Render::BumpStreamWriteEpoch();
     const auto* dma_data = reinterpret_cast<const PM4DmaData*>(data);
     if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
         rasterizer.FillBuffer(dma_data->dst_addr_lo, dma_data->NumBytes(), dma_data->data, true);
@@ -1417,6 +1419,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::DmaData: {
+                Render::BumpStreamWriteEpoch();
                 const auto* dma_data = reinterpret_cast<const PM4DmaData*>(header);
                 if (dma_data->dst_addr_lo == 0x3022C || !rasterizer) {
                     break;
@@ -1428,6 +1431,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::WriteData: {
+                Render::BumpStreamWriteEpoch();
                 const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
                 ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
                 if (write_data->wr_one_addr.Value()) {
@@ -1717,6 +1721,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::DmaData: {
+            Render::BumpStreamWriteEpoch();
             const auto* dma_data = reinterpret_cast<const PM4DmaData*>(header);
             if (dma_data->dst_addr_lo == 0x3022C || !rasterizer) {
                 break;
@@ -1829,6 +1834,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::WriteData: {
+            Render::BumpStreamWriteEpoch();
             const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
             ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
             if (write_data->wr_one_addr.Value()) {

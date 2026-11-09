@@ -479,6 +479,7 @@ private:
         u64 epoch{};
         u64 wraps{};
         u64 offset{};
+        u64 cp_epoch{};
     };
     /// Small buffers copied into the stream buffer, for later draws of the same command buffer
     /// that bind the same memory (CopyToStream).

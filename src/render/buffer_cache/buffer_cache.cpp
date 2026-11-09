@@ -1565,12 +1565,14 @@ bool BufferCache::TakeSmallRewriteCopy(VAddr device_addr) {
 // command buffer (the copy's region of the stream buffer lives until that one is done), the same
 // hot page epoch (no new submission or wait where the CPU may have written for the GPU, as for
 // hot pages) and no wrap of the stream buffer. GPU-modified memory never comes here.
-// INFAMOUS_STREAM_DEDUPE=1 turns it on: 44% of the copies reused on the bench, but no
-// measurable gain in draw thread time per draw there (11-03), so off.
+// 44% reused on the bench with no measurable gain there (11-03), but city views made 28k copies a
+// frame, 26k of them of memory already copied that frame, with the draw thread the limit (11-09):
+// on. Also not across a command processor write (WRITE_DATA / DMA_DATA, stream_write_epoch).
+// INFAMOUS_STREAM_DEDUPE=0 turns it off.
 static bool StreamDedupeEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("INFAMOUS_STREAM_DEDUPE");
-        return env && env[0] == '1';
+        return !(env && env[0] == '0');
     }();
     return enabled && AB_TEST_ON("stream_dedupe");
 }
@@ -1579,10 +1581,12 @@ std::pair<const Buffer*, u64> BufferCache::CopyToStream(VAddr device_addr, u32 s
     Common::Perf::Count(Common::Perf::Counter::StreamCopies);
     const u64 tick = scheduler.CurrentTick();
     const u64 epoch = hot_page_epoch.load(std::memory_order_relaxed);
+    const u64 cp_epoch = stream_write_epoch.load(std::memory_order_relaxed);
     auto& entry = stream_copies[((device_addr >> 4) ^ (u64{size} << 7)) % stream_copies.size()];
     const bool dedupe = StreamDedupeEnabled();
     if (dedupe && entry.address == device_addr && entry.size == size && entry.tick == tick &&
-        entry.epoch == epoch && entry.wraps == stream_buffer.Wraps()) {
+        entry.epoch == epoch && entry.cp_epoch == cp_epoch &&
+        entry.wraps == stream_buffer.Wraps()) {
         Common::Perf::Count(Common::Perf::Counter::StreamCopiesReused);
         return {&stream_buffer, entry.offset};
     }
@@ -1590,7 +1594,7 @@ std::pair<const Buffer*, u64> BufferCache::CopyToStream(VAddr device_addr, u32 s
     memory->CopySparseMemory(device_addr, data, size);
     stream_buffer.Commit();
     if (dedupe) {
-        entry = {device_addr, size, tick, epoch, stream_buffer.Wraps(), offset};
+        entry = {device_addr, size, tick, epoch, stream_buffer.Wraps(), offset, cp_epoch};
     }
     return {&stream_buffer, offset};
 }

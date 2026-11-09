@@ -2263,8 +2263,15 @@ void Rasterizer::UpdateHudRedirect(const GraphicsPipeline* pipeline) {
         const auto& key = pipeline->GetGraphicsKey();
         const bool depth_valid = regs.depth_buffer.DepthValid();
         const bool scene_depth = depth_valid && regs.depth_buffer.DepthAddress() == Dlss::DepthAddr;
+        // The scene depth at the render size: the minimap's 3D icons draw on a 768x768 view of the
+        // same memory, with a depth reset of their own that was taken for the HUD's (11-09 trace:
+        // the phase began there, ended at the next minimap draw, and the real HUD came later at
+        // the render size: blurred text, and the armed state ran on).
+        const u32 render_w = Dlss::g_render_width.load(std::memory_order_relaxed);
+        const u32 depth_pitch = regs.depth_buffer.Pitch();
+        const bool scene_full = scene_depth && depth_pitch >= render_w && depth_pitch < render_w + 64;
         // The game resets its depth before the HUD: a depth-only draw that always passes.
-        const bool marker = key.mrt_mask == 0 && scene_depth && regs.depth_control.depth_enable &&
+        const bool marker = key.mrt_mask == 0 && scene_full && regs.depth_control.depth_enable &&
                             regs.depth_control.depth_write_enable &&
                             regs.depth_control.depth_func == AmdGpu::CompareFunc::Always;
         const bool to_hud =
@@ -2284,7 +2291,7 @@ void Rasterizer::UpdateHudRedirect(const GraphicsPipeline* pipeline) {
         // for the marker.
         ++hud_armed_draws;
         const bool other_depth_only = key.mrt_mask == 0 && depth_valid && !scene_depth;
-        if (other_depth_only || (!hud_phase && !paused && hud_armed_draws > 768)) {
+        if (other_depth_only || (!hud_phase && !paused && hud_armed_draws > 2000)) {
             ++hud_disarms[other_depth_only ? 0 : 1];
             hud_armed = false;
             hud_phase = false;
@@ -2314,7 +2321,7 @@ void Rasterizer::UpdateHudRedirect(const GraphicsPipeline* pipeline) {
                     vk::FormatFeatureFlagBits2::eColorAttachment);
                 formats_match = format == hud_color_format && key.color_samples[0] <= 1;
             }
-            if (marker || (to_hud && formats_match && (scene_depth || !depth_valid))) {
+            if (marker || (to_hud && formats_match && (scene_full || !depth_valid))) {
                 hud_redirect = true;
                 ++hud_phase_draws;
             } else if (key.mrt_mask != 0 && !to_hud) {

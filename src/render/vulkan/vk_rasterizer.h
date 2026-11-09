@@ -760,6 +760,8 @@ private:
     bool hud_redirect{};
     u32 hud_phase_draws{};
     u32 hud_armed_draws{};
+    std::array<u64, 20> stretch_gate{};
+    std::chrono::steady_clock::time_point stretch_gate_logged{};
     /// Phases ended at another depth target / without the marker (logged with the DLSS lines).
     std::array<u64, 2> hud_disarms{};
     vk::ImageView hud_color_view{};

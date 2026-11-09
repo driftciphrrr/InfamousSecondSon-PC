@@ -5485,16 +5485,72 @@ void Rasterizer::RunWorkerPart(DrawWorker& w) {
 
 bool Rasterizer::RunRepeatStretch() {
     const auto& last = repeat_draw;
+    // Why no run starts, by draw (logged every 10 s): in Quality the workers ran ~0 times a
+    // frame in busy views, ~15 in DLAA (11-09 15:00 log), cause unknown.
+    const auto gate = [&](u32 why) {
+        ++stretch_gate[why];
+        if (const auto now = std::chrono::steady_clock::now();
+            now - stretch_gate_logged >= std::chrono::seconds{10}) {
+            stretch_gate_logged = now;
+            static constexpr const char* Names[] = {
+                "HUD armed",      "workers off",    "in a run",     "no repeat draw",
+                "no push descs",  "huge binding",   "fast paths off", "trace",
+                "repeats off",    "texture memo off", "needs barrier", "no pass",
+                "other pass",     "skipping",       "too short",    "started",
+                "ends: not a draw", "ends: not looked up", "ends: state changed",
+                "ends: other pipeline"};
+            std::string text;
+            for (u32 i = 0; i < stretch_gate.size(); ++i) {
+                if (stretch_gate[i] != 0) {
+                    text += fmt::format("{}{} {}", text.empty() ? "" : ", ", Names[i],
+                                        stretch_gate[i]);
+                }
+            }
+            LOG_INFO(Render_Vulkan, "Draw workers: draws by why no run started there (10 s): {}",
+                     text);
+            stretch_gate.fill(0);
+        }
+        return false;
+    };
     // Draw parts don't know about the HUD targets (UpdateHudRedirect).
     if (hud_armed) {
-        return false;
+        return gate(0);
     }
-    if (draw_workers.empty() || !AB_TEST_ON("draw_workers") || in_stretch || !last.valid || !last.pipeline ||
-        !last.pipeline->UsesPushDescriptors() || last.has_huge_binding ||
-        !Render::FastPaths::Enabled() || Trace::Active() || repeat_draw_off ||
-        texture_memo_off || needs_barrier || scheduler.OpenRenderPass() == 0 ||
-        scheduler.OpenRenderPass() != last.pass) {
-        return false;
+    if (draw_workers.empty() || !AB_TEST_ON("draw_workers")) {
+        return gate(1);
+    }
+    if (in_stretch) {
+        return gate(2);
+    }
+    if (!last.valid || !last.pipeline) {
+        return gate(3);
+    }
+    if (!last.pipeline->UsesPushDescriptors()) {
+        return gate(4);
+    }
+    if (last.has_huge_binding) {
+        return gate(5);
+    }
+    if (!Render::FastPaths::Enabled()) {
+        return gate(6);
+    }
+    if (Trace::Active()) {
+        return gate(7);
+    }
+    if (repeat_draw_off) {
+        return gate(8);
+    }
+    if (texture_memo_off) {
+        return gate(9);
+    }
+    if (needs_barrier) {
+        return gate(10);
+    }
+    if (scheduler.OpenRenderPass() == 0) {
+        return gate(11);
+    }
+    if (scheduler.OpenRenderPass() != last.pass) {
+        return gate(12);
     }
     // The repeats published behind this draw.
     // Time spent in each phase of a run (logged by LogDrawWorkers).
@@ -5506,7 +5562,7 @@ bool Rasterizer::RunRepeatStretch() {
     };
     const u64 position = draw_pipe->NextPosition();
     if (position < stretch_skip_until) {
-        return false;
+        return gate(13);
     }
     stretch_packets.clear();
     stretch_sizes.clear();
@@ -5534,6 +5590,11 @@ bool Rasterizer::RunRepeatStretch() {
              (!stretch_any_pipeline || !packet_pipeline->UsesPushDescriptors() ||
               !RenderCompatible(packet_pipeline->GetGraphicsKey(),
                                 last.pipeline->GetGraphicsKey())))) {
+            // Why the run ends here, for the gate line.
+            ++stretch_gate[packet_kind != PipeKind::Draw && packet_kind != PipeKind::DrawIndirect ? 16
+                           : !packet.front || !packet_pipeline                              ? 17
+                           : packet.nondynamic_serial != last.nondynamic_serial             ? 18
+                                                                                            : 19];
             break;
         }
         stretch_packets.push_back(data);
@@ -5546,8 +5607,9 @@ bool Rasterizer::RunRepeatStretch() {
     if (count < MinStretchDraws || parts < 2) {
         // Those found are made one by one; the run isn't looked for again within them.
         stretch_skip_until = end_position;
-        return false;
+        return gate(14);
     }
+    ++stretch_gate[15];
     auto& stream_buffer = buffer_cache.GetStreamBuffer();
     // 2 KB a draw, in 256 KB units.
     const u64 stream_share = std::clamp<u64>(

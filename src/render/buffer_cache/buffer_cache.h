@@ -381,6 +381,7 @@ private:
 
         /// Reads of the exposure meter's output let through without waiting.
         u64 released{};
+        u64 released_particle{};
     } readback_stats;
 
     /// Recent small writes of the exposure meter (INFAMOUS_EXPOSURE_STALE_READ=0 turns the

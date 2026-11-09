@@ -401,11 +401,22 @@ bool BufferCache::ReleaseTolerantRead(const std::shared_ptr<Readback>& readback)
     if (!enabled || readback->Done() || readback->stale || readback->copies.empty()) {
         return false;
     }
+    // Particle arena reads (INFAMOUS_PARTICLE_STALE_READ=0 off): the game's main thread waited ~2 ms
+    // for each, ~21% of its time (11-09), with the draw threads idle. Read late by design
+    // (ApplyParticleLateRead), it gets the last copy back, the fresh one written in when done.
+    static const bool particle_stale = [] {
+        const char* env = std::getenv("INFAMOUS_PARTICLE_STALE_READ");
+        return !(env && env[0] == '0');
+    }();
+    const VAddr arena_lo = g_particle_arena_lo.load(std::memory_order_relaxed);
+    const VAddr arena_hi = g_particle_arena_hi.load(std::memory_order_relaxed);
+    const bool in_arena = particle_stale && arena_lo != 0 && readback->start >= arena_lo &&
+                          readback->end <= arena_hi;
     // The game reads the exposure meter's output right after the work that writes it, a GPU
     // round trip of a few ms on its main thread every frame. On a PS4 such a read early sees
     // what was in memory before; here it gets the last value copied back, and the fresh one is
     // written in when its copy is done. Only if every byte to copy back is that output.
-    {
+    if (!in_arena) {
         const auto now = std::chrono::steady_clock::now();
         std::scoped_lock lock{tolerant_mutex};
         for (const auto& copy : readback->copies) {
@@ -428,6 +439,7 @@ bool BufferCache::ReleaseTolerantRead(const std::shared_ptr<Readback>& readback)
     }
     finished_readbacks_cv.notify_one();
     ++readback_stats.released;
+    readback_stats.released_particle += in_arena ? 1 : 0;
     return true;
 }
 
@@ -689,14 +701,13 @@ void BufferCache::PrefetchReadbacks() {
                  "as they kept going stale, {} windows tracked; game threads waited {:.2f} ms on "
                  "average for this thread to take theirs up, {:.1f} command buffers were in "
                  "flight then, and {:.0f}% were of memory the one being recorded hadn't touched; "
-                 "{} exposure reads let through stale",
+                 "{} exposure and arena reads let through stale ({} arena)",
                  readback_stats.on_fault + readback_stats.joined, readback_stats.joined,
                  readback_stats.prefetched, readback_stats.written_ahead, readback_stats.skipped,
                  hot_windows.size(), static_cast<double>(readback_stats.pickup_ns) / pickups / 1e6,
                  static_cast<double>(readback_stats.in_flight) / pickups,
                  static_cast<double>(readback_stats.untouched) * 100.0 / pickups,
-
-                 readback_stats.released);
+                 readback_stats.released, readback_stats.released_particle);
         {
             const double waits =
                 static_cast<double>(std::max<u64>(g_fault_waits.exchange(0), 1));

@@ -12,6 +12,9 @@
 #include <fstream>
 #include <memory>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "render/vulkan/vk_common.h"
 
 #include <stb_image_write.h>
@@ -231,10 +234,16 @@ TextureReplacer::TextureReplacer(const Render::Vk::Instance& instance_, Render::
 TextureReplacer::~TextureReplacer() = default;
 
 void TextureReplacer::ScanReplacements() {
+    // The key pictures that come with the app (next to the exe: they stayed behind in the old
+    // data folder when it moved, 11-08), then the player's own, which win.
+    std::wstring exe(MAX_PATH, L' ');
+    exe.resize(GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size())));
+    const auto shipped_dir = std::filesystem::path(exe).parent_path() / "tex_replace" / "dds";
     const auto replace_dir =
         Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "textures" / "replace";
     std::error_code error;
-    for (const auto& entry : std::filesystem::directory_iterator{replace_dir, error}) {
+    for (const auto& dir : {shipped_dir, replace_dir})
+    for (const auto& entry : std::filesystem::directory_iterator{dir, error}) {
         const auto& path = entry.path();
         const auto name = path.filename().string();
         if (path.extension() != ".dds" || name.size() < 16) {

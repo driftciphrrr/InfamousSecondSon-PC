@@ -759,6 +759,9 @@ private:
     bool hud_phase{};
     bool hud_redirect{};
     u32 hud_phase_draws{};
+    u32 hud_armed_draws{};
+    /// Phases ended at another depth target / without the marker (logged with the DLSS lines).
+    std::array<u64, 2> hud_disarms{};
     vk::ImageView hud_color_view{};
     vk::ImageView hud_depth_view{};
     vk::Format hud_color_format{};

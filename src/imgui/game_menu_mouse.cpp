@@ -1093,6 +1093,39 @@ private:
     /// picture shows where the last jump put it.
     void BarDrag(const Probe::Layout& layout, ImVec2 mouse) {
         const auto selection = ::Core::GameUi::OptionsSelection();
+        if (selection && !direct_busy && ::Core::GameUi::PcPageShown()) {
+            // PC Settings: every row is known, so the pointer's place on the track names the row
+            // at once and the selection goes straight there, frame by frame, with no waiting for
+            // the picture (the stepwise way below was jerky, 11-09). The thumb's top runs from
+            // y 224 (first rows) to 921 (last), 52 px tall (11-09 log).
+            constexpr float ThumbTopFirst = 224.0f, ThumbTopLast = 921.0f;
+            const float thumb_h = layout.thumb_top >= 0.0f
+                                      ? std::max(6.0f, layout.thumb_bottom - layout.thumb_top)
+                                      : 52.0f;
+            const float last_top = std::max(ThumbTopFirst + 1.0f,
+                                            static_cast<float>(Probe::TrackBottom) - thumb_h -
+                                                (static_cast<float>(Probe::TrackBottom) - 974.0f));
+            const float top_span = std::min(ThumbTopLast, last_top) - ThumbTopFirst;
+            const float fraction =
+                std::clamp((mouse.y - bar_grab - ThumbTopFirst) / top_span, 0.0f, 1.0f);
+            const auto texts = ::Core::GameUi::PcValueTexts();
+            std::vector<int> row_lines;
+            for (int line = 0; line < static_cast<int>(texts.size()); ++line) {
+                if (::Core::GameUi::PcRowOfLine(line) >= 0) {
+                    row_lines.push_back(line);
+                }
+            }
+            if (row_lines.empty()) {
+                return;
+            }
+            const int row = static_cast<int>(
+                std::lround(fraction * static_cast<float>(row_lines.size() - 1)));
+            const int target = row_lines[row];
+            if (target != *selection) {
+                StartDirectMove(target, *selection);
+            }
+            return;
+        }
         if (!selection || direct_busy || layout.thumb_top < 0.0f || !Settled(layout) ||
             layout.taken - bar_step_at < std::chrono::milliseconds{40}) {
             return;
@@ -1310,37 +1343,83 @@ private:
             pc_values = ::Core::GameUi::PcValueTexts();
             pc_values_at = now;
         }
-        // The page scrolls: a row of the picture goes by the page's line number, known only while
-        // the rows stand still. While they move (the picture a frame or two behind the scroll)
-        // the values are hidden and come back once the rows stop, not drawn on other rows.
-        bool show = OffsetFresh() && !layout.items.empty();
-        if (show) {
-            // The selection gone past the rows shown: the page scrolls on its next frames, before
-            // the picture shows it.
-            if (const auto selection = ::Core::GameUi::OptionsSelection()) {
-                const int first = layout.items.front().ordinal + direct_offset;
-                const int last = layout.items.back().ordinal + direct_offset;
-                show = *selection >= first && *selection <= last;
+        // The page scrolls: a row of the picture goes by the page's line number. Rows standing
+        // still give it (anchors: each row's y and line); while they scroll, the rows are found
+        // again by how far the whole list moved, so the values ride along with them instead of
+        // going away (11-09: values blinked out on every scroll).
+        if (OffsetFresh() && !layout.items.empty()) {
+            anchors.clear();
+            for (const auto& item : layout.items) {
+                anchors.emplace_back(item.top, item.ordinal + direct_offset);
             }
+            values_offset = direct_offset;
+            values_shift = 0.0f;
+            values_speed = 0.0f;
+            values_probe = layout.taken;
+            values_known = true;
+        } else if (values_known && layout.taken != values_probe && !layout.items.empty() &&
+                   !items_held) {
+            // The shift that lines the most rows up with the anchors (rows are 35 px apart).
+            int best = 0;
+            float best_shift = 0.0f;
+            int best_offset = 0;
+            for (const auto& item : layout.items) {
+                for (const auto& [top, line] : anchors) {
+                    const float shift = item.top - top;
+                    if (std::abs(shift) > 450.0f) {
+                        continue;
+                    }
+                    int matched = 0;
+                    for (const auto& other : layout.items) {
+                        matched += std::ranges::any_of(anchors, [&](const auto& a) {
+                                       return std::abs(other.top - shift - a.first) <= 3.0f;
+                                   })
+                                       ? 1
+                                       : 0;
+                    }
+                    if (matched > best ||
+                        (matched == best && std::abs(shift - values_shift) <
+                                                std::abs(best_shift - values_shift))) {
+                        best = matched;
+                        best_shift = shift;
+                        best_offset = line - item.ordinal;
+                    }
+                }
+            }
+            const float dt_probe = std::chrono::duration<float>(layout.taken - values_probe).count();
+            if (best >= std::max<int>(2, static_cast<int>(layout.items.size()) / 2)) {
+                values_speed = dt_probe > 0.0f ? (best_shift - values_shift) / dt_probe : 0.0f;
+                values_shift = best_shift;
+                values_offset = best_offset;
+            } else {
+                values_known = false;
+            }
+            values_probe = layout.taken;
         }
         const float dt = ImGui::GetIO().DeltaTime;
-        values_alpha = show ? std::min(1.0f, values_alpha + dt / 0.12f) : 0.0f;
-        if (values_alpha <= 0.0f) {
+        values_alpha = values_known ? std::min(1.0f, values_alpha + dt / 0.12f)
+                                    : std::max(0.0f, values_alpha - dt / 0.06f);
+        if (values_alpha <= 0.0f || layout.items.empty()) {
             return;
         }
+        // The picture is a frame or two old: moving rows are drawn where they are by now.
+        const float age = std::min(0.04f, std::chrono::duration<float>(now - layout.taken).count());
+        const float lead = OffsetFresh() ? 0.0f : values_speed * age;
         ImDrawList* list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
         ImFont* font = ImGui::Core::GetGameMenuFont();
         const float size = 28.0f * f.scale;
         for (int i = 0; i < static_cast<int>(layout.items.size()); ++i) {
             const auto& item = layout.items[i];
-            const int line = item.ordinal + direct_offset;
+            const int line = item.ordinal + values_offset;
+            const float mid = (item.top + item.bottom) * 0.5f + lead;
             if (line < 0 || line >= static_cast<int>(pc_values.size()) ||
-                pc_values[line].text.empty()) {
+                pc_values[line].text.empty() || mid < static_cast<float>(Probe::ListTop) ||
+                mid > static_cast<float>(Probe::TrackBottom)) {
                 continue;
             }
             const char* text = pc_values[line].text.c_str();
             const ImVec2 k = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
-            const ImVec2 at = f(981.0f, (item.top + item.bottom) * 0.5f);
+            const ImVec2 at = f(981.0f, mid);
             const ImU32 colour = pc_values[line].locked ? IM_COL32(150, 150, 150, 210)
                                  : i == layout.selected ? GameStyle::Gold
                                                         : IM_COL32(236, 236, 236, 255);
@@ -1431,6 +1510,13 @@ private:
     Clock::time_point moved_at{};
     bool items_held = false;
     float values_alpha = 0.0f;
+    /// DrawPcValues: rows of a still list with their lines, and how the list moved since.
+    std::vector<std::pair<float, int>> anchors;
+    bool values_known = false;
+    int values_offset = 0;
+    float values_shift = 0.0f;
+    float values_speed = 0.0f;
+    Clock::time_point values_probe{};
     /// BarDrag: the thumb held, where it was taken (pointer y less its top), the last jump.
     bool bar_drag = false;
     float bar_grab = 0.0f;

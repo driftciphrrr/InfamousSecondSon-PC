@@ -624,6 +624,7 @@ bool Rasterizer::DlssResolve() {
             hud_scale_y = static_cast<float>(targets.size.height) / static_cast<float>(height);
             hud_upscaler = upscaler;
             hud_armed = true;
+            hud_armed_draws = 0;
         }
     }
     out.flags |= Render::ImageFlagBits::GpuModified;
@@ -652,12 +653,13 @@ bool Rasterizer::DlssResolve() {
                  Dlss::g_jitter_miss_last_pitch.load(std::memory_order_relaxed));
         LOG_INFO(Render_Vulkan,
                  "DLSS HUD layer a frame: {} passes after the resolve, {} with depth, {} with "
-                 "clipping off; preset {}, sharpness {:.2f}",
+                 "clipping off; preset {}, sharpness {:.2f}, full-size HUD ended at a shadow pass {} / without its marker {}",
                  Dlss::g_hud_passes.exchange(0, std::memory_order_relaxed) / 1024,
                  Dlss::g_hud_passes_depth.exchange(0, std::memory_order_relaxed) / 1024,
                  Dlss::g_hud_passes_noclip.exchange(0, std::memory_order_relaxed) / 1024,
                  Dlss::g_preset.load(std::memory_order_relaxed),
-                 Dlss::g_sharpness.load(std::memory_order_relaxed));
+                 Dlss::g_sharpness.load(std::memory_order_relaxed),
+                 std::exchange(hud_disarms[0], 0), std::exchange(hud_disarms[1], 0));
     }
     return true;
 }
@@ -2275,6 +2277,24 @@ void Rasterizer::UpdateHudRedirect(const GraphicsPipeline* pipeline) {
         // screen's own) don't end it. Logged ('HUD in pause') to tell which of those it was.
         const bool paused = Render::GameMenu::game_paused.load(std::memory_order_relaxed);
         static std::atomic<u32> pause_lines{0};
+        // Armed, the draw workers and the render memo are off. The phase ended only at a colour
+        // draw, so the next frame's shadow maps (~3k depth-only draws) ran armed: no worker runs
+        // at all in upscaling modes (11-08/09 logs), the draw thread the limit, DLAA as fast as
+        // Quality. A depth-only draw on another depth target ends it, and so does a long wait
+        // for the marker.
+        ++hud_armed_draws;
+        const bool other_depth_only = key.mrt_mask == 0 && depth_valid && !scene_depth;
+        if (other_depth_only || (!hud_phase && !paused && hud_armed_draws > 768)) {
+            ++hud_disarms[other_depth_only ? 0 : 1];
+            hud_armed = false;
+            hud_phase = false;
+            t_hud_push_scale_x = 1.0f;
+            t_hud_push_scale_y = 1.0f;
+            if (was) {
+                dynamic_state_memo_valid = false;
+            }
+            return;
+        }
         if (!hud_phase && (marker || (paused && to_hud))) {
             hud_phase = true;
             hud_phase_draws = 0;

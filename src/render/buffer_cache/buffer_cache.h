@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <map>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -457,6 +458,8 @@ private:
     VAddr last_written_binding{};
     u64 last_written_binding_size{};
     u64 faults_outside_bindings{};
+    /// Copy-back faults outside those bindings, by 64 KB block.
+    std::map<VAddr, u32> outside_fault_blocks;
     void NoteWrittenBinding(VAddr device_addr, u64 size);
     void NoteReadbackFault(VAddr device_addr);
     std::string WrittenBindingReport();

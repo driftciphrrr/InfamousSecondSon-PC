@@ -464,6 +464,7 @@ void BufferCache::NoteReadbackFault(VAddr device_addr) {
     }
     if (!best) {
         ++faults_outside_bindings;
+        ++outside_fault_blocks[device_addr & ~VAddr{0xFFFF}];
         return;
     }
     ++best->faults;
@@ -481,6 +482,19 @@ std::string BufferCache::WrittenBindingReport() {
     }
     std::ranges::sort(hit, [](const auto& a, const auto& b) { return a.second.faults > b.second.faults; });
     std::string report = fmt::format("{} outside any of 64 KB or more", faults_outside_bindings);
+    if (!outside_fault_blocks.empty()) {
+        std::vector<std::pair<u32, VAddr>> blocks;
+        for (const auto& [block, faults] : outside_fault_blocks) {
+            blocks.emplace_back(faults, block);
+        }
+        std::ranges::sort(blocks, std::greater{});
+        report += " (by 64 KB block:";
+        for (size_t i = 0; i < std::min<size_t>(blocks.size(), 8); ++i) {
+            report += fmt::format(" {:#x} {}", blocks[i].second, blocks[i].first);
+        }
+        report += ")";
+        outside_fault_blocks.clear();
+    }
     for (size_t i = 0; i < std::min<size_t>(hit.size(), 8); ++i) {
         const auto& [base, binding] = hit[i];
         report += fmt::format("; {} in {:#x} ({} KB, bound for writing {} times) at offsets "

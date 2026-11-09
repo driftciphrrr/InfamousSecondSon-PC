@@ -199,6 +199,9 @@ public:
                            AmdGpu::Liverpool* liverpool, u32 sparse_page_shift);
     ~PipelineCache();
 
+    /// The pool sizes of descriptor heaps, for the draw workers' own.
+    static std::span<const vk::DescriptorPoolSize> DescriptorPoolSizes();
+
     void WarmUp();
     void Sync();
 

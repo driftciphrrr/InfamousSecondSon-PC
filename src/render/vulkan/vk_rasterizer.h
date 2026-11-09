@@ -869,6 +869,15 @@ private:
     /// order. A part that meets anything else stops there: stage B replays the parts before,
     /// drops those after and makes the rest of the run itself. See RunRepeatStretch.
     struct DrawWorker;
+    /// INFAMOUS_WORKER_DESC_SETS=0: draws of pipelines past the push descriptor limit stay on
+    /// stage B (workers bind them through descriptor sets of their own heap otherwise).
+    const bool worker_desc_sets = [] {
+        const char* env = std::getenv("INFAMOUS_WORKER_DESC_SETS");
+        return !(env && env[0] == '0');
+    }();
+    [[nodiscard]] bool WorkerCanBind(const Pipeline* pipeline) const {
+        return worker_desc_sets || pipeline->UsesPushDescriptors();
+    }
     /// INFAMOUS_STRETCH_ANY_PIPELINE=0: runs given to draw workers keep to one pipeline.
     const bool stretch_any_pipeline = [] {
         const char* env = std::getenv("INFAMOUS_STRETCH_ANY_PIPELINE");

@@ -236,6 +236,12 @@ struct DynamicState {
         return true;
     }
 
+    /// A descriptor set bound for graphics replaces set 0, pushed descriptors included: the
+    /// next push can't be skipped as the same.
+    void ForgetGraphicsDescriptors() {
+        dirty_state.graphics_descriptors = true;
+    }
+
     /// Commits the dynamic state to the provided command buffer.
     void Commit(const Instance& instance, const RecordCmd& cmdbuf);
 

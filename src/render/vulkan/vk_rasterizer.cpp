@@ -5274,6 +5274,11 @@ void Rasterizer::DrawWorkerLoop(DrawWorker& w, std::stop_token token) {
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     Common::PinCurrentThreadToPerformanceCores();
     DrawPipe::MarkStageB();
+    // Descriptor sets for pipelines past the push descriptor limit (32 on NVIDIA), from a heap
+    // of this thread's own: ~300 draws a frame were left to stage B for want of one.
+    DescriptorHeap desc_heap{instance, scheduler.GetWorkSemaphore(),
+                             PipelineCache::DescriptorPoolSizes()};
+    Pipeline::t_desc_heap = &desc_heap;
     u32 seen = 0;
     while (!token.stop_requested()) {
         u32 job = w.job.load(std::memory_order_acquire);
@@ -5294,6 +5299,7 @@ void Rasterizer::DrawWorkerLoop(DrawWorker& w, std::stop_token token) {
         w.finished.store(seen, std::memory_order_release);
         w.finished.notify_all();
     }
+    Pipeline::t_desc_heap = nullptr;
 }
 
 void Rasterizer::ApplyPacketState(const u8* data, AmdGpu::Regs& regs,
@@ -5540,7 +5546,7 @@ bool Rasterizer::RunRepeatStretch() {
     if (!last.valid || !last.pipeline) {
         return gate(3);
     }
-    if (!last.pipeline->UsesPushDescriptors()) {
+    if (!WorkerCanBind(last.pipeline)) {
         return gate(4);
     }
     if (last.has_huge_binding) {
@@ -5602,7 +5608,7 @@ bool Rasterizer::RunRepeatStretch() {
             packet.nondynamic_serial != last.nondynamic_serial || !packet_pipeline ||
             packet_pipeline->IsCompute() ||
             (packet_pipeline != last.pipeline &&
-             (!stretch_any_pipeline || !packet_pipeline->UsesPushDescriptors() ||
+             (!stretch_any_pipeline || !WorkerCanBind(packet_pipeline) ||
               !RenderCompatible(packet_pipeline->GetGraphicsKey(),
                                 last.pipeline->GetGraphicsKey())))) {
             // Why the run ends here, for the gate line.

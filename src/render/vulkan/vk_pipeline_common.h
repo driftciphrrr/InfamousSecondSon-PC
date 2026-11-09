@@ -94,6 +94,10 @@ public:
         return uses_push_descriptors;
     }
 
+    /// A draw worker's own descriptor heap: sets of pipelines without push descriptors come
+    /// from it on that thread, as the shared one is only for the draw recording thread.
+    static inline thread_local DescriptorHeap* t_desc_heap = nullptr;
+
 protected:
     [[nodiscard]] std::string GetDebugString() const;
 

@@ -161,7 +161,10 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
         return;
     }
 
-    const auto desc_set = desc_heap.Commit(desc_layout);
+    const auto desc_set = (t_desc_heap ? *t_desc_heap : desc_heap).Commit(desc_layout);
+    if (!IsCompute()) {
+        scheduler.GetDynamicState().ForgetGraphicsDescriptors();
+    }
     cmdbuf.updateAndBindDescriptorSet(instance.GetDevice(), bind_point, pipeline_layout, desc_set,
                                       std::span{set_writes.data(), set_writes.size()});
 }

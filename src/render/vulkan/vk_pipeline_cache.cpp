@@ -57,13 +57,18 @@ using Shader::SwStage;
 
 constexpr static auto SpirvVersion1_6 = 0x00010600U;
 
-constexpr static std::array DescriptorHeapSizes = {
+constexpr static std::array DescriptorHeapSizes_ = {
     vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 512},
     vk::DescriptorPoolSize{vk::DescriptorType::eStorageBuffer, 8192},
     vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage, 8192},
     vk::DescriptorPoolSize{vk::DescriptorType::eStorageImage, 1024},
     vk::DescriptorPoolSize{vk::DescriptorType::eSampler, 1024},
 };
+static constexpr auto& DescriptorHeapSizes = DescriptorHeapSizes_;
+
+std::span<const vk::DescriptorPoolSize> PipelineCache::DescriptorPoolSizes() {
+    return DescriptorHeapSizes_;
+}
 
 static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsOutputControl& ctl) {
     u32 num_outputs = 0;

@@ -45,8 +45,10 @@ enum class Mode { Off, Light, Full };
 Mode SamplerMode() {
     static const Mode mode = [] {
         const char* env = std::getenv("INFAMOUS_SAMPLER");
+        // Light by default (11-09): the draw thread and the game's main thread set the frame
+        // rate now, and every session's log should say where they spend it. =0 turns it off.
         if (!env) {
-            return Mode::Off;
+            return Mode::Light;
         }
         return env[0] == '1' ? Mode::Full : env[0] == '2' ? Mode::Light : Mode::Off;
     }();

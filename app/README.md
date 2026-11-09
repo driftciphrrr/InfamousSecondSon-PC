@@ -38,7 +38,7 @@ Everything the app keeps is in `%LOCALAPPDATA%\InfamousSecondSon`:
 | Folder / file | What's in it |
 |---|---|
 | `settings.ini` | All settings |
-| `Saves` | The game's save slots (`infamousssAuto0`, ...) |
+| `Saves` | One folder per game version (`CUSA00223`, `CUSA00004`), its save slots inside |
 | `Controls` | Keyboard, mouse and controller bindings |
 | `Screenshots` | F12 and screenshot key captures |
 | `Logs` | `InfamousSecondSon.log` and frame traces |
@@ -46,8 +46,7 @@ Everything the app keeps is in `%LOCALAPPDATA%\InfamousSecondSon`:
 | `Engine` | Internal files you never need to open |
 
 Older layouts (`system`, `saves\1000\savedata\...`, `input_config`) are moved into this one on the
-first start. On the first start after the move from `%APPDATA%\InfamousSecondSon`, settings,
-controls and this game's saves are copied over; the old folder is left as it was.
+first start.
 
 ## Settings
 

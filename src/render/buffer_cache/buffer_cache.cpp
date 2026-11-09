@@ -401,12 +401,12 @@ bool BufferCache::ReleaseTolerantRead(const std::shared_ptr<Readback>& readback)
     if (!enabled || readback->Done() || readback->stale || readback->copies.empty()) {
         return false;
     }
-    // Particle arena reads (INFAMOUS_PARTICLE_STALE_READ=0 off): the game's main thread waited ~2 ms
+    // Particle arena reads (INFAMOUS_PARTICLE_STALE_READ=1 on; off by default: effects came out partly missing in the user's play, 11-09): the game's main thread waited ~2 ms
     // for each, ~21% of its time (11-09), with the draw threads idle. Read late by design
     // (ApplyParticleLateRead), it gets the last copy back, the fresh one written in when done.
     static const bool particle_stale = [] {
         const char* env = std::getenv("INFAMOUS_PARTICLE_STALE_READ");
-        return !(env && env[0] == '0');
+        return env && env[0] == '1';
     }();
     const VAddr arena_lo = g_particle_arena_lo.load(std::memory_order_relaxed);
     const VAddr arena_hi = g_particle_arena_hi.load(std::memory_order_relaxed);

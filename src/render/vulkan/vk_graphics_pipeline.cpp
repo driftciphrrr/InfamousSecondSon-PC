@@ -34,24 +34,34 @@ bool GraphicsPipeline::IsDepthOnly(const Shader::Info& fs) const {
         const char* env = std::getenv("INFAMOUS_DEPTH_ONLY");
         return !(env && env[0] == '0');
     }();
-    if (!enabled || fs.mrt_mask != 0 || key.mrt_mask != 0 || fs.has_discard ||
-        fs.has_storage_images || fs.uses_dma || !fs.buffers.empty() || !fs.images.empty() ||
-        !fs.samplers.empty() || !fs.fmasks.empty()) {
-        return false;
-    }
-    // NVIDIA's clip distance emulation reads its distances (and discards): any input read keeps it.
-    if (std::ranges::any_of(fs.loads.flags, [](u8 f) { return f != 0; })) {
-        return false;
-    }
-    if (std::ranges::any_of(fs.stores.flags, [](u8 f) { return f != 0; })) {
-        return false;
-    }
-    for (u32 i = 0; i < key.num_color_attachments; ++i) {
-        if (key.write_masks[i]) {
-            return false;
+    // What a pixel shader can change besides its colour outputs: discard (NVIDIA's clip distance
+    // emulation is one), depth / stencil / coverage exports, memory writes. Colour outputs don't
+    // count when no attachment takes them (11-09: none was left out with "no outputs" required;
+    // a GCN pixel shader exports somewhere even when it does nothing).
+    const char* why = nullptr;
+    if (fs.has_discard) {
+        why = "discard";
+    } else if (fs.has_storage_images || fs.uses_dma ||
+               std::ranges::any_of(fs.buffers, [](const auto& b) { return b.is_written; }) ||
+               std::ranges::any_of(fs.images, [](const auto& i) { return i.is_written; })) {
+        why = "memory writes";
+    } else if (fs.stores.GetAny(Shader::IR::Attribute::Depth) ||
+               fs.stores.GetAny(Shader::IR::Attribute::StencilRef) ||
+               fs.stores.GetAny(Shader::IR::Attribute::SampleMask)) {
+        why = "depth/stencil/coverage export";
+    } else {
+        for (u32 i = 0; i < key.num_color_attachments; ++i) {
+            if (key.write_masks[i] && (key.mrt_mask >> i & 1)) {
+                why = "colour written";
+                break;
+            }
         }
     }
-    return true;
+    static std::atomic<u32> logged{0};
+    if (why && fs.pgm_hash == 0x1318ddd4 && logged++ < 2) {
+        LOG_INFO(Render_Vulkan, "Depth only: shadow pixel shader {:#x} kept: {}", fs.pgm_hash, why);
+    }
+    return enabled && !why;
 }
 
 GraphicsPipeline::GraphicsPipeline(

@@ -22,6 +22,11 @@ namespace {
 // world, is kept around for a while: allocating it again for each burst costs more than the
 // memory it holds.
 constexpr u64 RING_IDLE_FRAMES = 1800;
+/// The first blocks of a ring stay much longer: a district's textures streamed in came to 170 MB
+/// in one frame, minutes after the last burst, and allocating its blocks anew (and the first
+/// write to each of their pages) took most of that frame's 60 ms.
+constexpr u64 RING_KEEP_BLOCKS = 12;
+constexpr u64 RING_KEEP_IDLE_FRAMES = 72000;
 constexpr u64 LARGE_IDLE_FRAMES = 600;
 constexpr u64 LARGE_MIN_GRANULARITY = 64_KB;
 constexpr u64 BLOCK_SIZE = 16_MB;
@@ -181,7 +186,9 @@ void StagingBufferPool::TrimRing(Ring& ring) {
     u32 freed = 0;
     for (size_t i = blocks.size(); i-- > 0;) {
         const Block& block = blocks[i];
-        if (freed >= MAX_FREES_PER_FRAME || frame - block.last_used_frame < RING_IDLE_FRAMES ||
+        const u64 idle_frames =
+            blocks.size() > RING_KEEP_BLOCKS ? RING_IDLE_FRAMES : RING_KEEP_IDLE_FRAMES;
+        if (freed >= MAX_FREES_PER_FRAME || frame - block.last_used_frame < idle_frames ||
             !scheduler.IsFree(block.buffer->LastTick())) {
             continue;
         }

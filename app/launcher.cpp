@@ -654,7 +654,7 @@ std::vector<Page> MakePages(int refresh) {
               Kind::Choice,
               {"0", "1", "2"},
               {"Off", "1", "2"},
-              "1"},
+              "0"},
              {"Graphics", "render_resolution", "Render resolution",
               "Share of 1080p the game draws without DLSS. Lower: much faster on slower "
               "graphics cards, softer picture (FSR sharpens it back).",

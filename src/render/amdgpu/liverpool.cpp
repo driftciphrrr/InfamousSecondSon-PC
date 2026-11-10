@@ -14,6 +14,7 @@
 #include "common/thread.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
+#include "core/game_waits.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/videoout/driver.h"
 #include "core/memory.h"
@@ -695,6 +696,7 @@ void WriteFence(Render::Vk::Rasterizer& rasterizer, void* address, u64 data, u32
     auto* memory = Core::Memory::Instance();
     ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
     rasterizer.OnBackingWritten(reinterpret_cast<VAddr>(address), num_bytes);
+    Core::GameWaits::NotifyLabelWritten();
 }
 
 void RunEventWriteEos(Render::Vk::Rasterizer& rasterizer, const u8* data, u32) {
@@ -708,6 +710,7 @@ void RunEventWriteEos(Render::Vk::Rasterizer& rasterizer, const u8* data, u32) {
         rasterizer.Finish();
         const u32 value = rasterizer.ReadDataFromGds(event_eos->gds_index);
         *event_eos->Address() = value;
+        Core::GameWaits::NotifyLabelWritten();
     }
 }
 
@@ -1461,6 +1464,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
                         ASSERT(Core::Memory::Instance()->TryWriteBacking(address, &data,
                                                                          num_bytes));
+                        Core::GameWaits::NotifyLabelWritten();
                     });
                 }
                 break;
@@ -1478,6 +1482,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         [](void* address, u64 data, u32 num_bytes) {
                             ASSERT(Core::Memory::Instance()->TryWriteBacking(address, &data,
                                                                              num_bytes));
+                            Core::GameWaits::NotifyLabelWritten();
                         },
                         [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
                 }

@@ -28,6 +28,7 @@
 #include "core/cutscene_skip.h"
 #include "core/memory.h"
 #include "core/game_ui.h"
+#include "core/game_waits.h"
 #include "core/mouse_aim.h"
 #include "core/tls.h"
 
@@ -200,6 +201,8 @@ void Linker::Execute(const std::vector<std::string>& args) {
         Core::GameUi::Install(module->GetBaseAddress(), module->aligned_base_size);
         // Cutscene skip: stops the playing movie through the game's movie manager.
         Core::CutsceneSkip::InstallMovieHook(module->GetBaseAddress(), module->aligned_base_size);
+        // The main thread's label waits: no 50 us steps, no core kept busy on few cores.
+        Core::GameWaits::Install(module->GetBaseAddress(), module->aligned_base_size);
 
         // Add all guest arguments, we will always have the executable path in argv[0]
         EntryParams& params = Libraries::Kernel::entry_params;

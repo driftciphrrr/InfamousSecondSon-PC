@@ -785,6 +785,8 @@ if (ARCHITECTURE STREQUAL "x86_64")
              src/core/mouse_aim.h
              src/core/cutscene_skip.cpp
              src/core/cutscene_skip.h
+             src/core/game_waits.cpp
+             src/core/game_waits.h
              ${FIBER_LIB})
 endif()
 

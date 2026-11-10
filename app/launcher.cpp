@@ -865,6 +865,7 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
         SDL_CreateWindow(AppName, static_cast<int>(1280 * s), static_cast<int>(720 * s),
                          SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS);
     if (!window) {
+        LOG_ERROR(Frontend, "Launcher: no window ({}), starting the game", SDL_GetError());
         SDL_Quit();
         return true;
     }
@@ -872,7 +873,19 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
     g_buttons_width = 110.0f * s;
     SDL_SetWindowHitTest(window, HitTest, nullptr);
     RoundCorners(window);
-    SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
+    // SDL's first choice, then each other one in turn: a driver that fails one (an old or
+    // broken Direct3D 11 driver) still gets the launcher.
+    SDL_Renderer* renderer = nullptr;
+    for (const char* driver : {static_cast<const char*>(nullptr), "direct3d11", "direct3d12",
+                               "opengl", "vulkan", "software"}) {
+        renderer = SDL_CreateRenderer(window, driver);
+        if (renderer) {
+            LOG_INFO(Frontend, "Launcher: drawn with {}", SDL_GetRendererName(renderer));
+            break;
+        }
+        LOG_WARNING(Frontend, "Launcher: renderer {} failed ({})", driver ? driver : "default",
+                    SDL_GetError());
+    }
     if (!renderer) {
         SDL_DestroyWindow(window);
         SDL_Quit();

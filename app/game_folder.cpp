@@ -90,6 +90,12 @@ std::filesystem::path PickGameFolder() {
             item->Release();
         }
         dialog->Release();
+    } else {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, AppName,
+                                 "The folder picker could not be opened. Write the game folder's "
+                                 "path into a file named game_path.txt next to "
+                                 "InfamousSecondSon.exe, then start the game again.",
+                                 nullptr);
     }
     if (SUCCEEDED(init)) {
         CoUninitialize();

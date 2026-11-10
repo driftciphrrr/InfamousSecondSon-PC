@@ -23,6 +23,7 @@
 #include "common/key_manager.h"
 #include "common/logging/log.h"
 #include "common/memory_patcher.h"
+#include "common/path_util.h"
 #include "common/singleton.h"
 #include "core/debugger.h"
 #include "core/emulator_settings.h"
@@ -77,6 +78,11 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    // The game's log is opened once the game's settings are read; this one is for before.
+    Common::Log::Setup("startup.log");
+    App::Platform::ShowCrashes(Common::FS::GetUserPath(Common::FS::PathType::LogDir));
+    LOG_INFO(Debug, "Run: {}", fmt::join(std::span(argv, argc), " "));
+
     std::filesystem::path game_folder;
     if (game_path) {
         const auto resolved = App::ResolveGameFolder(std::filesystem::path{*game_path});
@@ -91,17 +97,14 @@ int main(int argc, char* argv[]) {
     } else {
         const auto selected_folder = App::FindGameFolder();
         if (!selected_folder) {
+            LOG_INFO(Debug, "No game folder selected");
             return 0;
         }
         game_folder = *selected_folder;
     }
     const auto eboot_path = game_folder / "eboot.bin";
     const auto game_id = App::GameIdForFolder(game_folder).value_or(App::GameId);
-
-    // The game's log is opened once the game's settings are read; this one is for before.
-    Common::Log::Setup("startup.log");
-    LOG_INFO(Debug, "Run: {}", fmt::join(std::span(argv, argc), " "));
-
+    LOG_INFO(Debug, "Game folder: {}", game_folder.string());
 
     KeyManager::GetInstance()->LoadFromFile();
     EmulatorSettings.Load();

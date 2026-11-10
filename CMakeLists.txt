@@ -12,6 +12,12 @@ if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# The C runtime is linked into the exe: it then starts on PCs whose Visual C++ runtime is missing
+# or older than the compiler (an older msvcp140.dll crashes in std::mutex before any window).
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+set(ABSL_MSVC_STATIC_RUNTIME ON CACHE BOOL "abseil with the static C runtime" FORCE)
+set(USE_STATIC_MSVC_RUNTIMES ON CACHE BOOL "libressl with the static C runtime" FORCE)
+
 project(InfamousSecondSon CXX C ASM ${ADDITIONAL_LANGUAGES})
 
 include(FetchContent)
@@ -54,7 +60,15 @@ endif()
 if (ARCHITECTURE STREQUAL "x86_64")
     # Target x86-64-v3 CPU architecture as this is a good balance between supporting performance critical
     # instructions like AVX2 and maintaining support for older CPUs.
-    add_compile_options(-march=x86-64-v3)
+    # INFAMOUS_CPU_COMPAT builds InfamousSecondSon-compat.exe for x86-64-v2 (processors with AVX
+    # but no AVX2: Intel Core 2nd-3rd generation, AMD FX); the main exe starts it on those
+    # (app/startup_guard.cpp).
+    option(INFAMOUS_CPU_COMPAT "Build for x86-64-v2 instead of x86-64-v3" OFF)
+    if (INFAMOUS_CPU_COMPAT)
+        add_compile_options(-march=x86-64-v2)
+    else()
+        add_compile_options(-march=x86-64-v3)
+    endif()
 endif()
 
 # File paths written into the exe (asserts, log locations) start at the source folder, and the
@@ -1118,7 +1132,16 @@ add_executable(InfamousSecondSon
     app/launcher.h
     app/platform.cpp
     app/platform.h
+    app/startup_guard.cpp
 )
+# The entry point checks the processor before any x86-64-v3 code runs, so it is built for plain
+# x86-64, and before the C runtime starts, so without stack cookies.
+set_source_files_properties(app/startup_guard.cpp PROPERTIES
+                            COMPILE_OPTIONS "-march=x86-64;-mtune=generic;/GS-")
+if (INFAMOUS_CPU_COMPAT)
+    set_source_files_properties(app/startup_guard.cpp PROPERTIES
+                                COMPILE_DEFINITIONS INFAMOUS_CPU_COMPAT)
+endif()
 
 # Profile-guided optimisation of the engine and app (build_pgo.bat): INFAMOUS_PGO=gen makes a
 # build that counts what runs while the game is played; INFAMOUS_PGO=<file.profdata> optimises
@@ -1154,9 +1177,9 @@ if (INFAMOUS_LTO)
 endif()
 target_link_libraries(InfamousSecondSon PRIVATE infamous_engine)
 # A Windows app, not a console one: no console window opens with the game (INFAMOUS_CONSOLE=1
-# opens one, app/platform.cpp). main() stays the entry point.
+# opens one, app/platform.cpp). The entry point checks the processor, then runs main().
 if (WIN32)
-    target_link_options(InfamousSecondSon PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
+    target_link_options(InfamousSecondSon PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:InfamousEntry)
 endif()
 target_include_directories(InfamousSecondSon PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 

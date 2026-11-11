@@ -487,6 +487,10 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
           // game_shaders = false: the game's own shaders instead of our rewrites of them
           // (particle and debris lighting), for telling whether a glitch comes from ours.
           std::tuple{"game_shaders", "INFAMOUS_GAME_SHADERS", true},
+          // feedback_keep = false puts a barrier before every draw that samples its own render
+          // target again (be0b4385 skips it when the game flushed nothing in between; suspect
+          // for black, mirror-like road and roof surfaces in the rain, 11-11).
+          std::tuple{"feedback_keep", "INFAMOUS_FEEDBACK_KEEP", true},
           // upscalers = false: DLSS and FSR 3 left out entirely (no hooks into the game's
           // anti-aliasing or its jitter), for telling a problem from them.
           std::tuple{"upscalers", "INFAMOUS_UPSCALERS", true},
@@ -512,6 +516,12 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
             it != values.end() && ParseBool(it->second, enabled) && enabled != default_on) {
             _putenv_s(env, enabled ? "1" : "0");
         }
+    }
+    // ab_test = <feature> (for example feedback_keep) turns that feature off in every other
+    // 10 s window of the run (common/ab_test.h), so a glitch that comes and goes with it shows.
+    if (const auto it = values.find("ab_test"); it != values.end() && !it->second.empty() &&
+                                                !std::getenv("INFAMOUS_AB")) {
+        _putenv_s("INFAMOUS_AB", it->second.c_str());
     }
     // early_idle = true written by hand overrides it (the CUSA00223 copy runs with it on; the
     // GTX 1650 PC's crash of 10-26 was the CPU patches' race, fixed since).

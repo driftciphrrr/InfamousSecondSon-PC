@@ -262,6 +262,17 @@ private:
 
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
+    /// Page table entries 0 and 1: the lowest and highest GPU address of the arenas, which
+    /// shaders check entries against (see EmitContext::DefineGetBdaPointer).
+    void WriteBdaBounds();
+
+public:
+    /// Shaders found page table entries of [start, end) unusable (not resident, or an address
+    /// outside the arenas): entries of memory already resident are written again.
+    void RepairBdaEntries(VAddr start, VAddr end);
+
+private:
+
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
 
     /// Returns device memory and an offset into it to back size bytes of arena blocks.

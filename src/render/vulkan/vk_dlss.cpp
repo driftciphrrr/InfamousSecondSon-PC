@@ -802,7 +802,11 @@ void Shutdown() {
 }
 
 u32 PresetFromName(std::string_view name) {
-    // auto, j, k, l, m, or a preset's number (sl::DLSSPreset).
+    // auto, j, k, l, m, e (the older CNN model, lighter on the GPU) or a preset's number
+    // (sl::DLSSPreset).
+    if (name == "e" || name == "E") {
+        return 5u;
+    }
     if (name.size() == 1 && name[0] >= 'j' && name[0] <= 'm') {
         return 10u + static_cast<u32>(name[0] - 'j');
     }
@@ -810,7 +814,7 @@ u32 PresetFromName(std::string_view name) {
         return 10u + static_cast<u32>(name[0] - 'J');
     }
     const int number = std::atoi(std::string{name}.c_str());
-    return number >= 10 && number <= 13 ? static_cast<u32>(number) : 0u;
+    return (number >= 10 && number <= 13) || number == 5 ? static_cast<u32>(number) : 0u;
 }
 
 float SharpnessFromName(std::string_view name) {

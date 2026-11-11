@@ -60,15 +60,7 @@ endif()
 if (ARCHITECTURE STREQUAL "x86_64")
     # Target x86-64-v3 CPU architecture as this is a good balance between supporting performance critical
     # instructions like AVX2 and maintaining support for older CPUs.
-    # INFAMOUS_CPU_COMPAT builds InfamousSecondSon-compat.exe for x86-64-v2 (processors with AVX
-    # but no AVX2: Intel Core 2nd-3rd generation, AMD FX); the main exe starts it on those
-    # (app/startup_guard.cpp).
-    option(INFAMOUS_CPU_COMPAT "Build for x86-64-v2 instead of x86-64-v3" OFF)
-    if (INFAMOUS_CPU_COMPAT)
-        add_compile_options(-march=x86-64-v2)
-    else()
-        add_compile_options(-march=x86-64-v3)
-    endif()
+    add_compile_options(-march=x86-64-v3)
 endif()
 
 # File paths written into the exe (asserts, log locations) start at the source folder, and the
@@ -1138,10 +1130,6 @@ add_executable(InfamousSecondSon
 # x86-64, and before the C runtime starts, so without stack cookies.
 set_source_files_properties(app/startup_guard.cpp PROPERTIES
                             COMPILE_OPTIONS "-march=x86-64;-mtune=generic;/GS-")
-if (INFAMOUS_CPU_COMPAT)
-    set_source_files_properties(app/startup_guard.cpp PROPERTIES
-                                COMPILE_DEFINITIONS INFAMOUS_CPU_COMPAT)
-endif()
 
 # Profile-guided optimisation of the engine and app (build_pgo.bat): INFAMOUS_PGO=gen makes a
 # build that counts what runs while the game is played; INFAMOUS_PGO=<file.profdata> optimises

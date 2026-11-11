@@ -20,10 +20,14 @@
 
 #include <vk_mem_alloc.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <mutex>
+#include <string>
+#include <vector>
 
 namespace Render::Vk {
 
@@ -41,6 +45,14 @@ std::mutex g_binding_mutex;
 std::array<AddressBinding, 32768> g_bindings{};
 size_t g_binding_next = 0;
 
+/// Every object's last event for each range it had, for the whole session: the 11-10/11 device
+/// losses faulted at addresses none of the last 32768 events covered.
+struct LastBinding {
+    AddressBinding event;
+    std::string name;
+};
+std::map<std::pair<u64, u64>, LastBinding> g_last_bindings;
+
 VKAPI_ATTR VkBool32 VKAPI_CALL AddressBindingCallback(vk::DebugUtilsMessageSeverityFlagBitsEXT,
                                                       vk::DebugUtilsMessageTypeFlagsEXT,
                                                       const vk::DebugUtilsMessengerCallbackDataEXT* hpp_data,
@@ -53,15 +65,22 @@ VKAPI_ATTR VkBool32 VKAPI_CALL AddressBindingCallback(vk::DebugUtilsMessageSever
         }
         const auto* binding = reinterpret_cast<const VkDeviceAddressBindingCallbackDataEXT*>(next);
         const bool has_object = data->objectCount > 0 && data->pObjects;
-        std::scoped_lock lock{g_binding_mutex};
-        g_bindings[g_binding_next] = {
+        const AddressBinding event{
             binding->baseAddress,
             binding->size,
             has_object ? data->pObjects[0].objectHandle : 0,
             has_object ? static_cast<u32>(data->pObjects[0].objectType) : 0,
             binding->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT,
             std::chrono::steady_clock::now()};
+        const char* name = has_object ? data->pObjects[0].pObjectName : nullptr;
+        std::scoped_lock lock{g_binding_mutex};
+        g_bindings[g_binding_next] = event;
         g_binding_next = (g_binding_next + 1) % g_bindings.size();
+        auto& last = g_last_bindings[{event.base, event.handle}];
+        last.event = event;
+        if (name && name[0] != '\0') {
+            last.name = name;
+        }
     }
     return VK_FALSE;
 }
@@ -86,7 +105,30 @@ std::string DescribeBoundAddress(u64 address) {
                             std::chrono::duration_cast<std::chrono::milliseconds>(now - b.when)
                                 .count());
     }
-    return found ? text : std::string{"; no object bound there in the last 32768 events"};
+    // Whatever had the address in the whole session, newest first.
+    std::vector<const LastBinding*> ever;
+    for (const auto& [key, last] : g_last_bindings) {
+        const auto& b = last.event;
+        if (b.size != 0 && address >= b.base && address < b.base + b.size) {
+            ever.push_back(&last);
+        }
+    }
+    std::ranges::sort(ever, [](const LastBinding* a, const LastBinding* b) {
+        return a->event.when > b->event.when;
+    });
+    if (ever.empty()) {
+        text += "; never bound to any object this session";
+    }
+    for (size_t i = 0; i < ever.size() && i < 6; ++i) {
+        const auto& b = ever[i]->event;
+        text += fmt::format("; session: last {} {} {:#x} '{}' at {:#x}+{:#x} (+{:#x}) {} ms ago",
+                            b.bound ? "BOUND to" : "FREED from",
+                            vk::to_string(static_cast<vk::ObjectType>(b.object_type)), b.handle,
+                            ever[i]->name, b.base, b.size, address - b.base,
+                            std::chrono::duration_cast<std::chrono::milliseconds>(now - b.when)
+                                .count());
+    }
+    return found ? text : "; no object bound there in the last 32768 events" + text;
 }
 } // Anonymous namespace
 

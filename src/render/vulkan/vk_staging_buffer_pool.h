@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <mutex>
 #include <memory>
 #include <vector>
 
@@ -85,6 +86,9 @@ private:
     std::array<Ring, NUM_TYPES> rings;
     std::array<std::vector<LargeBuffer>, NUM_TYPES> large_caches;
     u64 frame = 0;
+    /// Requests can come from more than one thread (uploads, readbacks, the residency page
+    /// table): two taking the same ring space would overwrite each other's data.
+    mutable std::recursive_mutex mutex;
 };
 
 } // namespace Render::Vk

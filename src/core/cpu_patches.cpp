@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bitset>
@@ -1559,8 +1560,9 @@ using AddressRanges = std::vector<std::pair<uintptr_t, uintptr_t>>;
 /// null, it receives the sorted address ranges of the decoded instructions.
 static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_size,
                                                  std::span<const uintptr_t> function_starts,
-                                                 bool red_zone_protection,
-                                                 AddressRanges* covered_ranges) {
+                                                 bool all_red_zone_protection,
+                                                 AddressRanges* covered_ranges,
+                                                 std::span<const uintptr_t> red_zone_functions = {}) {
     RedZonePatchResult result{};
     auto* module = GetContainingModule(reinterpret_cast<void*>(segment_addr));
     if (module == nullptr || function_starts.empty()) {
@@ -1590,6 +1592,16 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
 
         ++result.function_count;
         auto function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
+        // Red-zone protection for every function, or only the ones holding a listed address.
+        const bool red_zone_protection =
+            all_red_zone_protection ||
+            std::ranges::any_of(red_zone_functions, [&](uintptr_t address) {
+                return address >= function_start && address < function_end;
+            });
+        if (red_zone_protection && !all_red_zone_protection) {
+            LOG_INFO(Core, "Red zone of guest function {:#x} protected from exception dispatch",
+                     function_start);
+        }
         if (red_zone_protection) {
             AnalyzeRedZoneLiveness(function);
         }
@@ -2157,10 +2169,11 @@ RedZonePatchResult PatchRedZoneMemoryInstructions(u64 segment_addr, u64 segment_
 }
 
 RedZonePatchResult PatchCpuInstructionsStatically(u64 segment_addr, u64 segment_size,
-                                                  std::span<const uintptr_t> function_starts) {
+                                                  std::span<const uintptr_t> function_starts,
+                                                  std::span<const uintptr_t> red_zone_functions) {
     AddressRanges covered_ranges;
-    auto result =
-        PatchSegmentStatically(segment_addr, segment_size, function_starts, false, &covered_ranges);
+    auto result = PatchSegmentStatically(segment_addr, segment_size, function_starts, false,
+                                         &covered_ranges, red_zone_functions);
     // The EH frame search table does not list every function of every module.
     PatchUncoveredSSE4aInstructions(segment_addr, covered_ranges, result);
     return result;

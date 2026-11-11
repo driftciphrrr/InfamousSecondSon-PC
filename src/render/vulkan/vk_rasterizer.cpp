@@ -5822,6 +5822,38 @@ bool Rasterizer::RunRepeatStretch() {
             ++worker_stats.broken_by_images;
             return false;
         }
+        static const bool adopt_depth_pass = [] {
+            const char* env = std::getenv("INFAMOUS_ADOPT_DEPTH_PASS");
+            return !(env && env[0] == '0');
+        }();
+        if (scheduler.OpenRenderPass() != stretch.pass && adopt_depth_pass &&
+            !stretch.depth_writable && scheduler.OpenRenderPass() != 0) {
+            // Stage B's draw had more depth enables than the run (~1 a frame, ~550 draws after it
+            // went to stage B): it began the pass again with the depth target writable. Every
+            // piece after holds draws with no more enables than the run's, which the writable
+            // layout serves as well, and none samples a target, so its pass is kept as the run's
+            // when it differs only there and clears nothing.
+            auto now = scheduler.GetRenderState();
+            auto& depth = now.depth_stencil_attachment;
+            const auto& was = stretch_state.depth_stencil_attachment;
+            const bool writable = depth.image_layout ==
+                                      vk::ImageLayout::eDepthStencilAttachmentOptimal ||
+                                  depth.image_layout == vk::ImageLayout::eDepthAttachmentOptimal;
+            if (writable && was.image_view && depth.image_view == was.image_view &&
+                !depth.depth_clear && !depth.stencil_clear &&
+                std::ranges::none_of(now.color_attachments,
+                                     [](const auto& c) { return c.is_clear != 0; })) {
+                const auto layout = depth.image_layout;
+                depth.image_layout = was.image_layout;
+                if (now == stretch_state) {
+                    stretch_state.depth_stencil_attachment.image_layout = layout;
+                    stretch.pass = scheduler.OpenRenderPass();
+                    stretch.depth_writable = true;
+                    ++worker_stats.passes_adopted;
+                    return true;
+                }
+            }
+        }
         if (scheduler.OpenRenderPass() != stretch.pass) {
             // Stage B's draw ended the pass, mostly to upload a texture coming in (the city seen
             // from high up: ~860 draws a frame went to stage B, what the workers had made for
@@ -6084,9 +6116,10 @@ void Rasterizer::LogDrawWorkers() {
              static_cast<double>(s.broken_by_memory) / frames,
              static_cast<double>(s.broken_by_images) / frames, reasons.empty() ? "-" : reasons);
     LOG_INFO(Render_Vulkan,
-             "Draw workers: {:.1f} render passes a frame begun again for a run; stage B's part "
-             "{}/16 of a worker's",
-             static_cast<double>(s.passes_resumed) / frames, own_part_share);
+             "Draw workers: {:.1f} render passes a frame begun again for a run, {:.1f} kept as "
+             "the run's with the depth target made writable; stage B's part {}/16 of a worker's",
+             static_cast<double>(s.passes_resumed) / frames,
+             static_cast<double>(s.passes_adopted) / frames, own_part_share);
     std::string lost;
     for (u32 i = 0; i < NumWorkerStops; ++i) {
         if (s.lost_by[i] != 0 || s.pass_by[i] != 0 || s.memory_by[i] != 0) {

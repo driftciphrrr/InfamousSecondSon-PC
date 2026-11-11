@@ -781,6 +781,7 @@ private:
     std::mutex& queue_mutex;
     bool submits_to_present_queue;
     bool checkpoints;
+    bool owns_free_timeline{};
     Semaphore work_semaphore;
     CommandPool command_pool;
     DynamicState dynamic_state;

@@ -239,7 +239,20 @@ BufferCache::BufferCache(const Render::Vk::Instance& instance_, Render::Vk::Sche
         if (text.empty()) {
             text = DescribeFreedBufferAddress(address);
         }
-        return text.empty() ? std::string{"in no buffer arena"} : text;
+        if (text.empty()) {
+            text = "in no buffer arena (arenas:";
+            for (const auto& arena : arenas) {
+                text += fmt::format(" guest {:#x}+{:#x} at {:#x};", arena.cpu_addr,
+                                    arena.SizeBytes(), arena.BufferDeviceAddress());
+            }
+            if (bda_pagetable_buffer) {
+                text += fmt::format(" page table at {:#x}+{:#x};",
+                                    bda_pagetable_buffer->BufferDeviceAddress(),
+                                    bda_pagetable_buffer->SizeBytes());
+            }
+            text += ")";
+        }
+        return text;
     });
 }
 
@@ -1709,6 +1722,7 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
                                      num_pages << ARENA_PAGE_BITS, MemoryType::Sparse);
             address_space[first_page] = new_arena;
             address_space[last_page] = new_arena;
+            WriteBdaBounds();
         }
         return address_space[first_page];
     }
@@ -1743,7 +1757,66 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     for (u32 page = 0; page < (last_size >> ARENA_PAGE_BITS); ++page) {
         address_space[base_page + page] = new_arena;
     }
+    WriteBdaBounds();
     return new_arena;
+}
+
+void BufferCache::WriteBdaBounds() {
+    // Arenas are never freed (a migrated one stays, as page table entries still point into it).
+    u64 lo = ~0ULL;
+    u64 hi = 0;
+    for (const auto& arena : arenas) {
+        lo = std::min<u64>(lo, arena.BufferDeviceAddress());
+        hi = std::max<u64>(hi, arena.BufferDeviceAddress() + arena.SizeBytes());
+    }
+    const auto staging = staging_pool.Request(2 * sizeof(u64), MemoryType::HostUncached);
+    const std::array<u64, 2> bounds{lo, hi};
+    std::memcpy(staging.mapped, bounds.data(), sizeof(bounds));
+    staging.Flush();
+    const vk::BufferCopy copy{
+        .srcOffset = staging.offset,
+        .dstOffset = 0,
+        .size = sizeof(bounds),
+    };
+    runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), {&copy, 1});
+    LOG_INFO(Render, "Arena GPU addresses {:#x}-{:#x}: page table lookups outside are refused",
+             lo, hi);
+}
+
+void BufferCache::RepairBdaEntries(VAddr start, VAddr end) {
+    const u64 first_block = start >> block_shift;
+    const u64 end_block = (end + (u64{1} << block_shift) - 1) >> block_shift;
+    std::vector<std::pair<u64, u64>> ranges;
+    resident_ranges.ForEachInRange(first_block, end_block, [&](const Backing& backing) {
+        ranges.emplace_back(std::max(first_block, backing.start), std::min(end_block, backing.end));
+    });
+    if (ranges.empty()) {
+        return;
+    }
+    u64 num_entries = 0;
+    for (const auto& [a, b] : ranges) {
+        num_entries += b - a;
+    }
+    const auto staging =
+        staging_pool.Request(num_entries * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
+    auto* entries = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
+    boost::container::small_vector<vk::BufferCopy, 8> copies;
+    u64 offset = staging.offset;
+    for (const auto& [a, b] : ranges) {
+        for (u64 block = a; block < b; ++block) {
+            // The arena of the address now: a migrated one holds every range resident before.
+            const Buffer* arena = address_space[block >> blocks_per_arena_page_shift];
+            ASSERT(arena);
+            *(entries++) = arena->BufferDeviceAddress() + ((block << block_shift) - arena->cpu_addr);
+        }
+        const u64 size = (b - a) * sizeof(vk::DeviceAddress);
+        copies.emplace_back(offset, a * sizeof(vk::DeviceAddress), size);
+        offset += size;
+    }
+    staging.Flush();
+    runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+    LOG_WARNING(Render, "Page table entries of resident memory {:#x}-{:#x} were unusable to a "
+                "shader: written again", start, end);
 }
 
 void BufferCache::MarkBlocksUsed(u64 first_block, u64 last_block) {

@@ -48,6 +48,7 @@ StagingBufferPool::~StagingBufferPool() = default;
 
 StagingBufferRef StagingBufferPool::Request(u64 size, MemoryType type, u64 alignment, bool deferred,
                                             bool unsynchronized) {
+    std::scoped_lock lock{mutex};
     Ring& ring = rings[u32(type)];
     if (deferred || size > BLOCK_SIZE) {
         return RequestLarge(size, type, deferred, unsynchronized);
@@ -161,6 +162,7 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
 }
 
 void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
+    std::scoped_lock lock{mutex};
     auto& cache = large_caches[u32(ref.type)];
     const auto it = std::ranges::find_if(
         cache, [&](const LargeBuffer& entry) { return entry.buffer.get() == ref.buffer; });
@@ -171,6 +173,7 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
 }
 
 void StagingBufferPool::TickFrame() {
+    std::scoped_lock lock{mutex};
     ++frame;
     for (Ring& ring : rings) {
         TrimRing(ring);
@@ -218,6 +221,7 @@ void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache) {
 }
 
 void StagingBufferPool::PublishStats() const {
+    std::scoped_lock lock{mutex};
     using namespace Core::Devtools::Widget;
     if (!GpuMemoryViewer::IsEnabled()) {
         return;

@@ -297,12 +297,43 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
     // that executes.
     if (use_static_patching) {
         const bool red_zone_protection = WindowsGuestRedZoneProtection::IsStaticPatchingEnabled();
+        // Game functions that keep values in the red zone across stores to memory the GPU
+        // tracks: a write fault there runs Windows' exception dispatch on the game's stack, which
+        // overwrites the red zone. The text quad writer (eboot 0x1cf8f9 .. 0x1cfaaf) reloads a
+        // pointer from [rsp-0x20] and then crashed writing [rsi+0x92] with rsi = 0 (11-10 19:49,
+        // 20:55, 11-11 00:46). Only these get protected, as protecting every function costs
+        // frames. Each is checked by its bytes. INFAMOUS_RED_ZONE_FUNCS=0 turns it off.
+        std::vector<uintptr_t> red_zone_functions;
+        static const bool red_zone_funcs_on = [] {
+            const char* env = std::getenv("INFAMOUS_RED_ZONE_FUNCS");
+            return !(env && env[0] == '0');
+        }();
+        if (red_zone_funcs_on && MemoryPatcher::g_eboot_address == base_virtual_addr) {
+            struct Site {
+                u64 offset;
+                std::array<u8, 8> bytes;
+            };
+            static constexpr std::array<Site, 1> sites{{
+                {0x1cfaaf, {0x66, 0x83, 0x86, 0x92, 0x00, 0x00, 0x00, 0x04}},
+            }};
+            for (const auto& site : sites) {
+                const auto* code = reinterpret_cast<const u8*>(base_virtual_addr + site.offset);
+                if (site.offset + site.bytes.size() <= base_size &&
+                    std::memcmp(code, site.bytes.data(), site.bytes.size()) == 0) {
+                    red_zone_functions.push_back(base_virtual_addr + site.offset);
+                } else {
+                    LOG_WARNING(Core_Linker, "Red zone site eboot+{:#x} differs: not protected",
+                                site.offset);
+                }
+            }
+        }
         RedZonePatchResult total{};
         for (const auto& [segment_addr, segment_size] : executable_segments) {
-            total +=
-                red_zone_protection
-                    ? PatchRedZoneMemoryInstructions(segment_addr, segment_size, function_starts)
-                    : PatchCpuInstructionsStatically(segment_addr, segment_size, function_starts);
+            total += red_zone_protection
+                         ? PatchRedZoneMemoryInstructions(segment_addr, segment_size,
+                                                          function_starts)
+                         : PatchCpuInstructionsStatically(segment_addr, segment_size,
+                                                          function_starts, red_zone_functions);
         }
         if (total.function_count == 0) {
             if (!executable_segments.empty()) {

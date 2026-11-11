@@ -850,8 +850,24 @@ void Translator::V_CVT_PKNORM_I16_F32(const GcnInst& inst) {
 }
 
 void Translator::V_CVT_PKRTZ_F16_F32(const GcnInst& inst) {
-    const IR::Value vec_f32 =
-        ir.CompositeConstruct(GetSrc<IR::F32>(inst.src[0]), GetSrc<IR::F32>(inst.src[1]));
+    // The GPU rounds toward zero: a value past the half-float range becomes 65504, not infinity
+    // as the host's round-to-nearest packing makes it. Neon light is that bright: infinity in the
+    // HDR targets spread through bloom as white blocks (tester's GTX 1650, 11-11).
+    // Only finite values are clamped: infinity and NaN pass as they do on the GPU (a clamp
+    // turned NaN into -65504 on NVIDIA, 11-11 build: road albedo came out black).
+    // Pixel and compute shaders only: vertex shaders translate as before, so the hand-written
+    // game shaders (keyed on their exact translation) stay in use.
+    const bool clamp = info.hw_stage == HwStage::Fragment || info.hw_stage == HwStage::Compute;
+    const auto clamp_half = [&](const IR::F32& value) {
+        if (!clamp) {
+            return value;
+        }
+        const IR::U1 special = ir.LogicalOr(ir.FPIsNan(value), ir.FPIsInf(value));
+        const IR::F32 clamped{ir.FPClamp(value, ir.Imm32(-65504.0f), ir.Imm32(65504.0f))};
+        return IR::F32{ir.Select(special, value, clamped)};
+    };
+    const IR::Value vec_f32 = ir.CompositeConstruct(clamp_half(GetSrc<IR::F32>(inst.src[0])),
+                                                    clamp_half(GetSrc<IR::F32>(inst.src[1])));
     SetDst(inst.dst[0], ir.Pack2x16(AmdGpu::NumberFormat::Float, vec_f32));
 }
 

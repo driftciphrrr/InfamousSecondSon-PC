@@ -484,6 +484,15 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
           // (slower; for telling whether a particle glitch comes from reading them a frame late).
           std::tuple{"particle_late_read", "INFAMOUS_PARTICLE_LATE_READ", true},
           std::tuple{"exposure_stale_read", "INFAMOUS_EXPOSURE_STALE_READ", true},
+          // game_shaders = false: the game's own shaders instead of our rewrites of them
+          // (particle and debris lighting), for telling whether a glitch comes from ours.
+          std::tuple{"game_shaders", "INFAMOUS_GAME_SHADERS", true},
+          // upscalers = false: DLSS and FSR 3 left out entirely (no hooks into the game's
+          // anti-aliasing or its jitter), for telling a problem from them.
+          std::tuple{"upscalers", "INFAMOUS_UPSCALERS", true},
+          // heap_write_block = false: a game write into its frame heap or particle arena opens
+          // only its page, not its 64 KB block (more write faults).
+          std::tuple{"heap_write_block", "INFAMOUS_HEAP_WRITE_BLOCK", true},
           // static_cpu_patch = false: the AMD-only instructions too short to patch trap again
           // (slower on Intel; for telling whether a crash comes from relocating them).
           std::tuple{"static_cpu_patch", "INFAMOUS_STATIC_CPU_PATCH", true},
@@ -578,22 +587,23 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     // settings.
     for (const auto& [key, env, valid] :
          {std::tuple{"dlss_fg", "INFAMOUS_DLSS_FG",
-                     std::array<const char*, 5>{"off", "2x", "3x", "4x", "never"}},
+                     std::array<const char*, 6>{"off", "off", "2x", "3x", "4x", "never"}},
           // dlss_jitter = halton (default), flipped, flip_x, flip_y or game: DLSS's jitter.
           std::tuple{"dlss_jitter", "INFAMOUS_DLSS_JITTER",
-                     std::array<const char*, 5>{"halton", "flipped", "flip_x", "flip_y", "game"}},
+                     std::array<const char*, 6>{"halton", "halton", "flipped", "flip_x", "flip_y", "game"}},
           std::tuple{"reflex", "INFAMOUS_REFLEX",
-                     std::array<const char*, 5>{"off", "on", "boost", "on", "on"}},
-          // dlss_preset = auto (default: NVIDIA's transformer model for the mode), k, m, l or j.
+                     std::array<const char*, 6>{"off", "off", "on", "boost", "on", "on"}},
+          // dlss_preset = auto (default: NVIDIA's transformer model for the mode), k, m, l, j, or e
+          // (the older CNN model: much lighter on the GPU, a little softer).
           std::tuple{"dlss_preset", "INFAMOUS_DLSS_PRESET",
-                     std::array<const char*, 5>{"auto", "k", "m", "l", "j"}},
+                     std::array<const char*, 6>{"auto", "k", "m", "l", "j", "e"}},
           // dlss_lod_bias = off (default) or on: scene textures as sharp as the upscaled output.
           // Experimental: with it the GPU device was lost at world load on 2K first starts (11-08).
           std::tuple{"dlss_lod_bias", "INFAMOUS_DLSS_LOD_BIAS",
-                     std::array<const char*, 5>{"on", "off", "on", "off", "on"}},
+                     std::array<const char*, 6>{"on", "on", "off", "on", "off", "on"}},
           // dlss_sharpness = off (default), low, medium or high: sharpening of DLSS's picture.
           std::tuple{"dlss_sharpness", "INFAMOUS_DLSS_SHARPNESS",
-                     std::array<const char*, 5>{"off", "low", "medium", "high", "off"}}}) {
+                     std::array<const char*, 6>{"off", "off", "low", "medium", "high", "off"}}}) {
         if (const auto it = values.find(key); it != values.end()) {
             const auto value = Lower(it->second);
             if (std::ranges::find(valid, value) != valid.end() && !std::getenv(env)) {

@@ -48,7 +48,7 @@ namespace {
 constexpr u32 IndexMagic = 0x49534347; // "GCSI"
 constexpr u32 IndexVersion = 1;
 constexpr u32 StoreMagic = 0x53534347; // "GCSS"
-constexpr u32 StoreVersion = 7;
+constexpr u32 StoreVersion = 9; // 9: v_cvt_pkrtz clamps finite only
 constexpr std::string_view IndexFileName = "generic_compute_index.bin";
 constexpr std::string_view StoreFileName = "generic_compute.bin";
 /// Keeps the pipeline keys of generic shaders apart from those of their permutations.

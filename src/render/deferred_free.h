@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -21,8 +23,13 @@ namespace Render {
 
 /// Frees images and buffers on a thread of its own. Freeing a large block of GPU memory took the
 /// driver up to 280 ms, on the GPU command thread, which held up the game's frame and every
-/// game thread waiting for a copy back. Whoever destroys one is already done with it, so it only
-/// has to be gone before the allocator.
+/// game thread waiting for a copy back.
+///
+/// Memory is freed only once the GPU is done with it: two presents after it was let go (draws
+/// already handed to the draw recording thread then are recorded by then), and then once the GPU
+/// reached the command buffer being recorded at that point. Freed at once before, it could go
+/// while command buffers still in flight or not yet recorded used it: the 11-10/11 device losses
+/// at world load faulted at GPU addresses no object had any more (0x2009ba500, 0x200bb8990, ...).
 class DeferredFree {
 public:
     static DeferredFree& Instance() {
@@ -38,18 +45,46 @@ public:
         Push({allocator, VK_NULL_HANDLE, buffer, allocation});
     }
 
-    /// Frees everything queued so far. Called before the allocator is destroyed.
+    /// The graphics scheduler's timeline: the tick being recorded and whether the GPU reached one.
+    void SetGpuTimeline(std::function<u64()> current_tick, std::function<bool(u64)> is_free) {
+        std::scoped_lock lock{mutex};
+        gpu_current_tick = std::move(current_tick);
+        gpu_is_free = std::move(is_free);
+    }
+
+    void ClearGpuTimeline() {
+        std::scoped_lock lock{mutex};
+        gpu_current_tick = {};
+        gpu_is_free = {};
+    }
+
+    /// Called for each present.
+    void NextFrame() {
+        frame.fetch_add(1, std::memory_order_release);
+    }
+
+    /// Frees everything queued so far, without waiting for the GPU (it is idle then). Called
+    /// before the allocator is destroyed.
     void Flush() {
         std::unique_lock lock{mutex};
+        flushing = true;
+        work_cv.notify_all();
         idle_cv.wait(lock, [this] { return queue.empty() && !busy; });
+        flushing = false;
     }
 
 private:
+    static constexpr u64 FramesBeforeTick = 2;
+    static constexpr auto MaxFrameWait = std::chrono::seconds{2};
+
     struct Item {
         VmaAllocator allocator;
         VkImage image;
         VkBuffer buffer;
         VmaAllocation allocation;
+        u64 frame{};
+        std::chrono::steady_clock::time_point when{};
+        u64 tick{};
     };
 
     DeferredFree() {
@@ -60,12 +95,32 @@ private:
         Flush();
     }
 
-    void Push(const Item& item) {
+    void Push(Item item) {
+        item.frame = frame.load(std::memory_order_acquire);
+        item.when = std::chrono::steady_clock::now();
         {
             std::scoped_lock lock{mutex};
             queue.push_back(item);
         }
         work_cv.notify_one();
+    }
+
+    /// Whether the front item may be freed now. Called with the mutex held.
+    bool FrontReady() {
+        if (flushing || !gpu_current_tick) {
+            return true;
+        }
+        Item& item = queue.front();
+        if (item.tick == 0) {
+            const bool frames_passed =
+                frame.load(std::memory_order_acquire) >= item.frame + FramesBeforeTick ||
+                std::chrono::steady_clock::now() - item.when >= MaxFrameWait;
+            if (!frames_passed) {
+                return false;
+            }
+            item.tick = gpu_current_tick();
+        }
+        return gpu_is_free(item.tick);
     }
 
     void Run(std::stop_token token) {
@@ -74,6 +129,15 @@ private:
         while (!token.stop_requested()) {
             work_cv.wait(lock, token, [this] { return !queue.empty(); });
             while (!queue.empty()) {
+                if (!FrontReady()) {
+                    // Looked at again shortly: GPU progress and presents aren't signalled here.
+                    work_cv.wait_for(lock, token, std::chrono::milliseconds{4},
+                                     [this] { return flushing; });
+                    if (token.stop_requested()) {
+                        return;
+                    }
+                    continue;
+                }
                 const Item item = queue.front();
                 queue.pop_front();
                 busy = true;
@@ -104,7 +168,11 @@ private:
     std::condition_variable_any work_cv;
     std::condition_variable_any idle_cv;
     std::deque<Item> queue;
+    std::function<u64()> gpu_current_tick;
+    std::function<bool(u64)> gpu_is_free;
+    std::atomic<u64> frame{};
     bool busy = false;
+    bool flushing = false;
     std::jthread worker;
 };
 

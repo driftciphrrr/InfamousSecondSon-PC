@@ -21,6 +21,7 @@
 #include "imgui/renderer/imgui_impl_vulkan.h"
 #include "sdl_window.h"
 #include "render/buffer_cache/buffer.h"
+#include "render/deferred_free.h"
 #include "render/game_menu.h"
 #include "render/menu_probe.h"
 #include "render/renderdoc.h"
@@ -1081,6 +1082,7 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
 }
 
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
+    DeferredFree::Instance().NextFrame();
     if (!present_thread.joinable()) {
         PresentNow(frame, is_reusing_frame, is_game_frame);
         Core::NoteFrameShown();

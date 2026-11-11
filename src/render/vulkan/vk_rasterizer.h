@@ -982,6 +982,7 @@ private:
         u64 pieces_dropped{};
         /// Render passes a draw of stage B's ended, begun again for the run to go on.
         u64 passes_resumed{};
+        u64 passes_adopted{};
         /// Why the rest of a run went to stage B after one of its draws: the render pass
         /// ended, memory or images changed.
         u64 broken_by_pass{};

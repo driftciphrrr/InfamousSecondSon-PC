@@ -1222,8 +1222,19 @@ Id EmitContext::DefineGetBdaPointer() {
     const auto bda_ptr{OpAccessChain(bda_pointer_type, bda_buffer_id, u32_zero_value, page32)};
     const auto bda{OpLoad(U64, bda_ptr)};
 
-    // Check if page is GPU cached
-    const auto is_fault{OpIEqual(U1[1], bda, u64_zero_value)};
+    // Check if page is GPU cached. An entry outside every buffer arena (entries 0 and 1, of guest
+    // address 0, hold their lowest and highest GPU address) is taken as not cached too: the
+    // 11-10/11 device losses at world load were GPU reads at game addresses, through entries that
+    // held game data instead of arena addresses. Such a read now gets 0 and a fault to fix up.
+    const auto lo_ptr{OpAccessChain(bda_pointer_type, bda_buffer_id, u32_zero_value,
+                                    u32_zero_value)};
+    const auto hi_ptr{OpAccessChain(bda_pointer_type, bda_buffer_id, u32_zero_value,
+                                    ConstU32(1U))};
+    const auto lo{OpLoad(U64, lo_ptr)};
+    const auto hi{OpLoad(U64, hi_ptr)};
+    const auto outside{OpLogicalOr(U1[1], OpULessThan(U1[1], bda, lo),
+                                   OpUGreaterThanEqual(U1[1], bda, hi))};
+    const auto is_fault{OpLogicalOr(U1[1], OpIEqual(U1[1], bda, u64_zero_value), outside)};
     OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
     OpBranchConditional(is_fault, fault_label, available_label);
 

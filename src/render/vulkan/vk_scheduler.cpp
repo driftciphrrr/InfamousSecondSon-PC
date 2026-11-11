@@ -20,6 +20,7 @@
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
 #include "render/vulkan/vk_instance.h"
+#include "render/deferred_free.h"
 #include "render/vulkan/vk_scheduler.h"
 
 namespace Render::Vk {
@@ -127,9 +128,18 @@ Scheduler::Scheduler(const Instance& instance, bool for_present)
     BeginSession();
     priority_pending_ops_thread =
         std::jthread(std::bind_front(&Scheduler::PriorityPendingOpsThread, this));
+    if (!for_present) {
+        // Frees of GPU memory wait for this timeline (see DeferredFree).
+        DeferredFree::Instance().SetGpuTimeline([this] { return CurrentTick(); },
+                                                [this](u64 tick) { return IsFree(tick); });
+        owns_free_timeline = true;
+    }
 }
 
 Scheduler::~Scheduler() {
+    if (owns_free_timeline) {
+        DeferredFree::Instance().ClearGpuTimeline();
+    }
 #if TRACY_GPU_ENABLED
     std::free(profiler_scope);
 #endif

@@ -144,9 +144,19 @@ void Switch(std::string_view game_filename, bool append_log) {
     UpdateLogFlushLevel(EmulatorSettings.GetLogFlushLevel());
 
     g_file_sink->_size_limit = EmulatorSettings.GetLogSizeLimit();
-    g_file_sink->OpenSession(
-        (GetUserPath(Common::FS::PathType::LogDir) / game_filename).string(),
-        !(append_log || EmulatorSettings.IsLogAppend()));
+    const auto path = GetUserPath(Common::FS::PathType::LogDir) / game_filename;
+    const bool truncate = !(append_log || EmulatorSettings.IsLogAppend());
+    if (truncate) {
+        // The session before is kept as <name>.previous.log: after a crash, starting again
+        // would otherwise write over the log that tells why.
+        auto previous = path;
+        previous.replace_extension(".previous.log");
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec)) {
+            std::filesystem::rename(path, previous, ec);
+        }
+    }
+    g_file_sink->OpenSession(path.string(), truncate);
 }
 
 void Shutdown() {

@@ -1180,6 +1180,14 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
         pending.spec.info = &new_program->info;
         RegisterShaderMeta(new_program->info, pending.spec.fetch_shader_data, pending.spec,
                            HashCombine(params.hash, 0), 0);
+        // Other threads' per-draw fields are left as a program translated here leaves them
+        // (empty): translation copied its own into every one, and their user data then pointed
+        // into the pending shader's copy, freed just below.
+        for (auto& fields : new_program->info.draw_fields) {
+            if (&fields != &new_program->info.draw_fields[Shader::t_draw_fields]) {
+                fields = {};
+            }
+        }
         RegisterShaderBinary(std::move(pending.spv), params.hash, 0);
         new_program->AddPermut(pending.module, std::move(pending.spec));
         pending_programs.erase(it_pending);
@@ -1461,6 +1469,9 @@ void PipelineCache::PrefetchCompute(const AmdGpu::ComputeProgram& cs,
     auto& info = program.info;
     const auto saved_user_data = info.UserData();
     const auto saved_base = info.PgmBase();
+    // The flattened user data too: refreshed here for the prefetched dispatch, it was left so for
+    // whatever this thread's copy was set up for.
+    auto saved_flat = info.FlatBuf();
     info.PgmBase() = params.Base();
     info.UserData() = params.user_data;
     info.RefreshFlatBuf();
@@ -1468,6 +1479,7 @@ void PipelineCache::PrefetchCompute(const AmdGpu::ComputeProgram& cs,
     const auto restore = [&] {
         info.UserData() = saved_user_data;
         info.PgmBase() = saved_base;
+        info.FlatBuf() = std::move(saved_flat);
     };
 
     const auto start = binding;
@@ -1573,6 +1585,22 @@ void PipelineCache::FinishPermutations(Program& program, u64 hash) {
     std::erase_if(program.pending_permuts, [&](const std::unique_ptr<PendingShader>& pending) {
         if (!pending->job->IsDone()) {
             return false;
+        }
+        // The module was made from its own translation, while its draws bind by the program's
+        // info: told when the two lay their buffers out differently.
+        if (pending->info) {
+            const auto& own = pending->info->buffers;
+            const auto& shared = program.info.buffers;
+            bool same = own.size() == shared.size();
+            for (size_t i = 0; same && i < own.size(); ++i) {
+                same = own[i].buffer_type == shared[i].buffer_type;
+            }
+            if (!same) {
+                LOG_WARNING(Render_Vulkan,
+                            "Permutation of shader {:#x} lays out {} buffers, its program {}: "
+                            "bound by the program's",
+                            hash, own.size(), shared.size());
+            }
         }
         const size_t perm_idx = program.modules.size();
         RegisterShaderMeta(program.info, pending->spec.fetch_shader_data, pending->spec,

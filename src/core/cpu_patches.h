@@ -91,7 +91,10 @@ RedZonePatchResult PatchRedZoneMemoryInstructions(u64 segment_addr, u64 segment_
 /// Applies CPU patches ahead of time to the functions listed in the EH frame search table. A patch
 /// site too short for a jump is relocated together with its neighboring instructions. Between
 /// those functions, only the SSE4a instructions long enough for a jump are patched.
+/// red_zone_functions: addresses whose functions get their red zone protected all the same
+/// (see PatchRedZoneMemoryInstructions).
 RedZonePatchResult PatchCpuInstructionsStatically(u64 segment_addr, u64 segment_size,
-                                                  std::span<const uintptr_t> function_starts);
+                                                  std::span<const uintptr_t> function_starts,
+                                                  std::span<const uintptr_t> red_zone_functions = {});
 
 } // namespace Core

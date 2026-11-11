@@ -272,8 +272,9 @@ void BuildRows() {
                           "Auto lets NVIDIA pick (the transformer model K for DLAA, Quality and "
                           "Balanced, M for Performance). K: best detail and stability. M: close "
                           "to K, faster. L: sharpest at very low render sizes. J: a little less "
-                          "ghosting, a little more flicker than K.",
-                          {"auto", "k", "m", "l", "j"}, {"Auto", "K", "M", "L", "J"}, true});
+                          "ghosting, a little more flicker than K. E: the older model, much lighter on "
+                          "the GPU (more fps), a little softer.",
+                          {"auto", "k", "m", "l", "j", "e"}, {"Auto", "K", "M", "L", "J", "E (light)"}, true});
         if (Dlss::FrameGenAvailable()) {
             // Only what this card can make: 3x and 4x are RTX 50's.
             Row fg{TabDlss, "Advanced", "dlss_fg", "DLSS Frame Generation",

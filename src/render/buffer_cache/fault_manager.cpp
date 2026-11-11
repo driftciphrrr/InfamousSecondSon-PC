@@ -172,6 +172,9 @@ void FaultManager::ProcessFaultBuffer() {
         fault_ranges.ForEach([&](VAddr start, VAddr end) {
             ASSERT_MSG((end - start) <= std::numeric_limits<u32>::max(),
                        "Buffer size is too large");
+            // Resident already: its entries were refused as outside the arenas (see
+            // EmitContext::DefineGetBdaPointer), so they are written again.
+            buffer_cache.RepairBdaEntries(start, end);
             (void)buffer_cache.ObtainBuffer(start, end - start, false);
         });
         fault_areas[area] = 0;

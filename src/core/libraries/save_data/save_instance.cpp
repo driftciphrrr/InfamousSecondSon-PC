@@ -8,6 +8,7 @@
 #include "common/assert.h"
 #include "common/path_util.h"
 #include "common/singleton.h"
+#include "core/checkpoints.h"
 #include "core/emulator_settings.h"
 #include "core/file_sys/fs.h"
 #include "save_backup.h"
@@ -188,6 +189,7 @@ void SaveInstance::SetupAndMount(bool read_only, bool copy_icon, bool ignore_cor
 
     g_mnt->Mount(save_path, mount_point, read_only);
     mounted = true;
+    Core::Checkpoints::OnMount();
     this->read_only = read_only;
 }
 
@@ -199,6 +201,7 @@ void SaveInstance::Umount() {
     mounted = false;
     const bool ok = param_sfo.Encode(param_sfo_path);
     if (!ok) {
+        Core::Checkpoints::OnUnmount(save_path, false);
         throw fs::filesystem_error("Failed to write param.sfo", param_sfo_path,
                                    std::make_error_code(std::errc::permission_denied));
     }
@@ -206,6 +209,7 @@ void SaveInstance::Umount() {
 
     fs::remove(corrupt_file_path);
     g_mnt->Unmount(mount_point);
+    Core::Checkpoints::OnUnmount(save_path, !read_only);
 }
 
 void SaveInstance::CreateFiles() {

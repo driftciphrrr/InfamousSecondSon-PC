@@ -1434,48 +1434,55 @@ public:
                 ::Core::GameUi::OnPauseHub() ||
                 (layout && layout->zones[static_cast<int>(Zone::OptionsAndSaves)] &&
                  !options_page);
-            if (Render::GameMenu::Visible() && pause_screen) {
-                // The checkpoint list: a hint top right, K opens it.
-                const Frame hf = GameFrame(viewport);
-                constexpr const char* Hint = "[K] Checkpoints";
-                ImFont* font = ImGui::Core::GetGameMenuFont();
-                const float size = 24.0f * hf.scale;
-                const ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0.0f, Hint);
-                const float pad = 18.0f * hf.scale;
-                const ImVec2 max = hf(1880, 92);
-                const ImVec2 min{max.x - ts.x - 2 * pad, hf(0, 40).y};
-                const bool over = ImGui::IsMouseHoveringRect(min, max, false);
-                ImDrawList* fg = ImGui::GetForegroundDrawList(viewport);
-                fg->AddRectFilled(min, max, IM_COL32(22, 17, 20, 222));
-                fg->AddText(font, size, {min.x + pad, min.y + (max.y - min.y - ts.y) * 0.5f},
-                            over ? IM_COL32(236, 236, 236, 255) : IM_COL32(166, 166, 166, 255),
-                            Hint);
-                if (ImGui::IsKeyPressed(ImGuiKey_K, false) ||
-                    (over && ImGui::IsMouseClicked(ImGuiMouseButton_Left))) {
-                    OpenCheckpoints();
-                    return;
-                }
-            }
-            if (!Render::GameMenu::Visible() || !(native ? pause_screen : options_page)) {
+            if (!Render::GameMenu::Visible()) {
                 g_prompt_hovered.store(false, std::memory_order_relaxed);
                 return;
             }
-            const Frame f = GameFrame(viewport);
+            // 11-12: at 2560x1440 the pixel probe never saw the pause screen's boxes, so P and K
+            // did nothing. Now both work on every game menu page (pause screen, Options, title):
+            // their boxes stack top left, under the "RMB" page box, clear of the FPS counter.
+            const Frame hf = GameFrame(viewport);
+            ImFont* font = ImGui::Core::GetGameMenuFont();
+            ImDrawList* fg = ImGui::GetForegroundDrawList(viewport);
             bool hovered = false;
-            // The game's own prompt bar says "[P] PC Settings" (Core::GameUi): nothing to draw.
-            const bool drawn = !(native && ::Core::GameUi::PcPromptInGame());
-            if ((drawn && GamePrompt(ImGui::GetForegroundDrawList(viewport), f, &hovered)) ||
-                ImGui::IsKeyPressed(ImGuiKey_P, false)) {
-                if (native) {
+            float hint_y = 110.0f;
+            const auto hint = [&](const char* text) {
+                const float size = 24.0f * hf.scale;
+                const ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+                const float pad = 18.0f * hf.scale;
+                const ImVec2 min = hf(24, hint_y);
+                const ImVec2 max{min.x + ts.x + 2 * pad, hf(0, hint_y + 50).y};
+                hint_y += 60.0f;
+                const bool over = ImGui::IsMouseHoveringRect(min, max, false);
+                hovered |= over;
+                fg->AddRectFilled(min, max, IM_COL32(22, 17, 20, 222));
+                fg->AddText(font, size, {min.x + pad, min.y + (max.y - min.y - ts.y) * 0.5f},
+                            over ? IM_COL32(236, 236, 236, 255) : IM_COL32(166, 166, 166, 255),
+                            text);
+                return over && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+            };
+            // The game's own pause screen bar says "[P] PC Settings" there (Core::GameUi).
+            const bool native_route = native && pause_screen;
+            const bool p_clicked = !(native_route && ::Core::GameUi::PcPromptInGame()) &&
+                                   !::Core::GameUi::PcPageShown() && hint("[P] PC Settings");
+            const bool k_clicked = hint("[K] Checkpoints");
+            g_prompt_hovered.store(hovered, std::memory_order_relaxed);
+            if (k_clicked || ImGui::IsKeyPressed(ImGuiKey_K, false)) {
+                g_prompt_hovered.store(false, std::memory_order_relaxed);
+                OpenCheckpoints();
+                return;
+            }
+            if ((p_clicked || ImGui::IsKeyPressed(ImGuiKey_P, false)) &&
+                !::Core::GameUi::PcPageShown()) {
+                g_prompt_hovered.store(false, std::memory_order_relaxed);
+                if (native_route) {
                     ::Core::GameUi::RequestPcPage();
                     ImGui::GameMenuMouse::Tap(static_cast<u32>(
                         Libraries::Pad::OrbisPadButtonDataOffset::Triangle));
                 } else {
                     Open();
                 }
-                hovered = false;
             }
-            g_prompt_hovered.store(hovered, std::memory_order_relaxed);
             return;
         }
         g_prompt_hovered.store(false, std::memory_order_relaxed);

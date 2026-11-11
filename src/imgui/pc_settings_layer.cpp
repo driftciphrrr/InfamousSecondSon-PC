@@ -1428,8 +1428,12 @@ public:
             const bool native = ::Core::GameUi::OptionsRowsReady();
             const bool options_page = layout && layout->items.size() >= 4 &&
                                       layout->zones[static_cast<int>(Zone::Back)];
+            // The game's menu hook knows the pause screen for sure; the pixel probe missed its
+            // prompt box at 2560x1440 (11-12: P and K did nothing).
             const bool pause_screen =
-                layout && layout->zones[static_cast<int>(Zone::OptionsAndSaves)] && !options_page;
+                ::Core::GameUi::OnPauseHub() ||
+                (layout && layout->zones[static_cast<int>(Zone::OptionsAndSaves)] &&
+                 !options_page);
             if (Render::GameMenu::Visible() && pause_screen) {
                 // The checkpoint list: a hint top right, K opens it.
                 const Frame hf = GameFrame(viewport);

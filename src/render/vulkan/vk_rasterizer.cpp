@@ -5644,6 +5644,53 @@ bool Rasterizer::RunRepeatStretch() {
         return false;
     }
 
+    // Depth target in a read-only layout while the run's draws turn depth writes on: each such
+    // draw stopped its worker (the "depth enables" stop: 450-1800 draws a frame went to stage B
+    // one by one in the 11-11 17:12 log). After a run that met such stops, runs begin their pass
+    // again with the depth target writable (workers stop at draws that sample a target, so none
+    // of theirs needs the read-only layout). INFAMOUS_RUN_DEPTH_WRITABLE=0 off.
+    bool depth_made_writable = false;
+    static const bool run_depth_writable = [] {
+        const char* env = std::getenv("INFAMOUS_RUN_DEPTH_WRITABLE");
+        return !(env && env[0] == '0');
+    }();
+    if (run_depth_writable && depth_stop_runs_hint > 0 && AB_TEST_ON("run_depth_writable")) {
+        --depth_stop_runs_hint;
+        if (const auto id = db_desc.first;
+            id && std::ranges::find(last.targets, id) != last.targets.end()) {
+            auto& image = texture_cache.GetImage(id);
+            const bool has_stencil = image.info.props.has_stencil;
+            const auto writable = has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                              : vk::ImageLayout::eDepthAttachmentOptimal;
+            const auto layout = image.backing->state.layout;
+            const bool read_only_depth =
+                layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+                layout == vk::ImageLayout::eDepthReadOnlyOptimal ||
+                layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal;
+            auto state = scheduler.GetRenderState();
+            auto& depth = state.depth_stencil_attachment;
+            if (read_only_depth && image.backing->subresource_states.empty() &&
+                depth.image_view && depth.image_layout == layout) {
+                for (auto& color : state.color_attachments) {
+                    color.is_clear = 0;
+                }
+                depth.depth_clear = false;
+                depth.stencil_clear = false;
+                scheduler.EndRendering();
+                runtime.Transit(&image, writable,
+                                vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                    vk::PipelineStageFlagBits2::eLateFragmentTests,
+                                vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                    vk::AccessFlagBits2::eDepthStencilAttachmentWrite);
+                runtime.FlushBarriers();
+                depth.image_layout = writable;
+                scheduler.BeginRendering(state);
+                depth_made_writable = true;
+                ++worker_stats.passes_made_writable;
+            }
+        }
+    }
+
     stretch = {
         .pipeline = last.pipeline,
         .handle = last.pipeline->Handle(),
@@ -5659,6 +5706,9 @@ bool Rasterizer::RunRepeatStretch() {
         .meta_clear_generation = texture_cache.MetaClearGeneration(),
         .targets = last.targets,
     };
+    if (depth_made_writable) {
+        stretch.pass = scheduler.OpenRenderPass();
+    }
     // To begin the pass again if a draw of stage B's ends it: its clears are done by now.
     stretch_state = scheduler.GetRenderState();
     for (auto& color : stretch_state.color_attachments) {
@@ -5951,6 +6001,9 @@ bool Rasterizer::RunRepeatStretch() {
                 ++worker_stats.stop_reasons[std::min<u32>(w.piece_stop_reason[k],
                                                           NumWorkerStops - 1)];
                 rest_cause = std::min<u32>(w.piece_stop_reason[k], NumWorkerStops - 1);
+                if (rest_cause == StopDepthBits) {
+                    depth_stop_runs_hint = DepthStopRunsHint;
+                }
                 lap(worker_stats.ns_replay);
                 make_serially(at, at + 1);
                 lap(worker_stats.ns_handback);
@@ -5982,6 +6035,9 @@ bool Rasterizer::RunRepeatStretch() {
                 ++worker_stats.final_other[w.final_kind - 1];
             }
             rest_cause = std::min<u32>(w.stop_reason, NumWorkerStops - 1);
+            if (rest_cause == StopDepthBits) {
+                depth_stop_runs_hint = DepthStopRunsHint;
+            }
             lap(worker_stats.ns_replay);
             make_serially(w.stop_at, w.end);
             lap(worker_stats.ns_rest);
@@ -6117,9 +6173,11 @@ void Rasterizer::LogDrawWorkers() {
              static_cast<double>(s.broken_by_images) / frames, reasons.empty() ? "-" : reasons);
     LOG_INFO(Render_Vulkan,
              "Draw workers: {:.1f} render passes a frame begun again for a run, {:.1f} kept as "
-             "the run's with the depth target made writable; stage B's part {}/16 of a worker's",
+             "the run's with the depth target made writable, {:.1f} begun again writable at a "
+             "run's start; stage B's part {}/16 of a worker's",
              static_cast<double>(s.passes_resumed) / frames,
-             static_cast<double>(s.passes_adopted) / frames, own_part_share);
+             static_cast<double>(s.passes_adopted) / frames,
+             static_cast<double>(s.passes_made_writable) / frames, own_part_share);
     std::string lost;
     for (u32 i = 0; i < NumWorkerStops; ++i) {
         if (s.lost_by[i] != 0 || s.pass_by[i] != 0 || s.memory_by[i] != 0) {

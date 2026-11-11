@@ -491,6 +491,9 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
           // target again (be0b4385 skips it when the game flushed nothing in between; suspect
           // for black, mirror-like road and roof surfaces in the rain, 11-11).
           std::tuple{"feedback_keep", "INFAMOUS_FEEDBACK_KEEP", true},
+          // run_depth_writable = false: runs of draws begin in the depth layout stage B left
+          // (read-only depth stopped the workers at every depth-writing draw).
+          std::tuple{"run_depth_writable", "INFAMOUS_RUN_DEPTH_WRITABLE", true},
           // upscalers = false: DLSS and FSR 3 left out entirely (no hooks into the game's
           // anti-aliasing or its jitter), for telling a problem from them.
           std::tuple{"upscalers", "INFAMOUS_UPSCALERS", true},

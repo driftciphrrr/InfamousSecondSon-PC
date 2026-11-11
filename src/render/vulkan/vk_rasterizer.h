@@ -937,6 +937,10 @@ private:
         /// The depth target is in its writable layout: draws with more depth enables fit it too.
         bool depth_writable{};
     } stretch;
+    /// Runs left that begin with the depth target writable: set after a run whose workers
+    /// stopped at more depth enables than its first draw's (RunRepeatStretch).
+    static constexpr u32 DepthStopRunsHint = 256;
+    u32 depth_stop_runs_hint{};
     std::vector<std::unique_ptr<DrawWorker>> draw_workers;
     /// Stage B's own part of a run.
     std::unique_ptr<DrawWorker> own_worker;
@@ -983,6 +987,8 @@ private:
         /// Render passes a draw of stage B's ended, begun again for the run to go on.
         u64 passes_resumed{};
         u64 passes_adopted{};
+        /// Passes begun again at a run's start with the depth target writable.
+        u64 passes_made_writable{};
         /// Why the rest of a run went to stage B after one of its draws: the render pass
         /// ended, memory or images changed.
         u64 broken_by_pass{};

@@ -74,6 +74,10 @@ struct PendingShader {
     Shader::StageSpecialization spec;
     std::vector<u32> spv;
     vk::ShaderModule module{};
+    /// A permutation whose translation read sharps other than its draw's: the game memory they
+    /// come from changed before the compiler thread got to it (black, mirror-like road and path
+    /// surfaces on cold-cache runs, 11-08 and 11-11). Not used; made again on the GPU thread.
+    bool stale{};
 };
 
 struct Program {
@@ -145,6 +149,9 @@ struct Program {
     bool compare_all_dwords{};
     /// Permutations being translated on compiler threads.
     std::vector<std::unique_ptr<PendingShader>> pending_permuts;
+    /// Permutations whose compiler-thread translation came out stale (PendingShader::stale):
+    /// translated on the GPU thread, from the draw's own memory.
+    std::vector<Shader::StageSpecialization> sync_specs;
 
 
     /// Lists the dwords sharps are read from, once the resources of the program are known.

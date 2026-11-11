@@ -1253,7 +1253,8 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
     vk::ShaderModule module{};
 
     auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
-    if (it == program->modules.end() && async_translate) {
+    if (it == program->modules.end() && async_translate &&
+        std::ranges::find(program->sync_specs, spec) == program->sync_specs.end()) {
         // A new permutation: translated on a compiler thread like a new program.
         auto started = std::ranges::find_if(
             program->pending_permuts, [&](const auto& pending) { return spec == pending->spec; });
@@ -1269,9 +1270,8 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
         }
         WaitForMustRun(*(*started)->job, params.hash, "shader permutation");
         FinishPermutations(*program, params.hash);
+        // Not there when its translation came out stale: made below, on this thread.
         it = std::ranges::find(program->modules, spec, &Program::Module::spec);
-        ASSERT_MSG(it != program->modules.end(), "Permutation of shader {:#x} not added",
-                   params.hash);
     }
     if (it == program->modules.end()) {
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
@@ -1355,6 +1355,11 @@ std::unique_ptr<PendingShader> PipelineCache::StartTranslation(
 }
 
 void PipelineCache::TranslateShader(PendingShader& pending) {
+    // INFAMOUS_STALE_CHECK=0: permutations are used whatever memory their translation read.
+    static const bool stale_check = [] {
+        const char* env = std::getenv("INFAMOUS_STALE_CHECK");
+        return !(env && env[0] == '0');
+    }();
     // Each compiler thread keeps its own pools; the ones of the cache belong to the GPU thread.
     thread_local Shader::Pools thread_pools;
     auto& info = *pending.info;
@@ -1389,6 +1394,15 @@ void PipelineCache::TranslateShader(PendingShader& pending) {
         // As on the GPU thread: the specialization of a new program is made after translation,
         // from what translation found.
         pending.spec = Shader::StageSpecialization(info, runtime_info, profile, pending.start);
+    } else if (stale_check) {
+        // A permutation's specialization was made from the draw's sharps; translation read them
+        // again from game memory, frames later. Told apart when they no longer agree.
+        const Shader::StageSpecialization made{info, pending.runtime_info, profile,
+                                               pending.start};
+        if (!(made == pending.spec)) {
+            pending.stale = true;
+            return;
+        }
     }
 
     auto patch = EmulatorSettings.IsPatchShaders()
@@ -1585,6 +1599,14 @@ void PipelineCache::FinishPermutations(Program& program, u64 hash) {
     std::erase_if(program.pending_permuts, [&](const std::unique_ptr<PendingShader>& pending) {
         if (!pending->job->IsDone()) {
             return false;
+        }
+        if (pending->stale) {
+            LOG_WARNING(Render_Vulkan,
+                        "Permutation of shader {:#x}: translated from game memory that changed "
+                        "since its draw, made again on the GPU thread",
+                        hash);
+            program.sync_specs.push_back(pending->spec);
+            return true;
         }
         // The module was made from its own translation, while its draws bind by the program's
         // info: told when the two lay their buffers out differently.

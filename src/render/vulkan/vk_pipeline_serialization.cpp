@@ -22,7 +22,7 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 9u; // 9: v_cvt_pkrtz clamps finite values only
+static constexpr u32 ShaderBinaryVersion = 10u; // 10: stale async permutations not kept
 static constexpr u32 ShaderMetaVersion = 6u;
 static constexpr u32 PipelineKeyVersion = 4u;
 } // namespace Serialization

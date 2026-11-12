@@ -5347,10 +5347,11 @@ static void ClosePieceAccesses(Worker& w) {
     auto accesses_end = std::ranges::unique(accesses, {}, access_key).begin();
     // Reads of one buffer that overlap or touch are reported as one range: stage B reports each
     // to the barrier tracker (~1 ms a frame on the bridge, 11-12 16:22 log), and the tracker keeps
-    // the same coverage either way. INFAMOUS_ACCESS_MERGE=0 off, ab_test = access_merge.
+    // the same coverage either way. Only with INFAMOUS_ACCESS_MERGE=1: the 11-12 16:25 A/B found
+    // nothing to merge (~31k ranges a frame either way).
     static const bool access_merge_on = [] {
         const char* env = std::getenv("INFAMOUS_ACCESS_MERGE");
-        return !(env && env[0] == '0');
+        return env && env[0] == '1';
     }();
     if (access_merge_on && AB_TEST_ON("access_merge") && accesses_end - accesses.begin() > 1) {
         auto out = accesses.begin();

@@ -61,6 +61,7 @@ namespace {
 /// The CPU sets of the most performant efficiency class, and each logical processor's class.
 struct CoreClasses {
     std::vector<ULONG> fast_sets;
+    std::vector<ULONG> slow_sets;
     /// By group << 8 | number; true for the fastest class.
     std::array<bool, 4 * 256> fast{};
     bool hybrid{};
@@ -90,6 +91,13 @@ struct CoreClasses {
             slowest = std::min(slowest, set.EfficiencyClass);
         });
         hybrid = fastest != slowest;
+        // The efficiency cores: the class just below the fastest (not low-power cores, if any).
+        BYTE below = slowest;
+        for_each([&](const auto& set) {
+            if (set.EfficiencyClass < fastest) {
+                below = std::max(below, set.EfficiencyClass);
+            }
+        });
         for_each([&](const auto& set) {
             if (set.EfficiencyClass == fastest) {
                 fast_sets.push_back(set.Id);
@@ -97,6 +105,8 @@ struct CoreClasses {
                 if (index < fast.size()) {
                     fast[index] = true;
                 }
+            } else if (set.EfficiencyClass == below) {
+                slow_sets.push_back(set.Id);
             }
         });
     }
@@ -116,6 +126,15 @@ bool PinCurrentThreadToPerformanceCores() {
     }
     return SetThreadSelectedCpuSets(GetCurrentThread(), classes.fast_sets.data(),
                                     static_cast<ULONG>(classes.fast_sets.size())) != FALSE;
+}
+
+bool PinCurrentThreadToEfficiencyCores() {
+    const auto& classes = GetCoreClasses();
+    if (!classes.hybrid || classes.slow_sets.empty()) {
+        return false;
+    }
+    return SetThreadSelectedCpuSets(GetCurrentThread(), classes.slow_sets.data(),
+                                    static_cast<ULONG>(classes.slow_sets.size())) != FALSE;
 }
 
 bool OnPerformanceCore() {

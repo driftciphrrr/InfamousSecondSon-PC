@@ -30,6 +30,10 @@ void SetCurrentThreadHighQos();
 /// when all cores are alike or it couldn't be done.
 bool PinCurrentThreadToPerformanceCores();
 
+/// Restricts the thread to the slower cores of a hybrid CPU (efficiency cores). Returns false
+/// when all cores are alike or it couldn't be done.
+bool PinCurrentThreadToEfficiencyCores();
+
 /// Whether the calling thread is running on one of the fastest cores right now. Always true on
 /// CPUs whose cores are alike.
 bool OnPerformanceCore();

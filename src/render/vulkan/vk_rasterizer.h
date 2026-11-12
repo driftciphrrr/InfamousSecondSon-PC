@@ -1019,6 +1019,14 @@ private:
         /// of each were reported.
         u64 ns_replay_reports{};
         u64 ns_replay_images{};
+        /// Setup: the time looking through the packets for the run.
+        u64 ns_setup_peek{};
+        /// Reads reported at once over all threads (ReportShare): time, how many, the most
+        /// one thread marked (summed over runs), pieces reported again one by one.
+        u64 ns_bulk_reports{};
+        u64 bulk_reports{};
+        u64 bulk_reports_most{};
+        u64 pieces_reported_again{};
         u64 access_reports{};
         u64 image_reports{};
         /// By WorkerStop (vk_rasterizer.cpp); room to spare.
@@ -1032,6 +1040,17 @@ private:
     /// workers if there is one, and has the pipe go on after it. Returns whether it did.
     bool RunRepeatStretch();
     void DrawWorkerLoop(DrawWorker& worker, std::stop_token token);
+    /// Reports the run's buffer reads to their trackers, split over stage B and the workers:
+    /// thread `thread` of `report_threads` marks the trackers that fall to it (one thread per
+    /// buffer and tracker, so none is marked by two at once). Returns how many it marked.
+    u64 ReportShare(u32 thread);
+    /// The run being reported by ReportShare.
+    u32 report_parts{};
+    u32 report_threads{};
+    u64 report_epoch{};
+    u64 report_session{};
+    const Render::Buffer* report_skip{};
+    std::array<u64, 8> report_counts{};
     /// Makes a worker's part of the run, on the calling thread.
     void RunWorkerPart(DrawWorker& worker);
     /// A worker's draw of one packet. False: stage B is to make it (nothing of it recorded

@@ -94,6 +94,18 @@ public:
     bool IsBufferAccessed(const Render::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access = false);
 
+    /// The epoch buffer accesses are kept in now; the next barrier moves it on.
+    [[nodiscard]] u64 BarrierEpoch() const noexcept {
+        return barrier_epoch;
+    }
+
+    /// What AccessBuffer does besides marking the trackers for graphics reads, for reads marked
+    /// in their trackers directly (draw workers' runs, Rasterizer::ReportShare).
+    void NoteGraphicsReads() noexcept {
+        memory_barrier.srcStageMask |= vk::PipelineStageFlagBits2::eAllGraphics;
+        other_access_since_barrier = true;
+    }
+
     /// Whether every buffer access since the last barrier came from the game's dispatches.
     bool OnlyGuestDispatchesSinceBarrier() const {
         return !other_access_since_barrier;

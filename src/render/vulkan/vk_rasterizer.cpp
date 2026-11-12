@@ -57,6 +57,11 @@ struct Rasterizer::DrawWorker {
     u32 stop_reason{};
     std::atomic<u32> job{0};
     std::atomic<u32> finished{0};
+    /// What the next job is: a part of the run (0) or its share of the run's reports (1). Set
+    /// before `job` is raised.
+    u32 job_kind{};
+    /// Whether the thread is kept on the efficiency cores now (ab_test = stageb_batch).
+    bool on_efficiency{};
 
     std::unique_ptr<AmdGpu::Regs> regs;
     AmdGpu::ComputeProgram cs_regs{};
@@ -5295,11 +5300,61 @@ void Rasterizer::DrawWorkerLoop(DrawWorker& w, std::stop_token token) {
             break;
         }
         seen = job;
-        RunWorkerPart(w);
+        if (w.job_kind == 1) {
+            report_counts[w.index] = ReportShare(w.index);
+        } else {
+            // The workers on the efficiency cores: 8 threads (stage B, the GPU command thread,
+            // the recording thread and 5 workers) were kept on the 8 performance cores of a
+            // 255HX, the game's main thread (90%+ busy) among them, 12 efficiency cores idle.
+            // INFAMOUS_WORKER_EFFICIENCY_CORES=0 off, ab_test = stageb_batch.
+            static const bool efficiency_on = [] {
+                const char* env = std::getenv("INFAMOUS_WORKER_EFFICIENCY_CORES");
+                return !(env && env[0] == '0');
+            }();
+            const bool want_efficiency = efficiency_on && AB_TEST_ON("stageb_batch");
+            if (want_efficiency != w.on_efficiency) {
+                if (want_efficiency) {
+                    // Nothing moves on a CPU without efficiency cores.
+                    w.on_efficiency = Common::PinCurrentThreadToEfficiencyCores();
+                } else {
+                    Common::PinCurrentThreadToPerformanceCores();
+                    w.on_efficiency = false;
+                }
+            }
+            RunWorkerPart(w);
+        }
         w.finished.store(seen, std::memory_order_release);
         w.finished.notify_all();
     }
     Pipeline::t_desc_heap = nullptr;
+}
+
+u64 Rasterizer::ReportShare(u32 thread) {
+    // Each buffer's two trackers go to a thread each, by its address: ~31k reads a frame on the
+    // bridge, mostly into a few arena buffers, so a buffer's reads and its session marks are
+    // split at least. Workers' accesses are all reads (WorkerDraw records nothing it writes).
+    u64 marked = 0;
+    const u32 threads = report_threads;
+    const auto part_worker = [&](u32 part) -> const DrawWorker& {
+        return part == 0 ? *own_worker : *draw_workers[part - 1];
+    };
+    for (u32 part = 0; part < report_parts; ++part) {
+        for (const auto& [buffer, offset, size, is_written] : part_worker(part).accesses) {
+            if (buffer == report_skip) {
+                continue;
+            }
+            const u64 key = (reinterpret_cast<uintptr_t>(buffer) >> 6) * 0x9E3779B97F4A7C15ull;
+            const u32 unit = static_cast<u32>((key >> 32) * 2 % threads);
+            if (unit == thread) {
+                buffer->accesses.reads.Add(offset, offset + size, report_epoch);
+                ++marked;
+            }
+            if ((unit + 1) % threads == thread) {
+                buffer->accesses.session.Add(offset, offset + size, report_session);
+            }
+        }
+    }
+    return marked;
 }
 
 void Rasterizer::ApplyPacketState(const u8* data, AmdGpu::Regs& regs,
@@ -5645,6 +5700,7 @@ bool Rasterizer::RunRepeatStretch() {
         stretch_sizes.push_back(payload);
         end_position = next;
     }
+    lap(worker_stats.ns_setup_peek);
     const u32 count = static_cast<u32>(stretch_packets.size());
     const u32 parts =
         std::min<u32>(static_cast<u32>(draw_workers.size()) + 1, count / MinPartDraws);
@@ -5869,6 +5925,57 @@ bool Rasterizer::RunRepeatStretch() {
         lap(worker_stats.ns_syncs);
     }
     const Render::Buffer* stream_vk = &stream_buffer;
+
+    // The parts' buffer reads, reported to their trackers at once, split over stage B and the
+    // workers (stage B reported them piece by piece: ~1.1 ms a frame on the bridge, 31k ranges).
+    // Reported early, a read can only find a hazard sooner than its draw would (a barrier more,
+    // never one less), as long as they count in the epoch they would have: should one of stage
+    // B's draws between pieces flush barriers (or submit), the pieces from there on are reported
+    // again one by one. INFAMOUS_PARALLEL_REPORTS=0 off, ab_test = stageb_batch.
+    static const bool parallel_reports_on = [] {
+        const char* env = std::getenv("INFAMOUS_PARALLEL_REPORTS");
+        return !(env && env[0] == '0');
+    }();
+    bool bulk_reported = false;
+    if (!rest_serial && parallel_reports_on && !draw_workers.empty() &&
+        AB_TEST_ON("stageb_batch")) {
+        // Only the run's own workers, still spinning from their parts (one asleep would put its
+        // wake-up on stage B's path). Part p's worker has index p.
+        report_parts = parts;
+        report_threads = parts;
+        report_epoch = runtime.BarrierEpoch();
+        report_session = scheduler.SessionId();
+        report_skip = stream_vk;
+        for (u32 part = 1; part < parts; ++part) {
+            auto& worker = draw_workers[part - 1];
+            worker->job_kind = 1;
+            worker->job.fetch_add(1, std::memory_order_seq_cst);
+            worker->job.notify_one();
+        }
+        report_counts[0] = ReportShare(0);
+        u64 most = report_counts[0];
+        u64 total = report_counts[0];
+        for (u32 part = 1; part < parts; ++part) {
+            auto& worker = draw_workers[part - 1];
+            const u32 job = worker->job.load(std::memory_order_relaxed);
+            for (u32 spins = 0; worker->finished.load(std::memory_order_acquire) != job;
+                 ++spins) {
+                if (spins < 4096) {
+                    _mm_pause();
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+            worker->job_kind = 0;
+            most = std::max(most, report_counts[worker->index]);
+            total += report_counts[worker->index];
+        }
+        runtime.NoteGraphicsReads();
+        bulk_reported = true;
+        worker_stats.bulk_reports += total;
+        worker_stats.bulk_reports_most += most;
+        lap(worker_stats.ns_bulk_reports);
+    }
     const auto apply_to = [&](u32 to) {
         for (; applied < to; ++applied) {
             ApplyPacketState(stretch_packets[applied], *pipe_regs, pipe_cb_extent,
@@ -6024,8 +6131,15 @@ bool Rasterizer::RunRepeatStretch() {
                     std::ranges::unique(unique_images, {}, image_key).begin() -
                     unique_images.begin()));
             }
+            // Reported at once before the replay, while still in the same epoch and command
+            // buffer; else one by one here, as before.
+            const bool reported = bulk_reported && runtime.BarrierEpoch() == report_epoch &&
+                                  scheduler.SessionId() == report_session;
+            if (bulk_reported && !reported) {
+                ++worker_stats.pieces_reported_again;
+            }
             for (const auto& [buffer, offset, size, is_written] : unique_accesses) {
-                if (buffer != stream_vk) {
+                if (buffer != stream_vk && !reported) {
                     runtime.AccessBuffer(buffer, offset, size,
                                          vk::PipelineStageFlagBits2::eAllGraphics,
                                          vk::AccessFlagBits2::eShaderRead, false);
@@ -6174,9 +6288,18 @@ void Rasterizer::LogStageBTime() {
 
 void Rasterizer::LogDrawWorkers() {
     const u64 frame = Common::Perf::FrameNumber();
-    if (frame < worker_stats.log_frame + 600) {
+    // With an in-run A/B test, also at each switch, so a period is one half's only.
+    static const bool ab_active = std::getenv("INFAMOUS_AB") != nullptr;
+    static bool logged_phase = false;
+    const bool phase = Common::AbTest::PhaseB();
+    if (frame < worker_stats.log_frame + 600 && !(ab_active && phase != logged_phase)) {
         return;
     }
+    if (ab_active) {
+        LOG_INFO(Render_Vulkan, "Draw workers: the lines below are of the A/B test's {} half",
+                 logged_phase ? "off" : "on");
+    }
+    logged_phase = phase;
     const double frames = static_cast<double>(std::max<u64>(frame - worker_stats.log_frame, 1));
     worker_stats.log_frame = frame;
     const auto& s = worker_stats;
@@ -6245,6 +6368,18 @@ void Rasterizer::LogDrawWorkers() {
              s.ns_replay / frames / 1e6, s.ns_replay_reports / frames / 1e6,
              s.access_reports / frames, s.image_reports / frames,
              s.ns_replay_images / frames / 1e6, s.syncs / frames, s.syncs_unique / frames);
+    LOG_INFO(Render_Vulkan,
+             "Draw workers: looking for runs {:.2f} ms a frame (also where none was made; rest of "
+             "setup above); reads reported at once {:.0f} a frame in {:.2f} ms, the busiest "
+             "thread {:.0f}%, {:.1f} pieces a frame reported again one by one; workers on the "
+             "efficiency cores: {}",
+             s.ns_setup_peek / frames / 1e6, s.bulk_reports / frames,
+             s.ns_bulk_reports / frames / 1e6,
+             s.bulk_reports ? 100.0 * static_cast<double>(s.bulk_reports_most) /
+                                  static_cast<double>(s.bulk_reports)
+                            : 0.0,
+             s.pieces_reported_again / frames,
+             !draw_workers.empty() && draw_workers[0]->on_efficiency ? "yes" : "no");
     LOG_INFO(Render_Vulkan,
              "Feedback draws a frame: {:.1f} kept the render pass (nothing flushed since the last), "
              "{:.1f} with barriers",

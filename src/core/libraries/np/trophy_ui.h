@@ -31,6 +31,8 @@ private:
     ImGui::RefCountedTexture trophy_type_icon;
     SDL_AudioStream* stream;
     SDL_AudioDeviceID audioDevice;
+    /// How long the card has shown, for its slide in.
+    float shown_for = 0.0f;
 };
 
 struct TrophyInfo {

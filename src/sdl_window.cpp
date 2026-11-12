@@ -960,6 +960,10 @@ void WindowSDL::WaitEvent() {
     case SDL_EVENT_SCREENSHOT_WITH_OVERLAYS:
         Render::RequestScreenshot(Render::ScreenshotRequest::WithOverlays);
         break;
+    case SDL_EVENT_SCREENSHOT:
+        // One frame as the game shows it, its HUD included, without this app's own overlays.
+        Render::RequestScreenshot(Render::ScreenshotRequest::GameOnly);
+        break;
     default:
         break;
     }

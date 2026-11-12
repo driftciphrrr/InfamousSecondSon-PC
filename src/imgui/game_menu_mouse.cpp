@@ -55,6 +55,8 @@ constexpr auto Settle = std::chrono::milliseconds{90};
 
 std::atomic<bool> g_over_item{false};
 std::atomic<bool> g_over_value{false};
+/// The pointer is on the left half of the value (its "<" side): a click steps it back.
+std::atomic<bool> g_over_value_left{false};
 /// The prompt box under the pointer (MenuProbe::Zone), -1 for none.
 std::atomic<int> g_zone{-1};
 /// The pad button each prompt box stands for.
@@ -497,6 +499,7 @@ void ResetHover() {
     g_card.store(-1);
     g_over_item.store(false);
     g_over_value.store(false);
+    g_over_value_left.store(false);
     g_over_selected.store(false);
     g_follow.store(false);
     g_zone.store(-1);
@@ -635,8 +638,25 @@ public:
             hovered >= 0 && (::Core::GameUi::PcPageShown() ||
                              (layout->items[hovered].has_value &&
                               mouse.x >= static_cast<float>(Probe::ValueColumn) - 30.0f));
+        // Left of the value's middle steps it back, right of it forward, like the arrows either
+        // side of it (the value as last drawn by DrawPcValues; else the value column's middle).
+        // On the PC page the row's name, left of the value, still steps it forward.
+        bool over_left = false;
+        if (over_value) {
+            const auto span = std::ranges::find_if(value_spans, [&](const ValueSpan& v) {
+                return mouse.y >= v.top && mouse.y <= v.bottom;
+            });
+            if (span != value_spans.end()) {
+                const float middle = (span->left + span->right) * 0.5f;
+                over_left = mouse.x < middle && mouse.x >= span->left - ValueArrowReach;
+            } else {
+                const float left = static_cast<float>(Probe::ValueColumn) - 30.0f;
+                over_left = mouse.x >= left && mouse.x < (left + 1005.0f) * 0.5f;
+            }
+        }
         g_over_item.store(hovered >= 0);
         g_over_value.store(over_value);
+        g_over_value_left.store(over_left);
         g_over_selected.store(hovered >= 0 && hovered == layout->selected);
         int zone = -1;
         // Text in a box's place only makes it a button on a page that has that button. On an
@@ -1402,6 +1422,7 @@ private:
         const float dt = ImGui::GetIO().DeltaTime;
         values_alpha = values_known ? std::min(1.0f, values_alpha + dt / 0.12f)
                                     : std::max(0.0f, values_alpha - dt / 0.06f);
+        value_spans.clear();
         if (values_alpha <= 0.0f || layout.items.empty()) {
             return;
         }
@@ -1422,12 +1443,44 @@ private:
             }
             const char* text = pc_values[line].text.c_str();
             const ImVec2 k = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
-            const ImVec2 at = f(981.0f, mid);
-            const ImU32 colour = pc_values[line].locked ? IM_COL32(150, 150, 150, 210)
+            // Right-aligned between two arrows, each a click target (left steps back).
+            const float right_x = 960.0f;
+            const ImVec2 at = f(right_x, mid);
+            const bool locked = pc_values[line].locked;
+            const ImU32 colour = locked                 ? IM_COL32(150, 150, 150, 210)
                                  : i == layout.selected ? GameStyle::Gold
                                                         : IM_COL32(236, 236, 236, 255);
             list->AddText(font, size, {at.x - k.x, at.y - k.y * 0.5f},
                           GameStyle::WithAlpha(colour, values_alpha), text);
+            const float text_w = k.x / f.scale;
+            const float left_x = right_x - text_w;
+            value_spans.push_back({item.top + lead, item.bottom + lead, left_x, right_x});
+            if (!locked) {
+                const ImVec2 mouse_px = ImGui::GetIO().MousePos;
+                const float mx = (mouse_px.x - f.origin.x) / f.scale;
+                const float my = (mouse_px.y - f.origin.y) / f.scale;
+                const bool on_row = my >= item.top + lead && my <= item.bottom + lead;
+                const float middle = (left_x + right_x) * 0.5f;
+                const auto arrow = [&](float cx, bool left, bool hot) {
+                    const ImVec2 c = f(cx, mid);
+                    const float d = (hot ? 7.0f : 6.0f) * f.scale;
+                    const ImU32 col = GameStyle::WithAlpha(
+                        hot ? GameStyle::Gold
+                            : (i == layout.selected ? IM_COL32(236, 236, 236, 220)
+                                                    : IM_COL32(236, 236, 236, 110)),
+                        values_alpha);
+                    if (left) {
+                        list->AddTriangleFilled({c.x - d * 0.6f, c.y}, {c.x + d * 0.6f, c.y - d},
+                                                {c.x + d * 0.6f, c.y + d}, col);
+                    } else {
+                        list->AddTriangleFilled({c.x + d * 0.6f, c.y}, {c.x - d * 0.6f, c.y - d},
+                                                {c.x - d * 0.6f, c.y + d}, col);
+                    }
+                };
+                arrow(left_x - 22.0f, true,
+                      on_row && mx < middle && mx >= left_x - ValueArrowReach);
+                arrow(right_x + 22.0f, false, on_row && mx >= middle && mx <= 1005.0f);
+            }
         }
     }
 
@@ -1513,6 +1566,13 @@ private:
     Clock::time_point moved_at{};
     bool items_held = false;
     float values_alpha = 0.0f;
+    /// The PC values as last drawn (1080p frame): which side of one a click is on.
+    struct ValueSpan {
+        float top, bottom, left, right;
+    };
+    std::vector<ValueSpan> value_spans;
+    /// How far left of a value its "<" side reaches (the arrow and some room).
+    static constexpr float ValueArrowReach = 60.0f;
     /// DrawPcValues: rows of a still list with their lines, and how the list moved since.
     std::vector<std::pair<float, int>> anchors;
     bool values_known = false;
@@ -1631,13 +1691,15 @@ bool OnLeftDown() {
     if (!g_over_selected.load()) {
         // Not the selected row yet: the click selects it, then acts on it, a value stepping and
         // anything else confirmed, as one click does on PC.
-        g_pending_step.store(g_over_value.load() ? Button::Right : Button::Cross);
+        g_pending_step.store(!g_over_value.load()     ? Button::Cross
+                             : g_over_value_left.load() ? Button::Left
+                                                        : Button::Right);
         g_follow.store(!g_native.load());
         g_left_handled.store(true);
         return true;
     }
     if (g_over_value.load()) {
-        StepValue(Button::Right);
+        StepValue(g_over_value_left.load() ? Button::Left : Button::Right);
         g_left_handled.store(true);
         return true;
     }

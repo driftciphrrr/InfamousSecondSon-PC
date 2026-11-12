@@ -13,6 +13,7 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/emulator_state.h"
+#include "input/input_handler.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -408,25 +409,22 @@ void L::Draw() {
         frame_graph.AddFrame(fn, DebugState.FrameDeltaTime);
     }
 
-    if (IsKeyPressed(ImGuiKey_F10, false)) {
-        if (io.KeyCtrl) {
-            DebugState.IsShowingDebugMenuBar() ^= true;
-        }
+    // The debugger's windows (Ctrl+F10) and frame dumps (Ctrl+Alt+F9): developer keys only.
+    if (::Input::DeveloperKeys() && IsKeyPressed(ImGuiKey_F10, false) && io.KeyCtrl) {
+        DebugState.IsShowingDebugMenuBar() ^= true;
         visibility_toggled = true;
     }
 
-    if (IsKeyPressed(ImGuiKey_F9, false)) {
-        if (io.KeyCtrl && io.KeyAlt) {
-            if (!DebugState.ShouldPauseInSubmit()) {
-                DebugState.RequestFrameDump(dump_frame_count);
-            }
-        }
+    if (::Input::DeveloperKeys() && IsKeyPressed(ImGuiKey_F9, false) && io.KeyCtrl &&
+        io.KeyAlt && !DebugState.ShouldPauseInSubmit()) {
+        DebugState.RequestFrameDump(dump_frame_count);
     }
 
     if (DebugState.IsGuestThreadsPaused()) {
-        ImVec2 pos = ImVec2(10, 10);
-        ImU32 color = IM_COL32(255, 255, 255, 255);
-        ImGui::GetForegroundDrawList()->AddText(pos, color, "Game Paused");
+        GameStyle::GlowText(GetForegroundDrawList(), ImGui::Core::GetGameMenuFont(),
+                            30.0f * GetMainViewport()->Size.y / 1080.0f,
+                            {GetMainViewport()->Pos.x + 24.0f, GetMainViewport()->Pos.y + 18.0f},
+                            GameStyle::Gold, "PAUSED");
     }
 
     ::Core::CutsceneSkip::Draw();
@@ -506,32 +504,39 @@ void L::Draw() {
     }
 
     if (show_quit_window) {
-        ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-        ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        // In the game's style: a dimmed screen, a gold-edged panel, the keys as chips.
+        const ImGuiViewport* viewport = GetMainViewport();
+        const float s = viewport->Size.y / 1080.0f;
+        ImFont* font = ImGui::Core::GetGameMenuFont();
+        ImDrawList* list = GetForegroundDrawList();
+        GameStyle::Backdrop(list, viewport->Pos,
+                            {viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y},
+                            0.8f);
+        const ImVec2 c = viewport->GetCenter();
+        const ImVec2 min{c.x - 330.0f * s, c.y - 105.0f * s}, max{c.x + 330.0f * s, c.y + 105.0f * s};
+        GameStyle::Panel(list, min, max, s);
+        const char* title = "QUIT TO DESKTOP?";
+        const char* note = "Progress since your last checkpoint will be lost.";
+        const ImVec2 title_size = font->CalcTextSizeA(40.0f * s, FLT_MAX, 0.0f, title);
+        const ImVec2 note_size = font->CalcTextSizeA(22.0f * s, FLT_MAX, 0.0f, note);
+        GameStyle::GlowText(list, font, 40.0f * s, {c.x - title_size.x * 0.5f, min.y + 28.0f * s},
+                            GameStyle::Gold, title);
+        list->AddText(font, 22.0f * s, {c.x - note_size.x * 0.5f, min.y + 86.0f * s},
+                      GameStyle::White, note);
+        float x = c.x - 150.0f * s;
+        x = GameStyle::KeyChip(list, font, 22.0f * s, {x, max.y - 56.0f * s}, "ENTER", "QUIT", s);
+        GameStyle::KeyChip(list, font, 22.0f * s, {x, max.y - 56.0f * s}, "ESC", "CANCEL", s);
 
-        if (Begin("Quit Notification", nullptr,
-                  ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDecoration |
-                      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDocking)) {
-            SetWindowFontScale(1.5f);
-            Overlay::TextCentered("Are you sure you want to quit?");
-            NewLine();
-            Text("Press Escape or Circle/B button to cancel");
-            Text("Press Enter or Cross/A button to quit");
-
-            if (IsKeyPressed(ImGuiKey_Escape, false) ||
-                (IsKeyPressed(ImGuiKey_GamepadFaceRight, false))) {
-                show_quit_window = false;
-            }
-
-            if (IsKeyPressed(ImGuiKey_Enter, false) ||
-                (IsKeyPressed(ImGuiKey_GamepadFaceDown, false))) {
-                SDL_Event event;
-                SDL_memset(&event, 0, sizeof(event));
-                event.type = SDL_EVENT_QUIT;
-                SDL_PushEvent(&event);
-            }
+        if (IsKeyPressed(ImGuiKey_Escape, false) ||
+            IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+            show_quit_window = false;
         }
-        End();
+        if (IsKeyPressed(ImGuiKey_Enter, false) || IsKeyPressed(ImGuiKey_GamepadFaceDown, false)) {
+            SDL_Event event;
+            SDL_memset(&event, 0, sizeof(event));
+            event.type = SDL_EVENT_QUIT;
+            SDL_PushEvent(&event);
+        }
     }
 
     if (show_volume) {

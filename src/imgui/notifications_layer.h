@@ -1,7 +1,10 @@
-// SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+
+#include <string>
+#include <vector>
 
 #include "imgui/imgui_layer.h"
 #include "imgui/imgui_texture.h"
@@ -17,19 +20,17 @@ enum class position {
 
 enum class stockIcons {
     App,
-    Settings,
-    Profiles,
-    Input,
 };
 
 struct NotificationInfo {
+    /// The first line of the message is the card's title, the rest the line under it.
     std::string message;
     float timer;
     position pos;
     ImGui::RefCountedTexture icon;
-    bool addIconBackground; // adds gray background (mostly for black icons)
 };
 
+/// One notice card on screen at a time (ImGui::GameStyle::Toast); the others wait in turn.
 class NotificationsUI final : public ImGui::Layer {
 public:
     NotificationsUI(NotificationInfo info);
@@ -39,12 +40,7 @@ public:
 
 private:
     NotificationInfo currentInfo;
-
-    // notification animation
-    const float animation_duration = 0.5f; // Animation duration
-    const float fade_out_duration = 0.5f;  // Final fade duration
-    float fade_opacity = 0.0f;             // Initial opacity (invisible)
-    float elapsed_time = 0.0f;             // Animation time
+    float elapsed_time = 0.0f;
 };
 
 void QueueNotification(std::string message, float timer, position pos,

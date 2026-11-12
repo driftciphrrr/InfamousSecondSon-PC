@@ -1102,9 +1102,14 @@ void DrawPage(const ImGuiViewport* viewport) {
                                       (k == row.index ? 3.0f : 2.0f) * s,
                                       C(k == row.index ? Gold : IM_COL32(255, 255, 255, 50)));
             }
+            // Anywhere on the value's left half steps back, its right half forward (not only
+            // the arrows); the setting's name steps forward.
+            const float mouse_x = ImGui::GetIO().MousePos.x;
+            const bool back = over_left || (mouse_x >= left_min.x &&
+                                            mouse_x < (left_max.x + right_min.x) * 0.5f);
             if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 g_selected = i;
-                Change(row, over_left ? -1 : 1);
+                Change(row, back ? -1 : 1);
             } else if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
                 g_selected = i;
                 Change(row, -1);

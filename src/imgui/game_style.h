@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <string>
 #include <unordered_map>
 #include <imgui.h>
 
@@ -112,6 +113,105 @@ inline float KeyChip(ImDrawList* list, ImFont* font, float size, ImVec2 pos, con
     const float x = box_max.x + 8.0f * s;
     list->AddText(font, size, {x, pos.y + 2.0f * s}, Grey, action);
     return x + font->CalcTextSizeA(size, FLT_MAX, 0.0f, action).x + 28.0f * s;
+}
+
+/// Text cut to fit `max_width`, with "..." when cut.
+inline std::string FitText(ImFont* font, float size, const std::string& text, float max_width) {
+    if (font->CalcTextSizeA(size, FLT_MAX, 0.0f, text.c_str()).x <= max_width) {
+        return text;
+    }
+    std::string cut = text;
+    while (!cut.empty() &&
+           font->CalcTextSizeA(size, FLT_MAX, 0.0f, (cut + "...").c_str()).x > max_width) {
+        cut.pop_back();
+    }
+    return cut + "...";
+}
+
+/// Where a notice card stands on the screen.
+enum class ToastPlace { TopRight, BottomRight, TopLeft, BottomLeft, TopCenter, BottomCenter };
+
+/// A notice card (a screenshot saved, a trophy, a message): dark glass with a gold edge, a
+/// picture on the left, a gold title and a line of text, sliding in from its side of the screen
+/// and fading out. `age` is how long it has shown, `remaining` how long it has left (seconds).
+/// `picture_aspect` is the picture's width over its height; `badge` sits on its corner.
+inline void Toast(ImFont* font, ToastPlace place, float age, float remaining, ImTextureID picture,
+                  float picture_aspect, ImTextureID badge, const std::string& title,
+                  const std::string& body) {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImDrawList* list = ImGui::GetForegroundDrawList(const_cast<ImGuiViewport*>(viewport));
+    const ImVec2 display = viewport->Size;
+    const float s = display.y / 1080.0f;
+    const float h = 96.0f * s, w = 460.0f * s, pad = 14.0f * s, margin = 28.0f * s;
+    const float pic_h = h - pad * 2.0f;
+    const float pic_w = picture ? pic_h * std::clamp(picture_aspect, 1.0f, 16.0f / 9.0f) : 0.0f;
+
+    // In over 0.35 s (eased), out over the last 0.4 s.
+    const float in = std::clamp(age / 0.35f, 0.0f, 1.0f);
+    const float ease = 1.0f - (1.0f - in) * (1.0f - in) * (1.0f - in);
+    const float alpha = std::min(ease, std::clamp(remaining / 0.4f, 0.0f, 1.0f));
+    if (alpha <= 0.0f) {
+        return;
+    }
+    const bool right = place == ToastPlace::TopRight || place == ToastPlace::BottomRight;
+    const bool left = place == ToastPlace::TopLeft || place == ToastPlace::BottomLeft;
+    const bool top = place == ToastPlace::TopRight || place == ToastPlace::TopLeft ||
+                     place == ToastPlace::TopCenter;
+    // Top-right ones sit under the frame rate readout.
+    float x = right ? display.x - w - margin : left ? margin : (display.x - w) * 0.5f;
+    float y = top ? (right ? 120.0f * s : margin) : display.y - h - margin;
+    const float travel = 1.0f - ease;
+    if (right) {
+        x += (w + margin) * travel;
+    } else if (left) {
+        x -= (w + margin) * travel;
+    } else {
+        y += (top ? -1.0f : 1.0f) * (h + margin) * travel;
+    }
+    x += viewport->Pos.x;
+    y += viewport->Pos.y;
+    const ImVec2 min{x, y}, max{x + w, y + h};
+    const auto a = [alpha](ImU32 c, float extra = 1.0f) { return WithAlpha(c, alpha * extra); };
+
+    for (int i = 1; i <= 3; ++i) {
+        const float g = 5.0f * s * static_cast<float>(i);
+        list->AddRect({min.x - g, min.y - g}, {max.x + g, max.y + g},
+                      a(IM_COL32(0, 0, 0, 44 - i * 12)), 6.0f * s, 0, 5.0f * s);
+    }
+    list->AddRectFilledMultiColor(min, max, a(IM_COL32(34, 34, 38, 240)),
+                                  a(IM_COL32(34, 34, 38, 240)), a(IM_COL32(10, 10, 12, 246)),
+                                  a(IM_COL32(10, 10, 12, 246)));
+    list->AddRectFilledMultiColor(min, {max.x, min.y + h * 0.5f}, a(Gold, 0.10f), a(Gold, 0.0f),
+                                  a(Gold, 0.0f), a(Gold, 0.10f));
+    list->AddRect(min, max, a(IM_COL32(255, 255, 255, 38)), 0.0f, 0, std::max(1.0f, s));
+    list->AddRectFilled(min, {min.x + 4.0f * s, max.y}, a(Gold));
+
+    float text_x = min.x + pad + 6.0f * s;
+    if (picture) {
+        const ImVec2 p0{text_x, min.y + pad};
+        const ImVec2 p1{p0.x + pic_w, p0.y + pic_h};
+        list->AddRectFilled(p0, p1, a(IM_COL32(0, 0, 0, 255)));
+        list->AddImage(picture, p0, p1, {0, 0}, {1, 1}, a(IM_COL32(255, 255, 255, 255)));
+        list->AddRect(p0, p1, a(IM_COL32(255, 255, 255, 60)), 0.0f, 0, std::max(1.0f, s));
+        if (badge) {
+            const float b = 30.0f * s;
+            list->AddImage(badge, {p1.x - b * 0.7f, p1.y - b * 0.7f},
+                           {p1.x + b * 0.3f, p1.y + b * 0.3f}, {0, 0}, {1, 1},
+                           a(IM_COL32(255, 255, 255, 255)));
+        }
+        text_x = p1.x + pad;
+    }
+    const float text_w = max.x - pad - text_x;
+    const float title_size = 24.0f * s, body_size = 19.0f * s;
+    const std::string title_fit = FitText(font, title_size, title, text_w);
+    const std::string body_fit = FitText(font, body_size, body, text_w);
+    const float block = title_size + (body.empty() ? 0.0f : 4.0f * s + body_size);
+    const float ty = min.y + (h - block) * 0.5f;
+    GlowText(list, font, title_size, {text_x, ty}, a(Gold), title_fit.c_str(), 0.3f);
+    if (!body.empty()) {
+        list->AddText(font, body_size, {text_x, ty + title_size + 4.0f * s},
+                      a(IM_COL32(220, 220, 224, 255)), body_fit.c_str());
+    }
 }
 
 } // namespace ImGui::GameStyle

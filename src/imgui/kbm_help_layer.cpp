@@ -11,7 +11,9 @@
 
 #include "common/elf_info.h"
 #include "common/game_serial.h"
+#include "imgui/game_style.h"
 #include "imgui/imgui_layer.h"
+#include "imgui/renderer/imgui_core.h"
 #include "input/input_handler.h"
 
 namespace ImGui::KbmHelp {
@@ -163,16 +165,36 @@ void KbmHelpLayer::Draw() {
         ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - 16.0f,
                                        viewport->WorkPos.y + 16.0f),
                                 ImGuiCond_Always, ImVec2(1.0f, 0.0f));
-        ImGui::SetNextWindowBgAlpha(0.82f);
+        // In the game's style: a gold-edged glass panel, keys in gold, what they do in white.
+        const float s = viewport->Size.y / 1080.0f;
+        ImFont* font = ImGui::Core::GetGameMenuFont();
+        ImGui::PushFont(font, 22.0f * s);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(255, 255, 255, 22));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(255, 255, 255, 34));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(255, 255, 255, 44));
+        ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImGui::GameStyle::Gold);
+        ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImGui::GameStyle::Gold);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GameStyle::White);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {26.0f * s, 22.0f * s});
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {10.0f * s, 5.0f * s});
         constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration |
                                            ImGuiWindowFlags_AlwaysAutoResize |
                                            ImGuiWindowFlags_NoNav |
                                            ImGuiWindowFlags_NoSavedSettings;
         if (ImGui::Begin("##infamous_kbm_controls", &g_open, flags)) {
-            ImGui::TextUnformatted("inFAMOUS Second Son - Keyboard & Mouse");
-            ImGui::Separator();
+            const ImVec2 pos = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+            ImDrawList* bg = ImGui::GetWindowDrawList();
+            bg->PushClipRectFullScreen();
+            ImGui::GameStyle::Panel(bg, pos, {pos.x + size.x, pos.y + size.y}, s);
+            bg->PopClipRect();
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            ImGui::GameStyle::GlowText(bg, font, 32.0f * s, at, ImGui::GameStyle::Gold,
+                                       "KEYBOARD & MOUSE");
+            ImGui::Dummy({0.0f, 40.0f * s});
             float sensitivity = Input::GetInfamousMouseSensitivity();
-            ImGui::SetNextItemWidth(220.0f);
+            ImGui::SetNextItemWidth(260.0f * s);
             ImGui::SliderFloat("Mouse sensitivity", &sensitivity, 0.25f, 100.0f, "%.2fx");
             if (ImGui::IsItemActive()) {
                 Input::SetInfamousMouseSensitivity(sensitivity, false);
@@ -180,31 +202,57 @@ void KbmHelpLayer::Draw() {
             if (ImGui::IsItemDeactivatedAfterEdit()) {
                 Input::SetInfamousMouseSensitivity(sensitivity, true);
             }
-            ImGui::Text("W A S D          Left stick / move");
-            ImGui::Text("Mouse            Right stick / look");
-            ImGui::Text("Left click (R2)  Fire power");
-            ImGui::Text("Right click (L2) Aim / zoom");
-            ImGui::Text("Space (Cross)    Jump / hover");
-            ImGui::Text("E (Circle)       Dash");
-            ImGui::Text("F (Square)       Execute / melee / Comet Drop");
-            ImGui::Text("G (Triangle)     Subdue / heal / Good Karma");
-            ImGui::Text("Q (Touchpad)     Drain / absorb power");
-            ImGui::Text("B (hold)         Two-finger touch / move car");
-            ImGui::Text("Left Shift (R1)  Heavy ammo");
-            ImGui::Text("Left Ctrl (L1)   Special ability");
-            ImGui::Text("C (L3)           Left stick press");
-            ImGui::Text("Side mouse (R3)  Right stick press");
-            ImGui::Text("Arrow keys       Touchpad swipe up/down/left/right");
-            ImGui::Text("T (hold) + mouse Finger on the touchpad, placed by the mouse");
-            ImGui::Text("Numpad 8/2/4/6   D-pad / menus");
-            ImGui::Text("Escape (Options) Pause / menus");
-            ImGui::Text("F7               Toggle mouse capture");
-            ImGui::Text("Z / X            Tilt virtual controller for graffiti");
-            ImGui::Text("Delete (hold)    Shake; press to toggle graffiti aim mode");
-            ImGui::Text("Graffiti mode: hold left mouse to spray, drag to aim");
-            ImGui::Text("F1               Hide this guide");
+            ImGui::Dummy({0.0f, 6.0f * s});
+            struct Row {
+                const char* key;
+                const char* action;
+            };
+            static constexpr Row Rows[] = {
+                {"W A S D", "Move"},
+                {"MOUSE", "Look"},
+                {"LEFT CLICK", "Fire power"},
+                {"RIGHT CLICK", "Aim / zoom"},
+                {"SPACE", "Jump / hover"},
+                {"E", "Dash"},
+                {"F", "Execute / melee / Comet Drop"},
+                {"G", "Subdue / heal / Good Karma"},
+                {"Q", "Drain / absorb power"},
+                {"B (HOLD)", "Move car"},
+                {"LEFT SHIFT", "Heavy ammo"},
+                {"LEFT CTRL", "Special ability"},
+                {"C", "Left stick press"},
+                {"SIDE MOUSE", "Right stick press"},
+                {"ARROW KEYS", "Touchpad swipes"},
+                {"T (HOLD)", "Finger on the touchpad, placed by the mouse"},
+                {"NUMPAD 8 2 4 6", "D-pad / menus"},
+                {"ESCAPE", "Pause / menus"},
+                {"Z / X", "Tilt for graffiti"},
+                {"DELETE", "Graffiti aim mode (hold to shake)"},
+                {"F7", "Mouse capture on / off"},
+                {"F10", "Frame rate"},
+                {"F11", "Fullscreen"},
+                {"F12", "Screenshot"},
+                {"TAB (HOLD)", "Skip cutscene"},
+                {"CTRL+SHIFT+END", "Quit"},
+                {"F1", "Hide this guide"},
+            };
+            const float key_w = 190.0f * s;
+            for (const auto& row : Rows) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GameStyle::Gold);
+                ImGui::TextUnformatted(row.key);
+                ImGui::PopStyleColor();
+                ImGui::SameLine(ImGui::GetStyle().WindowPadding.x + key_w);
+                ImGui::TextUnformatted(row.action);
+            }
+            ImGui::Dummy({0.0f, 4.0f * s});
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GameStyle::Grey);
+            ImGui::TextUnformatted("Graffiti: hold left click to spray, drag to aim.");
+            ImGui::PopStyleColor();
         }
         ImGui::End();
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor(8);
+        ImGui::PopFont();
     }
 
     ImDrawList* foreground = ImGui::GetForegroundDrawList(viewport);

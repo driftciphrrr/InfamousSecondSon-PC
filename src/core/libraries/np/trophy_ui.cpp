@@ -18,6 +18,8 @@
 #include "common/path_util.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/np/trophy_ui.h"
+#include "imgui/game_style.h"
+#include "imgui/renderer/imgui_core.h"
 
 CMRC_DECLARE(res);
 namespace fs = std::filesystem;
@@ -176,135 +178,29 @@ void TrophyUI::Finish() {
     RemoveLayer(this);
 }
 
-float fade_opacity = 0.0f;                 // Initial opacity (invisible)
-ImVec2 start_pos = ImVec2(1280.0f, 50.0f); // Starts off screen, right
-ImVec2 target_pos = ImVec2(0.0f, 50.0f);   // Final position
-float animation_duration = 0.5f;           // Animation duration
-float elapsed_time = 0.0f;                 // Animation time
-float fade_out_duration = 0.5f;            // Final fade duration
-
 void TrophyUI::Draw() {
-    const auto& io = GetIO();
+    const float dt = GetIO().DeltaTime;
+    trophy_timer -= dt;
+    shown_for += dt;
 
-    float AdjustWidth = io.DisplaySize.x / 1920;
-    float AdjustHeight = io.DisplaySize.y / 1080;
-    const ImVec2 window_size{
-        std::min(io.DisplaySize.x, (350 * AdjustWidth)),
-        std::min(io.DisplaySize.y, (70 * AdjustHeight)),
-    };
-
-    elapsed_time += io.DeltaTime;
-    float progress = std::min(elapsed_time / animation_duration, 1.0f);
-
-    float final_pos_x, start_x;
-    float final_pos_y, start_y;
-
-    if (side == "top") {
-        start_x = (io.DisplaySize.x - window_size.x) * 0.5f;
-        start_y = -window_size.y;
-        final_pos_x = start_x;
-        final_pos_y = 20 * AdjustHeight;
-    } else if (side == "left") {
-        start_x = -window_size.x;
-        start_y = 50 * AdjustHeight;
-        final_pos_x = 20 * AdjustWidth;
-        final_pos_y = start_y;
-    } else if (side == "right") {
-        start_x = io.DisplaySize.x;
-        start_y = 50 * AdjustHeight;
-        final_pos_x = io.DisplaySize.x - window_size.x - 20 * AdjustWidth;
-        final_pos_y = start_y;
-    } else if (side == "bottom") {
-        start_x = (io.DisplaySize.x - window_size.x) * 0.5f;
-        start_y = io.DisplaySize.y;
-        final_pos_x = start_x;
-        final_pos_y = io.DisplaySize.y - window_size.y - 20 * AdjustHeight;
-    }
-
-    ImVec2 current_pos = ImVec2(start_x + (final_pos_x - start_x) * progress,
-                                start_y + (final_pos_y - start_y) * progress);
-
-    trophy_timer -= io.DeltaTime;
-
-    ImGui::SetNextWindowPos(current_pos);
-
-    // If the remaining time of the trophy is less than or equal to 1 second, the fade-out begins.
-    if (trophy_timer <= 1.0f) {
-        float fade_out_time = 1.0f - (trophy_timer / 1.0f);
-        fade_opacity = 1.0f - fade_out_time;
-    } else {
-        // Fade in , 0 to 1
-        fade_opacity = progress;
-    }
-
-    fade_opacity = std::max(0.0f, std::min(fade_opacity, 1.0f));
-
-    SetNextWindowSize(window_size);
-    SetNextWindowPos(current_pos);
-    SetNextWindowCollapsed(false);
-    KeepNavHighlight();
-    PushStyleVar(ImGuiStyleVar_Alpha, fade_opacity);
-
-    if (Begin("Trophy Window", nullptr,
-              ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
-                  ImGuiWindowFlags_NoInputs)) {
-
-        // Displays the trophy icon
-        if (trophy_type_icon) {
-            SetCursorPosY((window_size.y * 0.5f) - (25 * AdjustHeight));
-            Image(trophy_type_icon.GetTexture().im_id,
-                  ImVec2((50 * AdjustWidth), (50 * AdjustHeight)));
-            ImGui::SameLine();
-        } else {
-            // Placeholder
-            const auto pos = GetCursorScreenPos();
-            ImGui::GetWindowDrawList()->AddRectFilled(pos, pos + ImVec2{50.0f * AdjustHeight},
-                                                      GetColorU32(ImVec4{0.7f}));
-            ImGui::Indent(60);
-        }
-
-        // Displays the name of the trophy
-        const std::string combinedString = "Trophy earned!\n" + trophy_name;
-        const float wrap_width =
-            CalcWrapWidthForPos(GetCursorScreenPos(), (window_size.x - (60 * AdjustWidth)));
-        SetWindowFontScale(1.2 * AdjustHeight);
-        // If trophy name exceeds 1 line
-        if (CalcTextSize(trophy_name.c_str()).x > wrap_width) {
-            SetCursorPosY(5 * AdjustHeight);
-            if (CalcTextSize(trophy_name.c_str()).x > (wrap_width * 2)) {
-                SetWindowFontScale(0.95 * AdjustHeight);
-            } else {
-                SetWindowFontScale(1.1 * AdjustHeight);
-            }
-        } else {
-            const float text_height = ImGui::CalcTextSize(combinedString.c_str()).y;
-            SetCursorPosY((window_size.y - text_height) * 0.5);
-        }
-
-        if (side == "top" || side == "bottom") {
-            float text_width = ImGui::CalcTextSize(trophy_name.c_str()).x;
-            float centered_x = (window_size.x - text_width) * 0.5f;
-            ImGui::SetCursorPosX(std::max(centered_x, 10.0f * AdjustWidth));
-        }
-
-        ImGui::PushTextWrapPos(window_size.x - (60 * AdjustWidth));
-        TextWrapped("Trophy earned!\n%s", trophy_name.c_str());
-        ImGui::SameLine(window_size.x - (60 * AdjustWidth));
-
-        // Displays the trophy icon
-        if (trophy_icon) {
-            SetCursorPosY((window_size.y * 0.5f) - (25 * AdjustHeight));
-            Image(trophy_icon.GetTexture().im_id, ImVec2((50 * AdjustWidth), (50 * AdjustHeight)));
-        } else {
-            // Placeholder
-            const auto pos = GetCursorScreenPos();
-            ImGui::GetWindowDrawList()->AddRectFilled(pos, pos + ImVec2{50.0f * AdjustHeight},
-                                                      GetColorU32(ImVec4{0.7f}));
-        }
-    }
-    End();
-
-    PopStyleVar();
+    // The game's style (ImGui::GameStyle::Toast): the trophy's picture with its grade on the
+    // corner, "TROPHY UNLOCKED" in gold and its name under it.
+    using ImGui::GameStyle::ToastPlace;
+    const ToastPlace place = side == "left"     ? ToastPlace::TopLeft
+                             : side == "top"    ? ToastPlace::TopCenter
+                             : side == "bottom" ? ToastPlace::BottomCenter
+                                                : ToastPlace::TopRight;
+    const auto picture = trophy_icon ? trophy_icon.GetTexture() : trophy_type_icon.GetTexture();
+    const ImTextureID badge = trophy_icon && trophy_type_icon
+                                  ? trophy_type_icon.GetTexture().im_id
+                                  : ImTextureID{};
+    const char* grade = trophy_type == "P"   ? "PLATINUM TROPHY"
+                        : trophy_type == "G" ? "GOLD TROPHY"
+                        : trophy_type == "S" ? "SILVER TROPHY"
+                                             : "TROPHY UNLOCKED";
+    ImGui::GameStyle::Toast(ImGui::Core::GetGameMenuFont(), place, shown_for,
+                            static_cast<float>(trophy_timer), picture.im_id, 1.0f, badge, grade,
+                            trophy_name);
 
     if (trophy_timer <= 0) {
         std::lock_guard<std::mutex> lock(queueMtx);
@@ -394,13 +290,6 @@ void AddTrophyToQueue(const std::filesystem::path& trophyIconPath, const std::st
     trophy_queue.push(new_trophy);
 
     if (!current_trophy_ui.has_value()) {
-#ifdef ENABLE_QT_GUI
-        BackgroundMusicPlayer::getInstance().stopMusic();
-#endif
-        // Resetting the animation for the next trophy
-        elapsed_time = 0.0f;                // Resetting animation time
-        fade_opacity = 0.0f;                // Starts invisible
-        start_pos = ImVec2(1280.0f, 50.0f); // Starts off screen, right
         TrophyInfo next_trophy = trophy_queue.front();
         trophy_queue.pop();
         current_trophy_ui.emplace(next_trophy.trophy_icon_path, next_trophy.trophy_name,

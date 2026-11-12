@@ -6,6 +6,7 @@
 #include <array>
 #include <map>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -52,6 +53,8 @@
 #define SDL_EVENT_MENU_MODE_ON SDL_EVENT_USER + 18
 /// The skill tree page showed or went (GameMenuMouse::CapturesMouse changed).
 #define SDL_EVENT_TREE_CAPTURE SDL_EVENT_USER + 19
+/// A screenshot (hotkey_screenshot): one frame, as the game shows it.
+#define SDL_EVENT_SCREENSHOT SDL_EVENT_USER + 20
 
 #define LEFTJOYSTICK_HALFMODE 0x00010000
 #define RIGHTJOYSTICK_HALFMODE 0x00020000
@@ -84,6 +87,7 @@
 #define HOTKEY_TOGGLE_FAST_PATHS 0xf0000013
 #define HOTKEY_TOGGLE_DLSS 0xf0000014
 #define HOTKEY_SKIP_CUTSCENE 0xf0000015
+#define HOTKEY_SCREENSHOT 0xf0000016
 
 #define SDL_UNMAPPED UINT32_MAX - 1
 
@@ -201,6 +205,7 @@ const std::map<std::string, u32> string_to_hotkey_map = {
     {"hotkey_toggle_fast_paths", HOTKEY_TOGGLE_FAST_PATHS},
     {"hotkey_toggle_dlss", HOTKEY_TOGGLE_DLSS},
     {"hotkey_skip_cutscene", HOTKEY_SKIP_CUTSCENE},
+    {"hotkey_screenshot", HOTKEY_SCREENSHOT},
 };
 
 const std::map<std::string, AxisMapping> string_to_axis_map = {
@@ -572,7 +577,7 @@ public:
 
 class ControllerAllOutputs {
 public:
-    static constexpr u64 output_count = 52;
+    static constexpr u64 output_count = 53;
     std::array<ControllerOutput, output_count> data = {
         // Important: these have to be the first, or else they will update in the wrong order
         ControllerOutput(LEFTJOYSTICK_HALFMODE),
@@ -638,6 +643,7 @@ public:
         ControllerOutput(HOTKEY_TOGGLE_FAST_PATHS),
         ControllerOutput(HOTKEY_TOGGLE_DLSS),
         ControllerOutput(HOTKEY_SKIP_CUTSCENE),
+        ControllerOutput(HOTKEY_SCREENSHOT),
 
         ControllerOutput(SDL_GAMEPAD_BUTTON_INVALID, SDL_GAMEPAD_AXIS_INVALID),
     };
@@ -651,6 +657,11 @@ public:
 // Updates the list of pressed keys with the given input.
 // Returns whether the list was updated or not.
 bool UpdatePressedKeys(InputEvent event);
+
+/// Developer tools' keys (frame capture, texture dumps and the like) are bound only with
+/// settings.ini [Advanced] dev_keys = true (INFAMOUS_DEV_KEYS=1).
+bool DeveloperKeys();
+bool IsDeveloperHotkey(std::string_view name);
 
 void ActivateOutputsFromInputs();
 

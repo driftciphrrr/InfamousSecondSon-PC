@@ -4,6 +4,7 @@
 #include "input_handler.h"
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -255,6 +256,29 @@ mouse_movement_params = 0, 25.0, 0
 )";
 }
 
+bool DeveloperKeys() {
+    static const bool on = [] {
+        const char* env = std::getenv("INFAMOUS_DEV_KEYS");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
+bool IsDeveloperHotkey(std::string_view name) {
+    // Not mouse capture (F7) or the graffiti aim mode (Delete): the F1 guide's keys.
+    static constexpr std::array<std::string_view, 15> Names = {
+        "hotkey_capture_frame",         "hotkey_renderdoc_capture",
+        "hotkey_screenshot_with_overlays", "hotkey_pause",
+        "hotkey_reload_inputs",         "hotkey_toggle_mouse_to_gyro",
+        "hotkey_add_virtual_user",      "hotkey_remove_virtual_user",
+        "hotkey_volume_up",             "hotkey_volume_down",
+        "hotkey_emulator_settings",     "hotkey_toggle_friends",
+        "hotkey_dump_frame_textures",   "hotkey_toggle_fast_paths",
+        "hotkey_toggle_dlss",
+    };
+    return std::ranges::find(Names, name) != Names.end();
+}
+
 std::filesystem::path GetInputConfigFile(const std::string& game_id) {
     // Read configuration file of the game, and if it doesn't exist, generate it from default
     // If that doesn't exist either, generate that from getDefaultConfig() and try again
@@ -295,56 +319,48 @@ std::filesystem::path GetInputConfigFile(const std::string& game_id) {
         }
     }
     if (game_id == "global") {
+        // The player's keys. Developer tools (frame capture, texture dumps, fast path and DLSS
+        // switches, the old emulator's virtual users, volume, pause and mouse modes) only with
+        // settings.ini [Advanced] dev_keys = true, and taken out of this file otherwise, so a key
+        // bound by an older version does nothing behind the player's back.
         std::map<std::string, std::string> default_bindings_to_add = {
-            {"hotkey_capture_frame", "f12"},
-            {"hotkey_screenshot_with_overlays", "lalt, f12"},
+            {"hotkey_screenshot", "f12"},
             {"hotkey_fullscreen", "f11"},
             {"hotkey_show_fps", "f10"},
-            {"hotkey_pause", "f9"},
-            {"hotkey_reload_inputs", "f8"},
-            {"hotkey_toggle_mouse_to_joystick", "f7"},
-            {"hotkey_toggle_mouse_to_gyro", "f6"},
-            {"hotkey_add_virtual_user", "f5"},
-            {"hotkey_remove_virtual_user", "f4"},
-            {"hotkey_toggle_mouse_to_touchpad", "delete"},
             {"hotkey_quit", "lctrl, lshift, end"},
-            {"hotkey_volume_up", "kpplus"},
-            {"hotkey_volume_down", "kpminus"},
-            {"hotkey_emulator_settings", "f3"},
-            {"hotkey_toggle_friends", "f2"},
             {"hotkey_toggle_kbm_help", "f1"},
-            {"hotkey_dump_frame_textures", "insert"},
-            {"hotkey_toggle_fast_paths", "home"},
-            {"hotkey_toggle_dlss", "pgup"},
+            {"hotkey_toggle_mouse_to_joystick", "f7"},
+            {"hotkey_toggle_mouse_to_touchpad", "delete"},
             {"hotkey_skip_cutscene", "tab"},
             {"motion_tilt_left", "g"},
             {"motion_tilt_right", "h"},
             {"motion_shake", "t"},
         };
-        std::string legacy_capture_binding;
-        bool legacy_capture_binding_found = false;
+        std::vector<std::string> kept_lines;
+        bool removed_any = false;
         std::ifstream global_in(config_file);
-        std::string line;
-        while (std::getline(global_in, line)) {
+        std::string raw_line;
+        while (std::getline(global_in, raw_line)) {
+            std::string line = raw_line;
             line.erase(std::remove_if(line.begin(), line.end(),
                                       [](unsigned char c) { return std::isspace(c); }),
                        line.end());
-            std::size_t equal_pos = line.find('=');
-            if (equal_pos == std::string::npos) {
-                continue;
+            const std::size_t equal_pos = line.find('=');
+            if (equal_pos != std::string::npos) {
+                const std::string output_string = line.substr(0, equal_pos);
+                if (IsDeveloperHotkey(output_string) && !DeveloperKeys()) {
+                    removed_any = true;
+                    continue;
+                }
+                default_bindings_to_add.erase(output_string);
             }
-            std::string output_string = line.substr(0, equal_pos);
-            if (output_string == "hotkey_renderdoc_capture") {
-                legacy_capture_binding = line.substr(equal_pos + 1);
-                legacy_capture_binding_found = true;
-            }
-            default_bindings_to_add.erase(output_string);
+            kept_lines.push_back(raw_line);
         }
         global_in.close();
-        if (legacy_capture_binding_found) {
-            if (auto it = default_bindings_to_add.find("hotkey_capture_frame");
-                it != default_bindings_to_add.end()) {
-                it->second = legacy_capture_binding;
+        if (removed_any) {
+            std::ofstream global_out(config_file, std::ios::trunc);
+            for (const auto& kept : kept_lines) {
+                global_out << kept << "\n";
             }
         }
         std::ofstream global_out(config_file, std::ios::app);
@@ -857,6 +873,9 @@ void ParseInputConfig(const std::string game_id = "") {
                 &*std::ranges::find(output_arrays[std::clamp(output_gamepad_id - 1, 0, 3)].data,
                                     ControllerOutput(button_it->second)));
         } else if (hotkey_it != string_to_hotkey_map.end()) {
+            if (IsDeveloperHotkey(output_string) && !DeveloperKeys()) {
+                return;
+            }
             connection = BindingConnection(
                 binding,
                 &*std::ranges::find(output_arrays[std::clamp(output_gamepad_id - 1, 0, 3)].data,
@@ -1123,6 +1142,9 @@ void ControllerOutput::FinalizeUpdate(u8 gamepad_index) {
             if (new_button_state) {
                 Render::Vk::Dlss::ToggleByUser();
             }
+            break;
+        case HOTKEY_SCREENSHOT:
+            PushSDLEvent(SDL_EVENT_SCREENSHOT);
             break;
         case HOTKEY_SKIP_CUTSCENE:
             // Held: the prompt's ring fills (core/cutscene_skip.h).

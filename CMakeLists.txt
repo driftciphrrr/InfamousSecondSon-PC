@@ -1259,14 +1259,6 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
 cmrc_add_resource_library(embedded-resources
         ALIAS res::embedded
         NAMESPACE res
-        src/resources/big_picture/controller.png
-        src/resources/big_picture/experimental.png
-        src/resources/big_picture/folder.png
-        src/resources/big_picture/graphics.png
-        src/resources/big_picture/log.png
-        src/resources/big_picture/profiles.png
-        src/resources/big_picture/settings.png
-        src/resources/big_picture/trophy.png
         src/resources/bronze.png
         src/resources/gold.png
         src/resources/platinum.png

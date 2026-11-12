@@ -512,6 +512,9 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
           // hud_full_size = false draws the HUD and text at the render size again while DLSS
           // upscales (scaled up with the frame, softer).
           std::tuple{"hud_full_size", "INFAMOUS_HUD_FULL_SIZE", true},
+          // dev_keys = true binds the developer tools' keys (frame capture, texture dumps, the
+          // debugger's windows); players never need them.
+          std::tuple{"dev_keys", "INFAMOUS_DEV_KEYS", false},
           // debug_profiler = true samples where the busiest threads spend their time, for the log.
           std::tuple{"debug_profiler", "INFAMOUS_SAMPLER", false}}) {
         bool enabled = default_on;

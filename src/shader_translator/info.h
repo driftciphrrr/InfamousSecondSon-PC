@@ -42,7 +42,7 @@ enum class Qualifier : u8 {
 /// each fills in the fields for its own draw: it uses copy 1, every other thread copy 0. Draw
 /// workers (Render::Vk::Rasterizer, draw_workers) use the copies from FirstWorkerDrawFields on.
 inline thread_local u32 t_draw_fields = 0;
-constexpr u32 MaxDrawWorkers = 5;
+constexpr u32 MaxDrawWorkers = 7;
 constexpr u32 FirstWorkerDrawFields = 2;
 constexpr u32 NumDrawFields = FirstWorkerDrawFields + MaxDrawWorkers;
 

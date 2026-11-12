@@ -1050,7 +1050,7 @@ private:
     u64 report_epoch{};
     u64 report_session{};
     const Render::Buffer* report_skip{};
-    std::array<u64, 8> report_counts{};
+    std::array<u64, 16> report_counts{};
     /// Makes a worker's part of the run, on the calling thread.
     void RunWorkerPart(DrawWorker& worker);
     /// A worker's draw of one packet. False: stage B is to make it (nothing of it recorded

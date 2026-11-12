@@ -550,14 +550,15 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         if (value == "auto") {
             // 5 on 16+ threads (11-09: with 3 the draw thread still made 31% of each run itself,
             // 2.8 ms a frame, the thread that sets the frame rate, with the PC 44% busy).
+            // 7 on 20+ (11-12: workers moved to the efficiency cores, 12 of them on a 255HX).
             const u32 threads = std::thread::hardware_concurrency();
-            value = threads <= 8 ? "1" : threads < 16 ? "3" : "5";
+            value = threads <= 8 ? "1" : threads < 16 ? "3" : threads < 20 ? "5" : "7";
         }
-        if (value == "1" || value == "2" || value == "3" || value == "4" || value == "5") {
+        if (value.size() == 1 && value[0] >= '1' && value[0] <= '7') {
             _putenv_s("INFAMOUS_DRAW_WORKERS", value.c_str());
         } else if (value != "0") {
             LOG_WARNING(Config,
-                        "settings.ini: draw_workers = {} isn't valid (auto or 0 to 5), left 0",
+                        "settings.ini: draw_workers = {} isn't valid (auto or 0 to 7), left 0",
                         value);
         }
     }

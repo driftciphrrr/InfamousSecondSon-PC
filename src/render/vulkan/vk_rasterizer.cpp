@@ -5702,8 +5702,12 @@ bool Rasterizer::RunRepeatStretch() {
     }
     lap(worker_stats.ns_setup_peek);
     const u32 count = static_cast<u32>(stretch_packets.size());
-    const u32 parts =
-        std::min<u32>(static_cast<u32>(draw_workers.size()) + 1, count / MinPartDraws);
+    // Up to 7 workers since they run on the efficiency cores (12 on a 255HX, mostly idle);
+    // ab_test = more_workers holds runs to the 5 there were before in its off half.
+    const u32 workers_used = AB_TEST_ON("more_workers")
+                                 ? static_cast<u32>(draw_workers.size())
+                                 : std::min<u32>(static_cast<u32>(draw_workers.size()), 5);
+    const u32 parts = std::min<u32>(workers_used + 1, count / MinPartDraws);
     if (count < MinStretchDraws || parts < 2) {
         // Those found are made one by one; the run isn't looked for again within them.
         stretch_skip_until = end_position;

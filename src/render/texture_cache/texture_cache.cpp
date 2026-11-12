@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <map>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
@@ -1336,11 +1337,28 @@ void TextureCache::DumpRecentImages() {
     u32 total = 0;
     u32 count = 0;
     static std::unordered_set<u64> seen_addresses;
-    image_lru_cache.ForEachItemBelow(gc_tick, [&](Image& image) {
-        if (image.info.num_samples > 1 || image.info.props.is_volume ||
-            !has_alpha(image.info.pixel_format) || image.info.size.width > 2048 ||
-            image.info.size.height > 2048 || image.usage.render_target ||
-            image.usage.depth_target) {
+    // Why pictures were left out, logged: a press on the HUD's D-pad icon (11-12) found 1 of 1.
+    u32 visited = 0, skipped_ms = 0, skipped_format = 0, skipped_size = 0, skipped_target = 0;
+    std::map<std::string, u32> formats_left_out;
+    image_lru_cache.ForEachItemBelow(~u64{0} >> 1, [&](Image& image) {
+        ++visited;
+        // Small pictures in any format (HUD icons may have no alpha format of their own).
+        const bool small = image.info.size.width <= 256 && image.info.size.height <= 256;
+        if (image.info.num_samples > 1 || image.info.props.is_volume) {
+            ++skipped_ms;
+            return;
+        }
+        if (image.usage.render_target || image.usage.depth_target) {
+            ++skipped_target;
+            return;
+        }
+        if (image.info.size.width > 2048 || image.info.size.height > 2048) {
+            ++skipped_size;
+            return;
+        }
+        if (!small && !has_alpha(image.info.pixel_format)) {
+            ++skipped_format;
+            ++formats_left_out[vk::to_string(image.info.pixel_format)];
             return;
         }
         if (True(image.flags & ImageFlagBits::GpuModified)) {
@@ -1371,6 +1389,14 @@ void TextureCache::DumpRecentImages() {
     });
     LOG_INFO(Render_Vulkan, "Frame dump: {} of {} pictures with alpha are new, to {}", count, total,
              folder.string());
+    std::string formats;
+    for (const auto& [name, n] : formats_left_out) {
+        formats += fmt::format(" {} {}", name, n);
+    }
+    LOG_INFO(Render_Vulkan,
+             "Frame dump: {} images in the cache's list (tick {}), left out: {} multisampled or "
+             "volume, {} targets, {} too big, {} by format:{}",
+             visited, gc_tick, skipped_ms, skipped_target, skipped_size, skipped_format, formats);
 }
 
 void TextureCache::RunGarbageCollector() {

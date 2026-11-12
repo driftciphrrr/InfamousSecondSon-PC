@@ -428,3 +428,6 @@ result
 /ss/
 /native-pc/tools/obj-*/
 *.rar
+
+# kept locally, not on GitHub
+/native-pc/

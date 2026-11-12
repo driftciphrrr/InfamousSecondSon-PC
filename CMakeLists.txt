@@ -557,33 +557,6 @@ set(COMPANION_LIBS
 set(DEV_TOOLS src/core/devtools/layer.cpp
               src/core/devtools/layer.h
               src/core/devtools/layer_extra.cpp
-              src/core/devtools/options.cpp
-              src/core/devtools/options.h
-              src/core/devtools/gcn/gcn_context_regs.cpp
-              src/core/devtools/gcn/gcn_op_names.cpp
-              src/core/devtools/gcn/gcn_shader_regs.cpp
-              src/core/devtools/widget/cmd_list.cpp
-              src/core/devtools/widget/cmd_list.h
-              src/core/devtools/widget/common.h
-              src/core/devtools/widget/frame_dump.cpp
-              src/core/devtools/widget/frame_dump.h
-              src/core/devtools/widget/frame_graph.cpp
-              src/core/devtools/widget/frame_graph.h
-              src/core/devtools/widget/gpu_memory.cpp
-              src/core/devtools/widget/gpu_memory.h
-              src/core/devtools/widget/imgui_memory_editor.h
-              src/core/devtools/widget/memory_map.cpp
-              src/core/devtools/widget/memory_map.h
-              src/core/devtools/widget/module_list.cpp
-              src/core/devtools/widget/module_list.h
-              src/core/devtools/widget/reg_popup.cpp
-              src/core/devtools/widget/reg_popup.h
-              src/core/devtools/widget/reg_view.cpp
-              src/core/devtools/widget/reg_view.h
-              src/core/devtools/widget/shader_list.cpp
-              src/core/devtools/widget/shader_list.h
-              src/core/devtools/widget/text_editor.cpp
-              src/core/devtools/widget/text_editor.h
 )
 
 set(COMMON src/common/logging/classes.cpp
@@ -775,8 +748,6 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/emulator_state.h
          src/core/emulator_settings.cpp
          src/core/emulator_settings.h
-         src/core/checkpoints.cpp
-         src/core/checkpoints.h
          src/core/user_manager.cpp
          src/core/user_manager.h
          src/core/user_settings.cpp
@@ -1058,10 +1029,10 @@ set(IMGUI src/imgui/imgui_config.h
           src/imgui/renderer/font_stack.h
           src/imgui/renderer/texture_manager.cpp
           src/imgui/renderer/texture_manager.h
-          src/imgui/big_picture/imgui_impl_sdl3_big_picture.cpp
-          src/imgui/big_picture/imgui_impl_sdl3_big_picture.h
-          src/imgui/big_picture/imgui_impl_sdlrenderer3.cpp
-          src/imgui/big_picture/imgui_impl_sdlrenderer3.h
+          src/imgui/launcher_backend/imgui_impl_sdl3_launcher.cpp
+          src/imgui/launcher_backend/imgui_impl_sdl3_launcher.h
+          src/imgui/launcher_backend/imgui_impl_sdlrenderer3.cpp
+          src/imgui/launcher_backend/imgui_impl_sdlrenderer3.h
 )
 
 set(INPUT src/input/controller.cpp

@@ -29,7 +29,6 @@
 #include "common/game_serial.h"
 #include "common/memory_patcher.h"
 #include "common/path_util.h"
-#include "core/checkpoints.h"
 #include "core/devtools/layer.h"
 #include "core/emulator_settings.h"
 #include "core/game_ui.h"
@@ -67,7 +66,6 @@ constexpr float BarRightEdge = 1530.0f; ///< Just left of the "[G] Options and S
 
 std::atomic<bool> g_open{false};
 std::atomic<bool> g_prompt_hovered{false};
-bool g_cp_mode = false; ///< The open page is the checkpoint list (OpenCheckpoints), not the settings.
 
 /// The page's categories, as tabs.
 enum Tab : int { TabDisplay, TabGraphics, TabDlss, TabControls, TabCount };
@@ -653,7 +651,6 @@ void SelectTab(int tab) {
 }
 
 void Open() {
-    g_cp_mode = false;
     BuildRows();
     SelectTab(g_tab);
     g_fade = 0.0f;
@@ -1263,159 +1260,6 @@ void HandleKeys() {
     }
 }
 
-// ---- Checkpoints page: [K] on the pause screen. Every autosave the game makes is kept
-// (core/checkpoints), so any checkpoint reached once can be put back and loaded. ----
-
-
-std::vector<::Core::Checkpoints::Entry> g_cp_list;
-int g_cp_sel = 0;
-int g_cp_top = 0;
-std::string g_cp_armed; ///< Id asked once; a second confirm restores it.
-std::string g_cp_status;
-bool g_cp_status_ok = false;
-
-void OpenCheckpoints() {
-    g_cp_list = ::Core::Checkpoints::List();
-    g_cp_sel = 0;
-    g_cp_top = 0;
-    g_cp_armed.clear();
-    g_cp_status = g_cp_list.empty() ? "No checkpoints yet: they are kept from the next autosave on."
-                                    : "Enter: load the picked checkpoint";
-    g_cp_status_ok = false;
-    g_cp_mode = true;
-    g_fade = 0.0f;
-    g_time = 0.0f;
-    g_open.store(true, std::memory_order_relaxed);
-    ImGui::Core::AcquireGamepadInputCapture();
-}
-
-void ConfirmCheckpoint() {
-    if (g_cp_sel < 0 || g_cp_sel >= static_cast<int>(g_cp_list.size())) {
-        return;
-    }
-    const auto& e = g_cp_list[g_cp_sel];
-    if (g_cp_armed != e.id) {
-        g_cp_armed = e.id;
-        g_cp_status = "Press Enter again to load: " + e.label + " (" + e.when + ")";
-        g_cp_status_ok = false;
-        return;
-    }
-    g_cp_armed.clear();
-    const std::string error = ::Core::Checkpoints::Restore(e.id);
-    if (error.empty()) {
-        g_cp_status = "Ready. Now Options and Saves > Load (newest autosave), or Quit > Continue.";
-        g_cp_status_ok = true;
-        const std::string id = e.id;
-        g_cp_list = ::Core::Checkpoints::List(); // the progress before it was added
-        const auto it = std::ranges::find(g_cp_list, id, &::Core::Checkpoints::Entry::id);
-        g_cp_sel = it == g_cp_list.end() ? 0 : static_cast<int>(it - g_cp_list.begin());
-    } else {
-        g_cp_status = error;
-        g_cp_status_ok = false;
-    }
-}
-
-void DrawCheckpoints(const ImGuiViewport* viewport) {
-    ImGuiIO& io = ImGui::GetIO();
-    g_time += io.DeltaTime;
-    g_fade = std::min(1.0f, g_fade + io.DeltaTime / 0.22f);
-    ImDrawList* list = ImGui::GetForegroundDrawList(const_cast<ImGuiViewport*>(viewport));
-    ImFont* font = ImGui::Core::GetGameMenuFont();
-    const Frame f = GameFrame(viewport);
-    const float s = f.scale;
-    list->AddRectFilled(viewport->Pos,
-                        {viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y},
-                        C(IM_COL32(0, 0, 0, 170)));
-    GameStyle::GlowText(list, font, 54.0f * s, f(360, 110), C(GoldHot), "CHECKPOINTS", 0.3f);
-    list->AddText(font, 22.0f * s, f(364, 178), C(Grey),
-                  "Every autosave is kept here.  W/S pick  -  Enter load  -  E back");
-    const ImVec2 card_min = f(340, 220), card_max = f(1580, 900);
-    Glass(list, card_min, card_max, s);
-
-    constexpr int Visible = 9;
-    const float row_h = 70.0f;
-    const int count = static_cast<int>(g_cp_list.size());
-    g_cp_sel = count == 0 ? 0 : std::clamp(g_cp_sel, 0, count - 1);
-    if (g_cp_sel < g_cp_top) {
-        g_cp_top = g_cp_sel;
-    } else if (g_cp_sel >= g_cp_top + Visible) {
-        g_cp_top = g_cp_sel - Visible + 1;
-    }
-    float y = 240.0f;
-    for (int i = g_cp_top; i < std::min(count, g_cp_top + Visible); ++i) {
-        const auto& e = g_cp_list[i];
-        const ImVec2 row_min = f(356, y), row_max = f(1564, y + row_h - 6);
-        const bool hovered = ImGui::IsMouseHoveringRect(row_min, row_max, false);
-        if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            if (g_cp_sel == i) {
-                ConfirmCheckpoint();
-            } else {
-                g_cp_sel = i;
-                g_cp_armed.clear();
-            }
-        }
-        const bool selected = g_cp_sel == i;
-        if (selected) {
-            list->AddRectFilled(row_min, row_max, C(IM_COL32(255, 255, 255, 16)), 8.0f * s);
-            list->AddRectFilledMultiColor(row_min, {row_min.x + 420.0f * s, row_max.y},
-                                          C(Gold, 0.16f), C(Gold, 0.0f), C(Gold, 0.0f),
-                                          C(Gold, 0.16f));
-            list->AddRectFilled(row_min, {row_min.x + 4.0f * s, row_max.y}, C(Gold), 2.0f * s);
-        } else if (hovered) {
-            list->AddRectFilled(row_min, row_max, C(IM_COL32(255, 255, 255, 8)), 8.0f * s);
-        }
-        const float mid = (row_min.y + row_max.y) * 0.5f;
-        std::string label = e.label;
-        if (label.starts_with("(Autosave) ")) {
-            label.erase(0, 11);
-        }
-        list->AddText(font, 28.0f * s, {row_min.x + 30.0f * s, mid - 14.0f * s},
-                      C(selected ? (g_cp_armed == e.id ? Ember : GoldHot) : White), label.c_str());
-        const ImVec2 when_size = font->CalcTextSizeA(24.0f * s, FLT_MAX, 0.0f, e.when.c_str());
-        list->AddText(font, 24.0f * s, {row_max.x - 30.0f * s - when_size.x, mid - 12.0f * s},
-                      C(Grey), e.when.c_str());
-        y += row_h;
-    }
-    if (count > Visible) {
-        const std::string more = fmt::format("{}-{} of {}", g_cp_top + 1,
-                                             std::min(count, g_cp_top + Visible), count);
-        list->AddText(font, 20.0f * s, f(1440, 866), C(Grey), more.c_str());
-    }
-    list->AddText(font, 24.0f * s, f(364, 920),
-                  C(g_cp_status_ok ? IM_COL32(110, 220, 140, 255)
-                                   : (g_cp_armed.empty() ? White : Ember)),
-                  g_cp_status.c_str());
-}
-
-void HandleCheckpointKeys() {
-    if (Pressed({ImGuiKey_E, ImGuiKey_Escape, ImGuiKey_K, ImGuiKey_GamepadFaceRight})) {
-        g_cp_mode = false;
-        Close();
-        return;
-    }
-    const int count = static_cast<int>(g_cp_list.size());
-    if (count == 0) {
-        return;
-    }
-    int step = 0;
-    if (Pressed({ImGuiKey_W, ImGuiKey_UpArrow, ImGuiKey_GamepadDpadUp})) {
-        step = -1;
-    }
-    if (Pressed({ImGuiKey_S, ImGuiKey_DownArrow, ImGuiKey_GamepadDpadDown})) {
-        step = 1;
-    }
-    if (const float wheel = ImGui::GetIO().MouseWheel; wheel != 0.0f) {
-        step = wheel > 0 ? -1 : 1;
-    }
-    if (step != 0) {
-        g_cp_sel = std::clamp(g_cp_sel + step, 0, count - 1);
-        g_cp_armed.clear();
-    }
-    if (Pressed({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown})) {
-        ConfirmCheckpoint();
-    }
-}
-
 class PcSettingsLayer final : public ImGui::Layer {
 public:
     void Draw() override {
@@ -1435,7 +1279,7 @@ public:
             const bool options_page = layout && layout->items.size() >= 4 &&
                                       layout->zones[static_cast<int>(Zone::Back)];
             // The game's menu hook knows the pause screen for sure; the pixel probe missed its
-            // prompt box at 2560x1440 (11-12: P and K did nothing).
+            // prompt box at 2560x1440 (11-12: P did nothing).
             const bool pause_screen =
                 ::Core::GameUi::OnPauseHub() ||
                 (layout && layout->zones[static_cast<int>(Zone::OptionsAndSaves)] &&
@@ -1444,9 +1288,9 @@ public:
                 g_prompt_hovered.store(false, std::memory_order_relaxed);
                 return;
             }
-            // 11-12: at 2560x1440 the pixel probe never saw the pause screen's boxes, so P and K
-            // did nothing. Now both work on every game menu page (pause screen, Options, title):
-            // their boxes stack top left, under the "RMB" page box, clear of the FPS counter.
+            // 11-12: at 2560x1440 the pixel probe never saw the pause screen's boxes, so P
+            // did nothing. Now it works on every game menu page (pause screen, Options, title):
+            // its box sits top left, under the "RMB" page box, clear of the FPS counter.
             const Frame hf = GameFrame(viewport);
             ImFont* font = ImGui::Core::GetGameMenuFont();
             ImDrawList* fg = ImGui::GetForegroundDrawList(viewport);
@@ -1471,13 +1315,7 @@ public:
             const bool native_route = native && pause_screen;
             const bool p_clicked = !(native_route && ::Core::GameUi::PcPromptInGame()) &&
                                    !::Core::GameUi::PcPageShown() && hint("[P] PC Settings");
-            const bool k_clicked = hint("[K] Checkpoints");
             g_prompt_hovered.store(hovered, std::memory_order_relaxed);
-            if (k_clicked || ImGui::IsKeyPressed(ImGuiKey_K, false)) {
-                g_prompt_hovered.store(false, std::memory_order_relaxed);
-                OpenCheckpoints();
-                return;
-            }
             if ((p_clicked || ImGui::IsKeyPressed(ImGuiKey_P, false)) &&
                 !::Core::GameUi::PcPageShown()) {
                 g_prompt_hovered.store(false, std::memory_order_relaxed);
@@ -1503,14 +1341,6 @@ public:
         if (ImGui::Begin("##infamous_pc_settings", nullptr, flags)) {
             ImGui::SetNextFrameWantCaptureKeyboard(true);
             ImGui::SetNextFrameWantCaptureMouse(true);
-            if (g_cp_mode) {
-                HandleCheckpointKeys();
-                if (g_open.load(std::memory_order_relaxed)) {
-                    DrawCheckpoints(viewport);
-                }
-                ImGui::End();
-                return;
-            }
             // The wheel moves the selection.
             if (const float wheel = ImGui::GetIO().MouseWheel; wheel != 0.0f) {
                 const auto rows = TabRows(g_tab);

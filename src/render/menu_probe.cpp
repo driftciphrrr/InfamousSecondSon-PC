@@ -26,6 +26,7 @@ struct Band {
     u32 top = 0, bottom = 0; ///< 1080p rows, inclusive
     u32 left = ~0u;          ///< leftmost bright pixel of the label column (1080p x)
     u32 bright = 0, gold = 0, value = 0;
+    u32 value_left = ~0u, value_right = 0; ///< the value column's ink, 1080p x
 };
 
 /// The skill tree's selected node (Layout::tree_selected) from the gold of each 1080p pixel.
@@ -158,6 +159,8 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
             }
             if (x >= ValueColumn) {
                 ++row.value;
+                row.value_left = std::min(row.value_left, x);
+                row.value_right = std::max(row.value_right, x);
                 continue;
             }
             ++row.bright;
@@ -195,9 +198,13 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
             current.bright += row.bright;
             current.gold += row.gold;
             current.value += row.value;
+            current.value_left = std::min(current.value_left, row.value_left);
+            current.value_right = std::max(current.value_right, row.value_right);
             gap = 0;
         } else if (open) {
             current.value += row.value;
+            current.value_left = std::min(current.value_left, row.value_left);
+            current.value_right = std::max(current.value_right, row.value_right);
             if (++gap > 3) {
                 close();
             }
@@ -328,6 +335,8 @@ void Analyse(std::span<const u8> pixels, u32 width, u32 height, u32 pitch_pixels
             .top = static_cast<float>(band.top),
             .bottom = static_cast<float>(band.bottom),
             .has_value = band.value >= 6,
+            .value_left = band.value >= 6 ? static_cast<float>(band.value_left) : 0.0f,
+            .value_right = band.value >= 6 ? static_cast<float>(band.value_right + 1) : 0.0f,
             .ordinal = ordinal,
         });
     }

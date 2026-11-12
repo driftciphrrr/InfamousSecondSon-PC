@@ -48,6 +48,8 @@ struct Item {
     float top;    ///< 1080p y of the text line
     float bottom;
     bool has_value; ///< Text or a bar in the value column (a setting to change, not a button).
+    float value_left = 0.0f; ///< Where its value is drawn (1080p x), 0 if none.
+    float value_right = 0.0f;
     int ordinal;    ///< Its place among the page's lines, headings included.
 };
 

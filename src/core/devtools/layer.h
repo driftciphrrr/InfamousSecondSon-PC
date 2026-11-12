@@ -17,11 +17,6 @@ public:
 
     // Must be inside a window
     static void DrawNullGpuNotice();
-
-private:
-    static void DrawMenuBar();
-    static void DrawAdvanced();
-    static void DrawSimple();
 };
 
 } // namespace Core::Devtools
@@ -32,7 +27,5 @@ void ToggleSimpleFps();
 void SetSimpleFps(bool enabled);
 void ToggleQuitWindow();
 void ShowVolume();
-
-void TextCentered(const std::string& text);
 
 } // namespace Overlay

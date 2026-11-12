@@ -646,9 +646,16 @@ public:
             const auto span = std::ranges::find_if(value_spans, [&](const ValueSpan& v) {
                 return mouse.y >= v.top && mouse.y <= v.bottom;
             });
+            const auto& item = layout->items[hovered];
             if (span != value_spans.end()) {
                 const float middle = (span->left + span->right) * 0.5f;
                 over_left = mouse.x < middle && mouse.x >= span->left - ValueArrowReach;
+            } else if (item.value_right > item.value_left) {
+                // The game's own value (the Options page): where the probe saw it drawn, its
+                // arrows included.
+                const float middle = (item.value_left + item.value_right) * 0.5f;
+                over_left = mouse.x < middle &&
+                            mouse.x >= static_cast<float>(Probe::ValueColumn) - 30.0f;
             } else {
                 const float left = static_cast<float>(Probe::ValueColumn) - 30.0f;
                 over_left = mouse.x >= left && mouse.x < (left + 1005.0f) * 0.5f;

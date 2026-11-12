@@ -33,8 +33,8 @@
 #include "app/launcher.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
-#include "imgui/big_picture/imgui_impl_sdl3_big_picture.h"
-#include "imgui/big_picture/imgui_impl_sdlrenderer3.h"
+#include "imgui/launcher_backend/imgui_impl_sdl3_launcher.h"
+#include "imgui/launcher_backend/imgui_impl_sdlrenderer3.h"
 
 #include <windows.h>
 #include <shellapi.h>

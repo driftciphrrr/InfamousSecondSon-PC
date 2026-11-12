@@ -8,13 +8,31 @@
 #include "common/singleton.h"
 #include "core/signals.h"
 #include "debug_state.h"
-#include "devtools/widget/common.h"
+#include <magic_enum/magic_enum.hpp>
 #include "libraries/kernel/time.h"
 #include "libraries/system/msgdialog.h"
 #include "render/amdgpu/pm4_cmds.h"
 #include "render/vulkan/vk_pipeline_cache.h"
 
 using namespace DebugStateType;
+
+namespace {
+bool IsDrawCall(AmdGpu::PM4ItOpcode opcode) {
+    using AmdGpu::PM4ItOpcode;
+    switch (opcode) {
+    case PM4ItOpcode::DrawIndex2:
+    case PM4ItOpcode::DrawIndexOffset2:
+    case PM4ItOpcode::DrawIndexAuto:
+    case PM4ItOpcode::DrawIndirect:
+    case PM4ItOpcode::DrawIndexIndirect:
+    case PM4ItOpcode::DispatchDirect:
+    case PM4ItOpcode::DispatchIndirect:
+        return true;
+    default:
+        return false;
+    }
+}
+} // Anonymous namespace
 
 DebugStateImpl& DebugState = *Common::Singleton<DebugStateImpl>::Instance();
 
@@ -117,7 +135,7 @@ void DebugStateImpl::PushQueueDump(QueueDump dump) {
                 UNREACHABLE();
             }
             const AmdGpu::PM4ItOpcode opcode = header->opcode;
-            if (Core::Devtools::Widget::IsDrawCall(opcode)) {
+            if (IsDrawCall(opcode)) {
                 const auto offset =
                     reinterpret_cast<uintptr_t>(header) - reinterpret_cast<uintptr_t>(initial_data);
                 const auto addr = dump.base_addr + offset;

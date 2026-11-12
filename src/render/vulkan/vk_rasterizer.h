@@ -1015,8 +1015,12 @@ private:
         /// Of those, the ones left after the same range from several draws or parts was made
         /// one (INFAMOUS_SYNC_DEDUPE=0 off, INFAMOUS_AB=sync_dedupe).
         u64 syncs_unique{};
-        /// Of ns_replay: reporting the parts' buffers and images.
+        /// Of ns_replay: reporting the parts' buffers and images; of that, the images; how many
+        /// of each were reported.
         u64 ns_replay_reports{};
+        u64 ns_replay_images{};
+        u64 access_reports{};
+        u64 image_reports{};
         /// By WorkerStop (vk_rasterizer.cpp); room to spare.
         std::array<u64, 32> stop_reasons{};
         u64 log_frame{};

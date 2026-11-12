@@ -550,9 +550,10 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         if (value == "auto") {
             // 5 on 16+ threads (11-09: with 3 the draw thread still made 31% of each run itself,
             // 2.8 ms a frame, the thread that sets the frame rate, with the PC 44% busy).
-            // 7 on 20+ (11-12: workers moved to the efficiency cores, 12 of them on a 255HX).
+            // 6 and 7 can be set by hand: 7 on the efficiency cores was no faster than 5 (11-12
+            // 16:54 A/B, fps x draws the same; stage B's part -0.2 ms, uploads for parts +0.2).
             const u32 threads = std::thread::hardware_concurrency();
-            value = threads <= 8 ? "1" : threads < 16 ? "3" : threads < 20 ? "5" : "7";
+            value = threads <= 8 ? "1" : threads < 16 ? "3" : "5";
         }
         if (value.size() == 1 && value[0] >= '1' && value[0] <= '7') {
             _putenv_s("INFAMOUS_DRAW_WORKERS", value.c_str());

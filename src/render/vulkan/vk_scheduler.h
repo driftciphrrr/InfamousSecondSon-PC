@@ -553,6 +553,11 @@ public:
         ++work_since_submit;
     }
 
+    /// Counts several at once (a draw worker's part).
+    void CountWork(u32 count) noexcept {
+        work_since_submit += count;
+    }
+
     /// Submits what was recorded so far if there is a lot of it and the next draw renders to
     /// other targets, so it starts a render pass anyway. The GPU then works on it while the rest
     /// of the game's commands are recorded, instead of idling until all of them are, and work

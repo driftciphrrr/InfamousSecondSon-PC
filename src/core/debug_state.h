@@ -208,6 +208,10 @@ public:
         draw_call_count.fetch_add(1, std::memory_order_relaxed);
     }
 
+    void AddDrawCalls(s32 count) noexcept {
+        draw_call_count.fetch_add(count, std::memory_order_relaxed);
+    }
+
     void IncDispatch() noexcept {
         dispatch_count.fetch_add(1, std::memory_order_relaxed);
     }

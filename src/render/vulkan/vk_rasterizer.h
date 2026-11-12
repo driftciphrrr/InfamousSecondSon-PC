@@ -1012,10 +1012,17 @@ private:
         u64 ns_syncs{};
         u64 syncs{};
         u64 syncs_in_order{};
+        /// Of those, the ones left after the same range from several draws or parts was made
+        /// one (INFAMOUS_SYNC_DEDUPE=0 off, INFAMOUS_AB=sync_dedupe).
+        u64 syncs_unique{};
+        /// Of ns_replay: reporting the parts' buffers and images.
+        u64 ns_replay_reports{};
         /// By WorkerStop (vk_rasterizer.cpp); room to spare.
         std::array<u64, 32> stop_reasons{};
         u64 log_frame{};
     } worker_stats;
+    /// A run's deferred uploads from all its parts, made unique before stage B makes them.
+    std::vector<std::pair<VAddr, u64>> run_syncs;
     void StartDrawWorkers(u32 count);
     /// Stage B, after running a draw packet: makes the run of repeats behind it on the
     /// workers if there is one, and has the pipe go on after it. Returns whether it did.

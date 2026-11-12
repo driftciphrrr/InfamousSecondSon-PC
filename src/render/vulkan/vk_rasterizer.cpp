@@ -5810,22 +5810,36 @@ bool Rasterizer::RunRepeatStretch() {
     // their draws is recorded. Should one of those uploads have to go in order instead (it would
     // end the render pass the parts draw in), the whole run is made by stage B.
     {
-        u64 syncs = 0;
+        // The parts' draws defer the same ranges many times over (a mesh or texel buffer every
+        // part draws from): ~770 a frame on the bridge, each a tracker walk. Made one each first.
+        static const bool sync_dedupe_on = [] {
+            const char* env = std::getenv("INFAMOUS_SYNC_DEDUPE");
+            return !(env && env[0] == '0');
+        }();
+        run_syncs.clear();
         for (u32 part = 0; part < parts; ++part) {
-            for (const auto& [address, size] : part_worker(part).syncs) {
-                rest_serial |= buffer_cache.WorkerSyncInOrder(address, size);
-                ++syncs;
+            const auto& syncs = part_worker(part).syncs;
+            run_syncs.insert(run_syncs.end(), syncs.begin(), syncs.end());
+        }
+        const u64 syncs = run_syncs.size();
+        if (sync_dedupe_on && syncs > 1 && AB_TEST_ON("sync_dedupe")) {
+            std::ranges::sort(run_syncs);
+            run_syncs.erase(std::unique(run_syncs.begin(), run_syncs.end()), run_syncs.end());
+        }
+        for (const auto& [address, size] : run_syncs) {
+            if (buffer_cache.WorkerSyncInOrder(address, size)) {
+                rest_serial = true;
+                break;
             }
         }
         if (rest_serial) {
             ++worker_stats.syncs_in_order;
         } else {
-            for (u32 part = 0; part < parts; ++part) {
-                for (const auto& [address, size] : part_worker(part).syncs) {
-                    buffer_cache.SyncForWorker(address, size);
-                }
+            for (const auto& [address, size] : run_syncs) {
+                buffer_cache.SyncForWorker(address, size);
             }
             worker_stats.syncs += syncs;
+            worker_stats.syncs_unique += run_syncs.size();
         }
         lap(worker_stats.ns_syncs);
     }
@@ -5960,6 +5974,7 @@ bool Rasterizer::RunRepeatStretch() {
             // The segment set its own state in the command buffer.
             scheduler.GetDynamicState().Invalidate();
             repeat_draw.valid = false;
+            const auto reports_start = std::chrono::steady_clock::now();
             // Its draws mostly read the same buffers and images: each is reported once, before
             // anything stage B records after the piece.
             // Sorted and made unique by the worker as it closed the piece (ClosePieceAccesses),
@@ -5994,6 +6009,10 @@ bool Rasterizer::RunRepeatStretch() {
             for (const auto image_id : unique_images) {
                 texture_cache.UpdateImage(image_id);
             }
+            worker_stats.ns_replay_reports += static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - reports_start)
+                    .count());
             if (k + 1 < w.num_pieces) {
                 // The draw the worker left to stage B, made between the pieces.
                 const u32 at = w.piece_stop_at[k];
@@ -6019,10 +6038,9 @@ bool Rasterizer::RunRepeatStretch() {
             lap(worker_stats.ns_rest);
             rest_serial = true;
         }
-        for (u32 i = 0; i < w.draws; ++i) {
-            scheduler.CountWork();
-            DebugState.IncDrawCall();
-        }
+        // Counted at once: ~13k draws a frame on the bridge, an atomic add each.
+        scheduler.CountWork(w.draws);
+        DebugState.AddDrawCalls(static_cast<s32>(w.draws));
         worker_stats.draws += w.made;
         ++worker_stats.parts;
         if (w.stopped && serial_from == w.end) {
@@ -6188,6 +6206,11 @@ void Rasterizer::LogDrawWorkers() {
     }
     LOG_INFO(Render_Vulkan,
              "Draw workers: stage B's draws by the stop before them: {}", lost);
+    LOG_INFO(Render_Vulkan,
+             "Draw workers: replay {:.2f} ms a frame, {:.2f} of it reporting buffers and images; "
+             "uploads for parts {:.1f} a frame made {:.1f} once the same ranges were one",
+             s.ns_replay / frames / 1e6, s.ns_replay_reports / frames / 1e6, s.syncs / frames,
+             s.syncs_unique / frames);
     LOG_INFO(Render_Vulkan,
              "Feedback draws a frame: {:.1f} kept the render pass (nothing flushed since the last), "
              "{:.1f} with barriers",

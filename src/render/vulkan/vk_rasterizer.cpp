@@ -4093,6 +4093,22 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         }
         const auto vk_sampler =
             texture_cache.GetSampler(ssharp, liverpool->ActiveRegs().ta_bc_base, sampler.is_depth);
+        if (Trace::Active()) {
+            // The S# as the game set it: water shadow streaks (11-13) compared against the
+            // deferred sun shadow's sampler of the same atlas.
+            trace_resources += fmt::format(
+                "\n    {:#x} sampler clamp {} {} {} border {} ptr {} compare {} depth {} filter "
+                "{}/{} mip {} lod {:.2f}-{:.2f} bias {:.2f}",
+                stage.pgm_hash, static_cast<u32>(ssharp.clamp_x.Value()),
+                static_cast<u32>(ssharp.clamp_y.Value()), static_cast<u32>(ssharp.clamp_z.Value()),
+                static_cast<u32>(ssharp.border_color_type.Value()),
+                static_cast<u32>(ssharp.border_color_ptr.Value()),
+                static_cast<u32>(ssharp.depth_compare_func.Value()), sampler.is_depth,
+                static_cast<u32>(ssharp.xy_mag_filter.Value()),
+                static_cast<u32>(ssharp.xy_min_filter.Value()),
+                static_cast<u32>(ssharp.mip_filter.Value()), ssharp.MinLod(), ssharp.MaxLod(),
+                ssharp.LodBias());
+        }
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         auto& set_write = set_writes[set_write_index++];
         set_write.dstSet = VK_NULL_HANDLE;

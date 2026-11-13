@@ -84,6 +84,25 @@ struct AutoChoice {
     std::string reason;
 };
 
+/// Cards from before 2018 (GTX 9xx/10xx, Polaris RX 4xx/5xx) and entry ones: a GTX 1050 Ti
+/// was 95-99% busy at 1440x810 with the low shadows, 29-32 ms a frame with smoke on screen.
+bool IsOldOrEntryGpu(std::string_view name) {
+    std::string lower;
+    for (const char c : name) {
+        lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    for (const std::string_view tag : {"gtx 9", "gtx 10", "gt 10", "gt 7", "gtx 7", "mx1", "mx2",
+                                       "mx3", "mx4", "mx5", "quadro p", "quadro k", "quadro m",
+                                       "rx 4", "rx 550", "rx 560", "rx 570", "rx 580", "rx 590",
+                                       "r9 ", "r7 ", "vega 8", "vega 11", "radeon(tm) graphics",
+                                       "intel"}) {
+        if (lower.find(tag) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 const AutoChoice& ChooseAutoLevel() {
     static const AutoChoice choice = [] {
         const GpuInfo gpu = LargestGpu();
@@ -92,6 +111,8 @@ const AutoChoice& ChooseAutoLevel() {
         // graphics. Unknown memory counts as a middle card.
         const int start = gpu.memory_mb == 0      ? AutoQuality::Medium
                           : gpu.memory_mb < 2000  ? AutoQuality::Lowest
+                          : IsOldOrEntryGpu(gpu.name) && gpu.memory_mb < 7000
+                              ? AutoQuality::Lowest
                           : gpu.memory_mb < 5000  ? AutoQuality::Low
                           : gpu.memory_mb < 7000  ? AutoQuality::Medium
                                                   : AutoQuality::High;
@@ -107,6 +128,15 @@ const AutoChoice& ChooseAutoLevel() {
         auto& record = result.record;
         record.level = last->level;
         record.ceiling = last->ceiling;
+        // Levels saved by builds that started old cards higher come down to their start, once:
+        // the ceiling below High marks it done, and steps up from there stay allowed.
+        if (IsOldOrEntryGpu(gpu.name) && record.level > start && last->ceiling == AutoQuality::High) {
+            record.level = start;
+            record.ceiling = AutoQuality::Medium;
+            record.moved = 0;
+            result.reason = fmt::format("started at the lowest on {}", record.gpu);
+            return result;
+        }
         if (last->frames < MinMeasuredFrames) {
             result.reason = fmt::format("kept: last session had {} gameplay frames, too few to "
                                         "judge",

@@ -39,10 +39,12 @@ constexpr float FadeInSeconds = 0.45f;
 /// Black a while past the cutscene's end (a scene can go on with its next movie)...
 constexpr float BlackAfterEnd = 0.8f;
 constexpr float BlackAtMost = 4.0f;        ///< ...and never longer than this for a movie...
-constexpr float EngineBlackAtMost = 4.5f;  ///< ...or a scene in the engine (fast-forwarded).
-/// Game clock and sound speed while an in-engine scene runs on behind the black (16x worked;
-/// 32x halves the wait, each game step then ~0.5 s at 60 fps).
-constexpr float FastForward = 32.0f;
+constexpr float EngineBlackAtMost = 9.0f;  ///< ...or a scene in the engine (fast-forwarded).
+/// Game clock and sound speed while an in-engine scene runs on behind the black. 32x made each
+/// game step ~0.5 s at 60 fps: skipping scenes in the longhouse and the intro dropped Delsin
+/// through the floor and the game put him back on the beach (tester, 11-13). 16x keeps steps
+/// at ~0.27 s; the longer black above still covers the same game time (144 s).
+constexpr float FastForward = 16.0f;
 
 std::atomic<int> g_movies_open{0};
 std::atomic<bool> g_reads_ended{false};

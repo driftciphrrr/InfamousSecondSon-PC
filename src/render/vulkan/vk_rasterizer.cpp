@@ -3512,6 +3512,18 @@ void Rasterizer::BindBuffer(const Shader::Info& stage, const Shader::BufferResou
                             ? fmt::format(" format {}/{}", magic_enum::enum_name(vsharp.GetDataFmt()),
                                           magic_enum::enum_name(vsharp.GetNumberFmt()))
                             : "");
+                    // Small constant buffers of pixel shaders as floats (the water shadow's
+                    // matrix, 11-13). Guest memory as the CPU left it.
+                    if (!desc.is_written && stage.sw_stage == Shader::SwStage::Fragment &&
+                        size <= 1024 && size >= 16 &&
+                        memory->IsValidGpuMapping(vsharp.base_address, size)) {
+                        const auto* f = reinterpret_cast<const float*>(vsharp.base_address);
+                        trace_resources += "\n      =";
+                        for (u64 k = 0; k < size / 4; ++k) {
+                            trace_resources += fmt::format("{}{:.6g}", k % 4 == 0 ? " |" : " ",
+                                                           f[k]);
+                        }
+                    }
                 }
                 if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.

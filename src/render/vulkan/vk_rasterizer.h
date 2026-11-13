@@ -775,6 +775,8 @@ private:
     vk::ImageView hud_color_view{};
     vk::ImageView hud_depth_view{};
     vk::Format hud_color_format{};
+    /// The view of the full size HUD this draw goes into: hud_color_view or one in its format.
+    vk::ImageView hud_draw_view{};
     vk::Format hud_depth_format{};
     vk::Extent2D hud_size{};
     bool hud_has_stencil{};

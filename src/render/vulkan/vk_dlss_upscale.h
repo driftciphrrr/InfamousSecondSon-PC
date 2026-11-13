@@ -84,6 +84,9 @@ public:
     };
     HudTargets PrepareHud(vk::CommandBuffer cmdbuf, vk::Format color_format,
                           vk::Format depth_format);
+    /// The full size HUD's colour image seen in another format of the same texel size, for HUD
+    /// draws that write the game's layer in that format (sRGB, say). Null if it can't be.
+    vk::ImageView HudColorView(vk::Format format);
     /// Rasterizer: a draw went into the HUD targets this frame.
     void HudDrawn() {
         hud_drawn = true;
@@ -110,6 +113,8 @@ private:
     struct Target {
         Render::UniqueImage image;
         vk::UniqueImageView view;
+        /// Views in other formats of the same texel size (the full size HUD only).
+        std::vector<std::pair<vk::Format, vk::UniqueImageView>> other_views;
     };
     void Resize(vk::Extent2D size);
 

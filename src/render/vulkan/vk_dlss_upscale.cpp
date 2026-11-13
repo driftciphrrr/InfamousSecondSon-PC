@@ -14,6 +14,7 @@
 #include "render/host_shaders/dlss_composite_comp.h"
 #include "render/vulkan/vk_dlss_upscale.h"
 #include "render/vulkan/vk_instance.h"
+#include <vulkan/vulkan_format_traits.hpp>
 #include "render/vulkan/vk_platform.h"
 #include "render/vulkan/vk_shader_util.h"
 #include "render/texture_cache/sampler.h"
@@ -327,6 +328,40 @@ void Upscaler::KeepBase(vk::CommandBuffer cmdbuf, vk::Image target, vk::Format f
     base_valid = true;
 }
 
+vk::ImageView Upscaler::HudColorView(vk::Format format) {
+    if (!hud_color) {
+        return {};
+    }
+    if (format == hud_color_format) {
+        return *hud_color->view;
+    }
+    for (const auto& [f, view] : hud_color->other_views) {
+        if (f == format) {
+            return *view;
+        }
+    }
+    if (vk::isCompressed(format) || vk::blockSize(format) != vk::blockSize(hud_color_format) ||
+        vk::componentCount(format) == 0) {
+        return {};
+    }
+    auto view = device.createImageViewUnique({
+        .image = hud_color->image,
+        .viewType = vk::ImageViewType::e2D,
+        .format = format,
+        .subresourceRange{.aspectMask = vk::ImageAspectFlagBits::eColor,
+                          .levelCount = 1,
+                          .layerCount = 1},
+    });
+    if (view.result != vk::Result::eSuccess) {
+        return {};
+    }
+    LOG_INFO(Render_Vulkan, "DLSS upscale: HUD draws in {} drawn at full size too (layer {})",
+             vk::to_string(format), vk::to_string(hud_color_format));
+    const vk::ImageView result = *view.value;
+    hud_color->other_views.emplace_back(format, std::move(view.value));
+    return result;
+}
+
 Upscaler::HudTargets Upscaler::PrepareHud(vk::CommandBuffer cmdbuf, vk::Format color_format,
                                           vk::Format depth_format) {
     const vk::Extent2D size = image_size;
@@ -349,6 +384,10 @@ Upscaler::HudTargets Upscaler::PrepareHud(vk::CommandBuffer cmdbuf, vk::Format c
             auto t = std::make_unique<Target>();
             t->image = Render::UniqueImage(device, instance.GetAllocator());
             t->image.Create(vk::ImageCreateInfo{
+                // The colour image is also drawn through views of other formats (HudColorView).
+                .flags = aspect == vk::ImageAspectFlagBits::eColor
+                             ? vk::ImageCreateFlagBits::eMutableFormat
+                             : vk::ImageCreateFlags{},
                 .imageType = vk::ImageType::e2D,
                 .format = format,
                 .extent{size.width, size.height, 1},

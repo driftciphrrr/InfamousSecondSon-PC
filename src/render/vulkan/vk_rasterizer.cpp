@@ -620,6 +620,7 @@ bool Rasterizer::DlssResolve() {
             const auto targets =
                 upscaler->PrepareHud(cmdbuf, out.info.pixel_format, depth->info.pixel_format);
             hud_color_view = targets.color;
+            hud_draw_view = targets.color;
             hud_depth_view = targets.depth;
             hud_size = targets.size;
             hud_has_stencil = targets.has_stencil;
@@ -2319,12 +2320,23 @@ void Rasterizer::UpdateHudRedirect(const GraphicsPipeline* pipeline) {
         }
         if (hud_phase) {
             bool formats_match = true;
+            hud_draw_view = hud_color_view;
             if (to_hud) {
                 const auto& cb = key.color_buffers[0];
                 const auto format = instance.GetSupportedFormat(
                     LiverpoolToVK::SurfaceFormat(cb.data_format, cb.num_format),
                     vk::FormatFeatureFlagBits2::eColorAttachment);
                 formats_match = format == hud_color_format && key.color_samples[0] <= 1;
+                if (!formats_match && key.color_samples[0] <= 1) {
+                    // The layer drawn in another format of its texel size (the map and some menu
+                    // text were left at the render size, blurred under DLSS: 11-13).
+                    const vk::ImageView other =
+                        static_cast<Dlss::Upscaler*>(hud_upscaler)->HudColorView(format);
+                    if (other) {
+                        hud_draw_view = other;
+                        formats_match = true;
+                    }
+                }
             }
             if (marker || (to_hud && formats_match && (scene_full || !depth_valid))) {
                 hud_redirect = true;
@@ -2350,12 +2362,23 @@ void Rasterizer::UpdateHudRedirect(const GraphicsPipeline* pipeline) {
                     hud_armed = false;
                     hud_phase = false;
                 }
-            } else if (to_hud && paused && pause_lines.load() < 24) {
-                ++pause_lines;
-                LOG_INFO(Render_Vulkan,
-                         "HUD in pause: a draw into the layer kept at render size (format {}, "
-                         "depth {} scene {})",
-                         formats_match, depth_valid, scene_depth);
+            } else if (to_hud) {
+                // Says what kept it (paused or not): the format, or a depth target that isn't
+                // the scene's at the render size.
+                static std::atomic<u32> kept_lines{0};
+                if (kept_lines.load() < 32) {
+                    ++kept_lines;
+                    const auto& cb = key.color_buffers[0];
+                    LOG_INFO(Render_Vulkan,
+                             "HUD: a draw into the layer kept at render size{} (format {} vs "
+                             "{}, {} samples; depth {} scene {} pitch {} render width {})",
+                             paused ? " in pause" : "",
+                             vk::to_string(instance.GetSupportedFormat(
+                                 LiverpoolToVK::SurfaceFormat(cb.data_format, cb.num_format),
+                                 vk::FormatFeatureFlagBits2::eColorAttachment)),
+                             vk::to_string(hud_color_format), key.color_samples[0], depth_valid,
+                             scene_depth, depth_pitch, render_w);
+                }
             }
         }
     }
@@ -4400,7 +4423,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     if (hud_redirect) {
         // Into the output size HUD targets (UpdateHudRedirect) instead of the game's.
         auto& color = state.color_attachments[0];
-        color.image_view = hud_color_view;
+        color.image_view = hud_draw_view ? hud_draw_view : hud_color_view;
         color.image_layout = vk::ImageLayout::eColorAttachmentOptimal;
         color.is_clear = false;
         color.clear_value = {};
@@ -4418,7 +4441,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         // the one before (the depth reset, or a HUD pass a barrier split).
         const auto& open = scheduler.GetRenderState();
         const bool same_pass = scheduler.OpenRenderPass() != 0 && open.num_color_attachments > 0 &&
-                               open.color_attachments[0].image_view == hud_color_view;
+                               open.color_attachments[0].image_view == color.image_view;
         if (!same_pass) {
             scheduler.EndRendering();
             constexpr auto stages = vk::PipelineStageFlagBits2::eColorAttachmentOutput |

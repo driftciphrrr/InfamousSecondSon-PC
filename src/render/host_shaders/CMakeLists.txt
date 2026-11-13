@@ -49,6 +49,7 @@ add_host_shader(post_process.frag post_process_frag)
 add_host_shader(dlss_composite.comp dlss_composite_comp)
 add_host_shader(game/particle_light_walk.vert particle_light_walk_vert)
 add_host_shader(game/debris_light_walk.vert debris_light_walk_vert)
+add_host_shader(game/debris_light_walk_v100.vert debris_light_walk_v100_vert)
 
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)

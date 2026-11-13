@@ -27,6 +27,7 @@
 #include "render/amdgpu/liverpool.h"
 #include "render/buffer_cache/buffer.h"
 #include "render/host_shaders/debris_light_walk_vert.h"
+#include "render/host_shaders/debris_light_walk_v100_vert.h"
 #include "render/host_shaders/particle_light_walk_vert.h"
 #include "render/buffer_cache/region_manager.h"
 #include "render/cache_storage.h"
@@ -1992,27 +1993,37 @@ std::optional<std::vector<u32>> PipelineCache::GetGameShader(u64 hash, Shader::H
                    std::span<const u32>{PARTICLE_LIGHT_WALK_VERT}},
         GameShader{0x3ab1ca58, Shader::HwStage::Vertex, 0x1ceba1f3fa112a9dull,
                    std::span<const u32>{DEBRIS_LIGHT_WALK_VERT}},
+        // The variant the 1.00 release (CUSA00004) draws with.
+        GameShader{0x3ab1ca58, Shader::HwStage::Vertex, 0xd4013609a3c0d17full,
+                   std::span<const u32>{DEBRIS_LIGHT_WALK_V100_VERT}},
     };
     if (!enabled) {
         return std::nullopt;
     }
+    // A shader may have several entries, one for each translation it was written from.
+    std::optional<u64> fnv;
     for (const auto& shader : shaders) {
         if (shader.hash != hash || shader.stage != stage) {
             continue;
         }
-        u64 fnv = 0xcbf29ce484222325ull;
-        for (const std::byte byte : std::as_bytes(translated)) {
-            fnv = (fnv ^ static_cast<u8>(byte)) * 0x100000001b3ull;
+        if (!fnv) {
+            fnv = 0xcbf29ce484222325ull;
+            for (const std::byte byte : std::as_bytes(translated)) {
+                *fnv = (*fnv ^ static_cast<u8>(byte)) * 0x100000001b3ull;
+            }
         }
-        if (fnv != shader.translated_fnv) {
-            LOG_WARNING(Render_Vulkan, "Game shader {:#x}: translation changed ({:#x}), not used",
-                        hash, fnv);
-            return std::nullopt;
+        if (*fnv != shader.translated_fnv) {
+            continue;
         }
         std::vector<u32> code{shader.code.begin(), shader.code.end()};
         BindPatchScratch(code);
-        LOG_INFO(Render_Vulkan, "Game shader {:#x} used in place of the translated one", hash);
+        LOG_INFO(Render_Vulkan, "Game shader {:#x} used in place of the translated one ({:#x})",
+                 hash, *fnv);
         return code;
+    }
+    if (fnv) {
+        LOG_WARNING(Render_Vulkan, "Game shader {:#x}: translation changed ({:#x}), not used",
+                    hash, *fnv);
     }
     return std::nullopt;
 }

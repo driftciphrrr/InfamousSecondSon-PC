@@ -1239,8 +1239,15 @@ void Presenter::PresentNow(Frame* frame, bool is_reusing_frame, bool is_game_fra
             ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
             ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
-            ImGui::SetNextWindowDockID(dockId, ImGuiCond_Once);
-            if (ImGui::Begin("Display##game_display", nullptr, ImGuiWindowFlags_NoNav)) {
+            // Docked every frame, not once: a first frame without a dock space (window not sized
+            // yet, NewFrame returns 0) made it a floating 32x32 window, and imgui.ini kept it so on
+            // every start (black screen, the game tiny in the top left; 11-13).
+            if (dockId != 0) {
+                ImGui::SetNextWindowDockID(dockId, ImGuiCond_Always);
+            }
+            if (ImGui::Begin("Display##game_display", nullptr,
+                             ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove |
+                                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
                 auto game_texture = frame->imgui_texture;
                 auto game_width = frame->width;
                 auto game_height = frame->height;

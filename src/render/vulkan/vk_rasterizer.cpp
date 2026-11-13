@@ -2228,6 +2228,15 @@ bool IsSkippedVertexShader(const GraphicsPipeline* pipeline) {
         }
         return list;
     }();
+    // ab_test = water_shadow: the water's shadow draws (pixel shader 0xb585d534) left out every
+    // other 10 s, to tell whether the streaks on the Salmon Bay water come from them (11-13).
+    static const bool water_ab = Common::AbTest::Tests("water_shadow");
+    if (water_ab && Common::AbTest::PhaseB()) [[unlikely]] {
+        const auto* fs = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
+        if (fs && fs->pgm_hash == 0xb585d534) {
+            return true;
+        }
+    }
     if (hashes.empty()) [[likely]] {
         return false;
     }

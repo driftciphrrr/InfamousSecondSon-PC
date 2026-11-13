@@ -161,7 +161,7 @@ touchpad_two_finger = b
 triangle = g
 motion_tilt_left = z
 motion_tilt_right = x
-motion_shake = delete
+motion_shake = f
 l1 = middlebutton
 r1 = lshift
 l2 = rightbutton
@@ -234,7 +234,7 @@ touchpad_two_finger = b
 triangle = g
 motion_tilt_left = z
 motion_tilt_right = x
-motion_shake = delete
+motion_shake = f
 l1 = middlebutton
 r1 = lshift
 l2 = rightbutton
@@ -265,8 +265,10 @@ bool DeveloperKeys() {
 }
 
 bool IsDeveloperHotkey(std::string_view name) {
-    // Not mouse capture (F7) or the graffiti aim mode (Delete): the F1 guide's keys.
-    static constexpr std::array<std::string_view, 15> Names = {
+    // Not mouse capture (F7): an F1 guide key. The graffiti aim toggle (Delete) is one now: F
+    // shakes the can and aiming starts and ends by itself (sdl_window.cpp).
+    static constexpr std::array<std::string_view, 16> Names = {
+        "hotkey_toggle_mouse_to_touchpad",
         "hotkey_capture_frame",         "hotkey_renderdoc_capture",
         "hotkey_screenshot_with_overlays", "hotkey_pause",
         "hotkey_reload_inputs",         "hotkey_toggle_mouse_to_gyro",
@@ -330,7 +332,6 @@ std::filesystem::path GetInputConfigFile(const std::string& game_id) {
             {"hotkey_quit", "lctrl, lshift, end"},
             {"hotkey_toggle_kbm_help", "f1"},
             {"hotkey_toggle_mouse_to_joystick", "f7"},
-            {"hotkey_toggle_mouse_to_touchpad", "delete"},
             {"hotkey_skip_cutscene", "tab"},
             {"motion_tilt_left", "g"},
             {"motion_tilt_right", "h"},

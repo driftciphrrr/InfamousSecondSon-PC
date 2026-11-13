@@ -46,16 +46,16 @@ CONTEXT_LABELS = {
     0xF081: [("drop down", "Ctl"), ("climb down", "Ctl")],
 }
 
-# Whole strings about holding the controller. Z tilts it sideways and Delete shakes it (user's play,
-# 11-04); the mouse aims the can and left click sprays (src/input/input_mouse.cpp).
+# Whole strings about holding the controller. Z tilts it sideways and F shakes it (Delete
+# until 11-13); the mouse aims the can and left click sprays (src/input/input_mouse.cpp).
 KBM_STRINGS = {
     "Use a one-handed vertical grip on your wireless controller":
         "Hold Z to turn the can, then aim it with the mouse",
     "Hold out your spray-paint can": "Hold Z to hold out your can",
-    "Shake": "[Del]",
-    "Rattle Spraypaint Can": "Hold Delete to Rattle",
-    "Rattle Spray Can": "Hold Delete Key",
-    "Rattle Controller": "Hold Del to Shake",
+    "Shake": "[F]",
+    "Rattle Spraypaint Can": "Hold F to Rattle Can",
+    "Rattle Spray Can": "Hold F to Rattle",
+    "Rattle Controller": "Hold F to Shake",
     "Hold Sideways": "Hold Z",
     "Hold Spray Can Sideways": "Hold Z to Turn the Can",
     "Hold Wireless Controller Sideways": "Hold Z to Turn the Can Sideways",

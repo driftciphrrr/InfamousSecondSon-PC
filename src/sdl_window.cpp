@@ -372,14 +372,15 @@ void WindowSDL::WaitEvent() {
     }
 
     // The spray-can motion key must work even while the F1 help panel owns
-    // ImGui keyboard focus. Handle Delete directly for this game: held, it shakes the can, and
-    // it always leaves the mouse aiming the can (it used to toggle that, and a mode lost to the
-    // pause menu then needed a second press; tester, 11-13).
+    // ImGui keyboard focus. Handle F directly for this game: held, it shakes the can, and it
+    // always leaves the mouse aiming the can (Delete used to toggle that, and a mode lost to the
+    // pause menu then needed a second press; F sits by WASD; tester, 11-13).
     const bool infamous = Common::IsInfamousSecondSonTitle(Common::ElfInfo::Instance().GameSerial());
     if (infamous && (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
-        event.key.key == SDLK_DELETE) {
+        event.key.key == SDLK_F) {
         const bool shaking = event.type == SDL_EVENT_KEY_DOWN;
-        if (shaking && !event.key.repeat) {
+        if (shaking && !event.key.repeat &&
+            !Render::GameMenu::pause_mode.load(std::memory_order_relaxed)) {
             Input::SetSprayAim(controllers[0], true);
             // Captured relative input supplies consistent mouse deltas for nozzle aiming.
             SDL_SetWindowRelativeMouseMode(window, true);

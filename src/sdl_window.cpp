@@ -372,29 +372,28 @@ void WindowSDL::WaitEvent() {
     }
 
     // The spray-can motion key must work even while the F1 help panel owns
-    // ImGui keyboard focus. Handle Delete directly for this game, and toggle
-    // the graffiti mouse-aim mode on key-down.
-    if (Common::IsInfamousSecondSonTitle(Common::ElfInfo::Instance().GameSerial()) &&
-        (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
+    // ImGui keyboard focus. Handle Delete directly for this game: held, it shakes the can, and
+    // it always leaves the mouse aiming the can (it used to toggle that, and a mode lost to the
+    // pause menu then needed a second press; tester, 11-13).
+    const bool infamous = Common::IsInfamousSecondSonTitle(Common::ElfInfo::Instance().GameSerial());
+    if (infamous && (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
         event.key.key == SDLK_DELETE) {
         const bool shaking = event.type == SDL_EVENT_KEY_DOWN;
         if (shaking && !event.key.repeat) {
-            const bool touchpad_mode =
-                Input::ToggleMouseModeTo(Input::MouseMode::Touchpad);
-            if (!touchpad_mode) {
-                Input::ToggleMouseModeTo(Input::MouseMode::Joystick);
-                controllers[0]->SetTouchpadState(0, false, 0.5f, 0.5f);
-                controllers[0]->Axis(Input::Axis::TriggerRight, 0, false);
-                constexpr float stopped_rotation[3] = {0.0f, 0.0f, 0.0f};
-                controllers[0]->SetEmulatedRotationRate(stopped_rotation);
-            }
-            // Captured relative input supplies consistent mouse deltas for
-            // camera look and graffiti nozzle aiming.
+            Input::SetSprayAim(controllers[0], true);
+            // Captured relative input supplies consistent mouse deltas for nozzle aiming.
             SDL_SetWindowRelativeMouseMode(window, true);
         }
         controllers[0]->SetEmulatedShake(shaking);
         ImGui::KbmHelp::SetShakeActive(shaking);
         return;
+    }
+    // Walking or jumping ends graffiti: the mouse turns the camera again. The key still goes on.
+    if (infamous && event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+        Input::SprayAimActive() &&
+        (event.key.key == SDLK_W || event.key.key == SDLK_A || event.key.key == SDLK_S ||
+         event.key.key == SDLK_D || event.key.key == SDLK_SPACE)) {
+        Input::SetSprayAim(controllers[0], false);
     }
 
     // Escape opens the game's menu: the cursor shows and the mouse stops turning the camera.
@@ -412,9 +411,18 @@ void WindowSDL::WaitEvent() {
         menu_cursor = on;
         menu_depth = 0;
         Render::GameMenu::pause_mode.store(on, std::memory_order_relaxed);
+        // Graffiti paused in the menu goes on aiming the can after it.
+        static bool spray_resume = false;
+        if (on) {
+            spray_resume = Input::SprayAimActive();
+        }
         // Toggling twice when the first toggle went the wrong way leaves the wanted mode.
         if (Input::ToggleMouseModeTo(Input::MouseMode::Joystick) == on) {
             Input::ToggleMouseModeTo(Input::MouseMode::Joystick);
+        }
+        if (!on && spray_resume) {
+            spray_resume = false;
+            Input::SetSprayAim(controllers[0], true);
         }
         SDL_SetWindowRelativeMouseMode(window, !on);
         if (on) {
@@ -471,7 +479,6 @@ void WindowSDL::WaitEvent() {
     // Once the game's clock is known to stop in its menu, it says when the menu closes; Escape,
     // E and right click only go to the game.
     const bool clock_decides = Render::GameMenu::pause_signal_proven.load();
-    const bool infamous = Common::IsInfamousSecondSonTitle(Common::ElfInfo::Instance().GameSerial());
     // Mouse buttons pressed in gameplay go to the game's bindings until released, even when the
     // menu opened meanwhile: the menu ate the release and L2 / R2 stayed held.
     static std::array<bool, 8> button_to_game{};

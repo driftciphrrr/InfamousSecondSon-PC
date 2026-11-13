@@ -227,7 +227,7 @@ void KbmHelpLayer::Draw() {
                 {"NUMPAD 8 2 4 6", "D-pad / menus"},
                 {"ESCAPE", "Pause / menus"},
                 {"Z / X", "Tilt for graffiti"},
-                {"DELETE", "Graffiti aim mode (hold to shake)"},
+                {"DELETE", "Shake the spray can (hold)"},
                 {"F7", "Mouse capture on / off"},
                 {"F10", "Frame rate"},
                 {"F11", "Fullscreen"},
@@ -246,7 +246,7 @@ void KbmHelpLayer::Draw() {
             }
             ImGui::Dummy({0.0f, 4.0f * s});
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GameStyle::Grey);
-            ImGui::TextUnformatted("Graffiti: hold left click to spray, drag to aim.");
+            ImGui::TextUnformatted("Graffiti: Z holds out the can, Delete shakes it, the mouse aims, left click sprays; walk to stop.");
             ImGui::PopStyleColor();
         }
         ImGui::End();

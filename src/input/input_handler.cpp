@@ -1157,9 +1157,16 @@ void ControllerOutput::FinalizeUpdate(u8 gamepad_index) {
             SetMouseGyroRollMode(new_button_state);
             break;
         case MOTION_TILT_LEFT:
+            // Holding out or turning the can (Z / X) starts graffiti: the mouse aims the can.
+            if (new_button_state) {
+                SetSprayAim(controller, true);
+            }
             controller->SetEmulatedTilt(TiltDirection::Left, new_button_state);
             break;
         case MOTION_TILT_RIGHT:
+            if (new_button_state) {
+                SetSprayAim(controller, true);
+            }
             controller->SetEmulatedTilt(TiltDirection::Right, new_button_state);
             break;
         case MOTION_SHAKE:

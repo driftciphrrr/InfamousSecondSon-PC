@@ -60,6 +60,23 @@ bool ToggleMouseModeTo(MouseMode m) {
     return mouse_mode == m;
 }
 
+bool SprayAimActive() {
+    return mouse_mode == MouseMode::Touchpad;
+}
+
+void SetSprayAim(GameController* controller, bool on) {
+    if (on == SprayAimActive()) {
+        return;
+    }
+    ToggleMouseModeTo(on ? MouseMode::Touchpad : MouseMode::Joystick);
+    if (!on) {
+        controller->SetTouchpadState(0, false, 0.5f, 0.5f);
+        controller->Axis(Axis::TriggerRight, 0, false);
+        constexpr float stopped_rotation[3] = {0.0f, 0.0f, 0.0f};
+        controller->SetEmulatedRotationRate(stopped_rotation);
+    }
+}
+
 void SetMouseToJoystick(int joystick) {
     mouse_joystick_binding = joystick;
 }
@@ -192,7 +209,8 @@ void EmulateTouchpad(GameController* controller, u32 interval) {
         float delta_y = 0.0f;
         RelativeMouseState(&delta_x, &delta_y);
         const float sensitivity = GetInfamousMouseSensitivity() / 25.0f;
-        const float radians_per_pixel = 0.004f * sensitivity;
+        // 0.004 swung the nozzle across the board in a short flick (tester, 11-13).
+        const float radians_per_pixel = 0.0015f * sensitivity;
         const float sample_seconds = std::max(interval, 1u) / 1000.0f;
         const float world_rate[3] = {-delta_y * radians_per_pixel / sample_seconds,
                                      -delta_x * radians_per_pixel / sample_seconds, 0.0f};

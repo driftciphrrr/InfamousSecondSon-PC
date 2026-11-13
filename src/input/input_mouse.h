@@ -16,6 +16,10 @@ enum MouseMode {
 };
 
 bool ToggleMouseModeTo(MouseMode m);
+/// Graffiti: the mouse aims the spray can (turns the virtual controller) and left click sprays.
+bool SprayAimActive();
+/// Turns spray-can aiming on or off; off gives the mouse back to the camera.
+void SetSprayAim(GameController* controller, bool on);
 void SetMouseToJoystick(int joystick);
 void SetMouseParams(float mouse_deadzone_offset, float mouse_speed, float mouse_speed_offset);
 float GetMouseSpeed();

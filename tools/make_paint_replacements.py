@@ -2,7 +2,7 @@
 """Makes this app's replacements for the stencil painting prompts' pictures from their dumps.
 
 - 4ef27c92d2ac27c3 256x256: a hand holding the controller sideways -> the Z key
-- 2fa57e32ce736e63 1024x256: Delsin shaking the controller, three frames -> a Delete key in his hand
+- 2fa57e32ce736e63 1024x256: Delsin shaking the controller, three frames -> an F key in his hand
 - 7cfb3ffaa637b81f 128x128: Subdue's blue triangle in a black disc -> G
 
 usage: py -I make_paint_replacements.py <dump dir> <out dir>
@@ -64,7 +64,7 @@ def sideways(dump: Path) -> Image.Image:
                 px[x, y] = rng.choice(yellow)
             elif px[x, y][3] > 0 and max(px[x, y][:3]) - min(px[x, y][:3]) < 70:
                 px[x, y] = px[x, y][:3] + (0,)
-    # Z tilts the virtual controller sideways (motion_tilt_left); Delete only shakes it.
+    # Z tilts the virtual controller sideways (motion_tilt_left); F only shakes it.
     draw = ImageDraw.Draw(img)
     cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
     key_cap(draw, (cx - 56, cy - 56, cx + 56, cy + 56), "Z", 84, INK, (250, 180, 20))
@@ -75,7 +75,7 @@ def shake(dump: Path) -> Image.Image:
     img = Image.open(dump).convert("RGBA").transpose(Image.FLIP_TOP_BOTTOM)
     draw = ImageDraw.Draw(img)
     for cx, cy in SHAKE_PADS:
-        key_cap(draw, (cx - 27, cy - 18, cx + 27, cy + 18), "DEL", 22, PAPER, INK)
+        key_cap(draw, (cx - 27, cy - 18, cx + 27, cy + 18), "F", 28, PAPER, INK)
     return img.transpose(Image.FLIP_TOP_BOTTOM)
 
 

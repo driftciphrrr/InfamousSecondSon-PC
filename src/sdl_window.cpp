@@ -371,6 +371,14 @@ void WindowSDL::WaitEvent() {
         }
     }
 
+    // Ctrl+F12 (dev_keys): a frame trace of the next frames with a screenshot, as F12 did before
+    // it became a single screenshot (render targets and draws, for glitches like the 11-13 water).
+    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F12 &&
+        (event.key.mod & SDL_KMOD_CTRL) && Input::DeveloperKeys()) {
+        Render::FrameTrace::Request();
+        Render::RequestScreenshot(Render::ScreenshotRequest::GameOnly);
+        return;
+    }
     // The spray-can motion key must work even while the F1 help panel owns
     // ImGui keyboard focus. Handle F directly for this game: held, it shakes the can, and it
     // always leaves the mouse aiming the can (Delete used to toggle that, and a mode lost to the

@@ -298,10 +298,8 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         // The particle arena half being refilled: its GPU data is dead, nothing to copy back.
         // As a copy back would end: unmarked under the region locks (the GPU thread's discard
         // may unmark it at the same time), then written by the CPU.
-        memory_tracker->UnmarkRegionAsGpuModifiedIf(device_addr, size, [] { return true; });
-        if (is_write) {
-            memory_tracker->MarkRegionAsCpuModified(device_addr, size);
-        }
+        memory_tracker->UnmarkRegionAsGpuModifiedIf(
+            device_addr, size, [] { return true; }, is_write);
         return;
     }
     if (assume_locks) {
@@ -351,7 +349,18 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         }
     }
     if (is_write) {
-        memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+        // Not marked where the GPU wrote it again since the copy: that page would be watched
+        // for reads and left the CPU writing. Copied back once more; if the GPU keeps writing
+        // it, it stays protected and the write faults again.
+        for (int tries = 0; !memory_tracker->TryMarkRegionAsCpuModified(device_addr, size) &&
+                            tries < 2;
+             ++tries) {
+            if (assume_locks) {
+                download();
+            } else {
+                liverpool->SendOrderedCommand(download);
+            }
+        }
     }
 }
 

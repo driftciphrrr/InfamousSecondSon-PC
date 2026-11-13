@@ -124,8 +124,12 @@ public:
 
     /// Unmark region as modified from the host GPU if pred, called with the region locks held,
     /// returns true. Returns whether it was unmarked.
+    /// With `mark_cpu`, also marks it CPU modified in the same locked section: done apart, the
+    /// GPU thread could mark it GPU modified in between, and a page both left the CPU writing
+    /// and watched for reads asked for write-only protection (an assertion, 11-13 tester crash).
     template <typename Pred>
-    bool UnmarkRegionAsGpuModifiedIf(VAddr cpu_addr, u64 size, Pred&& pred) noexcept {
+    bool UnmarkRegionAsGpuModifiedIf(VAddr cpu_addr, u64 size, Pred&& pred,
+                                     bool mark_cpu = false) noexcept {
         boost::container::small_vector<std::pair<RegionManager*, Bounds>, 2> locked;
         IteratePages(cpu_addr, size, [&locked](RegionManager* manager, u64 offset, u64 size) {
             const auto bounds = manager->GetBounds(offset, size);
@@ -134,9 +138,14 @@ public:
         });
         const bool unmark = pred();
         if (unmark) {
-            IteratePages(cpu_addr, size, [](RegionManager* manager, u64 offset, u64 size) {
-                manager->template ChangeRegionState<StateOp::None, StateOp::Clear, false>(offset,
-                                                                                          size);
+            IteratePages(cpu_addr, size, [mark_cpu](RegionManager* manager, u64 offset, u64 size) {
+                if (mark_cpu) {
+                    manager->template ChangeRegionState<StateOp::Set, StateOp::Clear, false>(
+                        offset, size);
+                } else {
+                    manager->template ChangeRegionState<StateOp::None, StateOp::Clear, false>(
+                        offset, size);
+                }
             });
         }
         for (const auto& [manager, bounds] : locked) {
@@ -164,6 +173,25 @@ public:
             }
             manager->Unlock(bounds);
         });
+    }
+
+    /// Marks region as modified from the CPU after a copy back, where the GPU hasn't modified
+    /// it again since: checked and marked under the region locks, as the GPU thread may mark it
+    /// GPU modified at any time. Returns false if some of it was, which is left as it was.
+    bool TryMarkRegionAsCpuModified(VAddr cpu_addr, u64 size) noexcept {
+        bool all = true;
+        IteratePages(cpu_addr, size, [&all](RegionManager* manager, u64 offset, u64 size) {
+            const auto bounds = manager->GetBounds(offset, size);
+            manager->Lock(bounds);
+            if (manager->template IsRegionModified<Type::GPU>(offset, size)) {
+                all = false;
+            } else {
+                manager->template ChangeRegionState<StateOp::Set, StateOp::None, false>(offset,
+                                                                                        size);
+            }
+            manager->Unlock(bounds);
+        });
+        return all;
     }
 
     /// Removes all protection from a page and ensures GPU data has been flushed if requested

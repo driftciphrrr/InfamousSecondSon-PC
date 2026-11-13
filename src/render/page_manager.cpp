@@ -486,8 +486,17 @@ struct SignalImpl : public PageManager::Impl {
         }
         auto* memory = Core::Memory::Instance();
         auto& impl = memory->GetAddressSpace();
-        ASSERT_MSG(perms != Core::MemoryPermission::Write,
-                   "Attempted to protect region as write-only which is not a valid permission");
+        if (perms == Core::MemoryPermission::Write) [[unlikely]] {
+            // Watched for reads but not writes: a race between a copy back and the GPU marking
+            // the page again. Fully protected, the next access faults and copies it back.
+            static std::atomic<u32> warned{0};
+            if (warned.fetch_add(1, std::memory_order_relaxed) < 16) {
+                LOG_WARNING(Render, "Write-only protection asked for {:#x} ({:#x} bytes), "
+                                    "protected fully instead",
+                            address, size);
+            }
+            perms = Core::MemoryPermission::None;
+        }
         impl.Protect(address, size, perms);
     }
 

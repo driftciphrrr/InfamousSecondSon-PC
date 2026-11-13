@@ -126,7 +126,14 @@ GraphicsPipeline::GraphicsPipeline(
     // at 2K) on a pass without colour writes: the pipeline gets no fragment stage, so the GPU
     // only tests and writes depth. Not with discard (NVIDIA's clip distance emulation is one),
     // outputs, resources or a written colour attachment. INFAMOUS_DEPTH_ONLY=0 keeps it.
-    if (const auto* fs = infos[u32(Shader::SwStage::Fragment)]; fs && IsDepthOnly(*fs)) {
+    // NVIDIA's clip distance emulation (user clip planes too) discards in the pixel shader from
+    // runtime info, not from the shader's own code (fs.has_discard): left out, nothing clipped.
+    // The water reflection's depth pre-pass wrote the water tower's legs under the water, and
+    // every later reflection draw failed the depth test there (black lattice on the water, 11-13).
+    const bool fs_clips =
+        runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation;
+    if (const auto* fs = infos[u32(Shader::SwStage::Fragment)];
+        fs && !fs_clips && IsDepthOnly(*fs)) {
         inputs.modules[u32(Shader::SwStage::Fragment)] = vk::ShaderModule{};
         static std::atomic<u32> logged{0};
         if (logged++ < 4) {

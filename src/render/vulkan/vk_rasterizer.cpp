@@ -3952,7 +3952,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             bound_images.emplace_back(image_id);
 
             auto& image = texture_cache.GetImage(image_id);
-            if (image.usage.render_target) {
+            if (image.usage.render_target || image.usage.depth_target) {
                 if (const auto name = Trace::ImageToDump(image.info.guest_address)) {
                     texture_cache.DumpForTrace(image_id, *name, Trace::image_folder);
                 }

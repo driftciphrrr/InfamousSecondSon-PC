@@ -93,6 +93,8 @@ u32 ToDxgi(vk::Format format) {
         return 10;
     case vk::Format::eA2B10G10R10UnormPack32:
         return 24;
+    case vk::Format::eR32Sfloat:
+        return 41;
     default:
         return 0;
     }
@@ -410,8 +412,10 @@ bool Dumpable(const Image& image, u32 max_size = MaxDumpSize) {
     const auto& info = image.info;
     return info.resources.layers == 1 && info.size.width >= 8 && info.size.height >= 8 &&
            info.size.width <= max_size && info.size.height <= max_size &&
-           bool(image.aspect_mask & vk::ImageAspectFlagBits::eColor) &&
-           vk::componentCount(info.pixel_format) != 0;
+           ((bool(image.aspect_mask & vk::ImageAspectFlagBits::eColor) &&
+             vk::componentCount(info.pixel_format) != 0) ||
+            info.pixel_format == vk::Format::eD32Sfloat ||
+            info.pixel_format == vk::Format::eD32SfloatS8Uint);
 }
 } // Anonymous namespace
 
@@ -478,7 +482,11 @@ void TextureReplacer::Dump(Image& image, u64 hash) {
 bool TextureReplacer::WriteDump(Image& image, u64 hash, const std::filesystem::path& folder,
                                 u64 max_pending) {
     const auto& info = image.info;
-    const auto format = info.pixel_format;
+    // Depth maps (frame traces: the shadow atlas) are saved as their depth, a float .dds.
+    const bool depth = info.pixel_format == vk::Format::eD32Sfloat ||
+                       info.pixel_format == vk::Format::eD32SfloatS8Uint;
+    const auto format = depth ? vk::Format::eR32Sfloat : info.pixel_format;
+    const auto aspect = depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor;
     const u32 width = info.size.width;
     const u32 height = info.size.height;
     // Skipped while the writer is behind; dumped when next loaded.
@@ -486,7 +494,8 @@ bool TextureReplacer::WriteDump(Image& image, u64 hash, const std::filesystem::p
     if (pending_bytes->load(std::memory_order_relaxed) + job_bytes > max_pending) {
         return false;
     }
-    const bool blit = instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eBlitSrc);
+    const bool blit =
+        !depth && instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eBlitSrc);
     if (!ToDxgi(format) && !blit) {
         return false;
     }
@@ -500,7 +509,7 @@ bool TextureReplacer::WriteDump(Image& image, u64 hash, const std::filesystem::p
     job->format = format;
     job->width = width;
     job->height = height;
-    job->num_mips = info.resources.levels;
+    job->num_mips = depth ? 1 : info.resources.levels;
     job->dxgi_format = ToDxgi(format);
     job->mip0_bytes = MipBytes(format, width, height, 0);
 
@@ -518,7 +527,7 @@ bool TextureReplacer::WriteDump(Image& image, u64 hash, const std::filesystem::p
                 .bufferRowLength = 0,
                 .bufferImageHeight = 0,
                 .imageSubresource{
-                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .aspectMask = aspect,
                     .mipLevel = mip,
                     .baseArrayLayer = 0,
                     .layerCount = 1,

@@ -812,7 +812,13 @@ void PipelineCache::BuildRegisterKey(bool db_enabled, bool skip_cb_binding) {
                              ? regs.depth_buffer.stencil_info.format
                              : AmdGpu::DepthBuffer::StencilFormat::Invalid;
     key.depth_clamp_enable = !regs.depth_render_override.disable_viewport_clamp;
-    key.depth_clip_enable = regs.clipper_control.ZclipEnable();
+    // Vulkan clips depth at both planes or neither. A game that turns off only the far clip (an
+    // infinite far plane) still needs the near one: the water's reflection camera puts its near
+    // plane on the water, and without it everything under the water (the water tower's legs)
+    // was drawn clamped over the reflection (11-13 Salmon Bay trace). ab_test = near_clip.
+    key.depth_clip_enable =
+        regs.clipper_control.ZclipEnable() ||
+        (!regs.clipper_control.zclip_near_disable && AB_TEST_ON("near_clip"));
     key.clip_space = regs.clipper_control.clip_space;
     key.provoking_vtx_last = regs.polygon_control.provoking_vtx_last;
     key.prim_type = DiagQuadTris() && regs.primitive_type == AmdGpu::PrimitiveType::QuadList

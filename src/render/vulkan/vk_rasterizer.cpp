@@ -1750,6 +1750,23 @@ void Rasterizer::TraceDraw(const GraphicsPipeline* pipeline, std::string_view ki
         count, regs.num_instances.NumInstances(),
         magic_enum::enum_name(regs.color_control.mode));
     const auto& key = pipeline->GetGraphicsKey();
+    {
+        const auto& cc = regs.clipper_control;
+        out += fmt::format("\n  clip ucp {:#x} disable {} near off {} far off {} space {} | "
+                           "depth clip {} clamp {}",
+                           u32{cc.user_clip_plane_enable}, u32{cc.clip_disable},
+                           u32{cc.zclip_near_disable}, u32{cc.zclip_far_disable},
+                           magic_enum::enum_name(cc.clip_space), bool(key.depth_clip_enable),
+                           bool(key.depth_clamp_enable));
+        for (u32 i = 0; i < AmdGpu::NUM_CLIP_PLANES; ++i) {
+            if (cc.user_clip_plane_enable & (1u << i)) {
+                const auto& p = regs.clip_user_data[i];
+                out += fmt::format(" plane{} ({:.3f} {:.3f} {:.3f} {:.3f})", i,
+                                   std::bit_cast<float>(p.data_x), std::bit_cast<float>(p.data_y),
+                                   std::bit_cast<float>(p.data_z), std::bit_cast<float>(p.data_w));
+            }
+        }
+    }
     for (u32 cb = 0; cb < std::bit_width(key.mrt_mask); ++cb) {
         const auto& [image_id, desc] = cb_descs[cb];
         if (!image_id) {

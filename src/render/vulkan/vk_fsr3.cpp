@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// FSR 3.1 through the FFX API (vk_fsr3.h). Only AMD's MIT-licensed headers are compiled in; the
-// DLL is loaded at run time, so the exe starts without it.
+// AMD FSR through the FFX API of AMD's FSR SDK 2.4 (vk_fsr3.h): FSR 4 upscaling where the GPU and
+// driver have it (RX 7000/9000 and others the SDK lists, Adrenalin 26.10.1 or later for Vulkan),
+// FSR 3.1 elsewhere; AMD's loader picks. Only AMD's MIT-licensed headers are compiled in; the
+// DLLs are loaded at run time, so the exe starts without them.
 
 #include <algorithm>
 #include <chrono>
@@ -18,11 +20,12 @@
 // First: vk_common.h sets up Vulkan (its beta extensions) before the FFX headers include it.
 #include "render/vulkan/vk_fsr3.h"
 
-#include <ffx_api/ffx_api.h>
-#include <ffx_api/ffx_api_loader.h>
-#include <ffx_api/ffx_framegeneration.h>
-#include <ffx_api/ffx_upscale.h>
-#include <ffx_api/vk/ffx_api_vk.h>
+#include <ffx_api.h>
+#include <ffx_api_loader.h>
+#include <ffx_framegeneration.h>
+#include <ffx_upscale.h>
+#include <vk/ffx_api_framegeneration_vk.h>
+#include <vk/ffx_api_vk.h>
 
 #include "common/logging/log.h"
 #include "render/game_menu.h"
@@ -172,10 +175,24 @@ FfxApiResource MakeResource(const Dlss::EvalImage& image, u32 state, u32 usage) 
 ffxCreateBackendVKDesc BackendDesc() {
     ffxCreateBackendVKDesc backend{};
     backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
-    backend.vkDevice = g_device;
-    backend.vkPhysicalDevice = g_physical;
-    backend.vkDeviceProcAddr = &GetDeviceProcAddr;
+    backend.deviceContext.vkDevice = g_device;
+    backend.deviceContext.vkPhysicalDevice = g_physical;
+    backend.deviceContext.vkDeviceProcAddr = &GetDeviceProcAddr;
     return backend;
+}
+
+/// The upscaler AMD's loader picked for this GPU and driver ("FSR 4.1.2", "FSR 3.1.5"...): shown in
+/// PC settings and logged, the one way to tell FSR 4 from the FSR 3.1 fallback.
+std::mutex g_provider_mutex;
+std::string g_provider_name;
+
+std::string QueryProviderName(ffxContext& context) {
+    ffxQueryGetProviderVersion query{};
+    query.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+    if (g_ffx.Query(&context, &query.header) != FFX_API_RETURN_OK || !query.versionName) {
+        return {};
+    }
+    return query.versionName;
 }
 
 // Camera values the game doesn't hand over: FSR uses them for depth-based heuristics only. With
@@ -223,10 +240,17 @@ bool MakeUpscaleContext(VkExtent2D size) {
     Retire(g_upscale);
     size = AtLeastWindow(size);
     ffxCreateBackendVKDesc backend = BackendDesc();
+    // The API version built against: without it the loader keeps to what older builds had.
+    ffxCreateContextDescUpscaleVersion version{};
+    version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
+    version.header.pNext = &backend.header;
+    version.version = FFX_UPSCALER_VERSION;
     ffxCreateContextDescUpscale desc{};
     desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-    desc.header.pNext = &backend.header;
-    desc.flags = FFX_UPSCALE_ENABLE_DEPTH_INVERTED |
+    desc.header.pNext = &version.header;
+    // The frame is tonemapped sRGB (the dispatch says which curve): FSR 4 wants that known when
+    // its context is made.
+    desc.flags = FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE |
                  (DebugChecks() ? FFX_UPSCALE_ENABLE_DEBUG_CHECKING : 0u);
     // The game renders at most the window size (native).
     desc.maxRenderSize = {size.width, size.height};
@@ -240,7 +264,15 @@ bool MakeUpscaleContext(VkExtent2D size) {
         return false;
     }
     g_upscale_size = size;
-    LOG_INFO(Render_Vulkan, "FSR 3: upscaling to {}x{}", size.width, size.height);
+    std::string provider = QueryProviderName(g_upscale);
+    if (provider.empty()) {
+        provider = "FSR";
+    }
+    LOG_INFO(Render_Vulkan, "FSR: {} upscaling to {}x{}", provider, size.width, size.height);
+    {
+        std::scoped_lock lock{g_provider_mutex};
+        g_provider_name = std::move(provider);
+    }
     return true;
 }
 
@@ -383,6 +415,11 @@ VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
 
 } // Anonymous namespace
 
+std::string ProviderName() {
+    std::scoped_lock lock{g_provider_mutex};
+    return g_provider_name;
+}
+
 bool Wanted() {
     static const bool wanted = [] {
         const char* v = std::getenv("INFAMOUS_UPSCALER");
@@ -427,14 +464,21 @@ bool Startup() {
     }
     const char* fg_env = std::getenv("INFAMOUS_FSR3_FG");
     g_fg_user.store(fg_env && fg_env[0] == '1', std::memory_order_relaxed);
-    const auto dll = ExeDir() / "amd_fidelityfx_vk.dll";
+    // AMD's loader, which loads the upscaler and frame generation DLLs from next to the exe.
+    const auto dll = ExeDir() / DllName;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(dll, ec)) {
         LOG_WARNING(Render_Vulkan,
-                    "FSR 3: {} not found, the game's own anti-aliasing stays (the DLL comes with "
-                    "the build; put it next to the exe)",
+                    "FSR: {} not found, the game's own anti-aliasing stays (the DLLs come with "
+                    "the build; put them next to the exe)",
                     dll.string());
         return false;
+    }
+    for (const char* effect :
+         {"amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_framegeneration_vk.dll"}) {
+        if (!std::filesystem::is_regular_file(ExeDir() / effect, ec)) {
+            LOG_WARNING(Render_Vulkan, "FSR: {} not next to the exe", effect);
+        }
     }
     g_module = LoadLibraryW(dll.wstring().c_str());
     if (!g_module) {
@@ -453,6 +497,10 @@ bool Startup() {
     LOG_INFO(Render_Vulkan, "FSR 3: {} loaded (frame generation {} at start)", dll.string(),
              g_fg_user.load(std::memory_order_relaxed) ? "on" : "off");
     return true;
+}
+
+bool Loaded() {
+    return g_loaded;
 }
 
 Dlss::ExtraQueues RequiredQueues() {

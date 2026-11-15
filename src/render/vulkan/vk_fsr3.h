@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// AMD FSR 3.1 upscaling and frame generation through AMD's signed amd_fidelityfx_vk.dll
-// (FidelityFX SDK 1.1.4, MIT; externals/fidelityfx), loaded at run time from next to the exe.
+// AMD FSR upscaling and frame generation through AMD's signed DLLs of the FSR SDK 2.4
+// (externals/fidelityfx): amd_fidelityfx_loader_vk.dll, loaded at run time from next to the exe,
+// and the upscaler and frame generation DLLs it loads from there. FSR 4 where the GPU and driver
+// have it, FSR 3.1 elsewhere (ProviderName says which). The names (Fsr3, settings.ini fsr3) stay.
 // settings.ini fsr3 (INFAMOUS_UPSCALER = fsr3) puts it in Streamline's place behind vk_dlss.h:
 // the same resolve hook, render size and HUD layer, any GPU. Frame generation (fsr3_fg = on,
 // INFAMOUS_FSR3_FG = 1) replaces the swapchain with FFX's, which presents a generated frame
@@ -12,12 +14,19 @@
 
 #include <atomic>
 #include <mutex>
+#include <string>
 
 #include "common/types.h"
 #include "render/vulkan/vk_common.h"
 #include "render/vulkan/vk_dlss.h"
 
 namespace Render::Vk::Fsr3 {
+
+/// AMD's loader DLL, next to the exe.
+inline constexpr const char* DllName = "amd_fidelityfx_loader_vk.dll";
+
+/// The upscaler AMD's loader picked ("FSR 4.1.2", "FSR 3.1.5"...) once one ran; empty before.
+std::string ProviderName();
 
 /// settings.ini fsr3 picked FSR 3 at start (INFAMOUS_UPSCALER = fsr3).
 bool Wanted();
@@ -40,6 +49,8 @@ void BeforeSwapchainChange();
 
 /// Instance creation: loads the DLL. False = not there or not loadable.
 bool Startup();
+/// Startup loaded the DLL: the device gets what FSR 4 runs on, when the GPU has it.
+bool Loaded();
 /// The queues frame generation needs of the graphics family besides ours and Streamline's.
 Dlss::ExtraQueues RequiredQueues();
 /// After the device and its queues exist; true when FSR 3 can run.

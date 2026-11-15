@@ -734,6 +734,42 @@ bool Instance::CreateDevice() {
         }
     }
 
+    // AMD FSR 4 (vk_fsr3.h): its ML upscaler runs on cooperative matrices, and on FP8 ones where
+    // the GPU has them (RX 9000), as AMD's own sample device enables. Only with FSR's DLLs loaded;
+    // without these AMD's loader runs FSR 3.1 instead. After DLSS's, so its fallback below drops
+    // them too.
+    bool fsr4_cooperative_matrix = false;
+    bool fsr4_float8 = false;
+    const auto room_for_extension = [&] {
+        return enabled_extensions.size() < enabled_extensions.capacity();
+    };
+    if (dlss_device && Fsr3::Loaded() &&
+        std::ranges::find(available_extensions, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) !=
+            available_extensions.end() &&
+        room_for_extension()) {
+        const auto chain =
+            physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                         vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>();
+        fsr4_cooperative_matrix =
+            chain.get<vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>().cooperativeMatrix &&
+            add_extension(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    }
+    if (fsr4_cooperative_matrix &&
+        std::ranges::find(available_extensions, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME) !=
+            available_extensions.end() &&
+        room_for_extension()) {
+        const auto chain = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                                        vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
+        const auto& float8 = chain.get<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
+        fsr4_float8 = float8.shaderFloat8 && float8.shaderFloat8CooperativeMatrix &&
+                      add_extension(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+    }
+    if (dlss_device && Fsr3::Loaded()) {
+        LOG_INFO(Render_Vulkan, "FSR: cooperative matrices {}, FP8 {} (FSR 4 needs the first)",
+                 fsr4_cooperative_matrix ? "on" : "not on this GPU",
+                 fsr4_float8 ? "on" : "not on this GPU");
+    }
+
     const auto family_properties = physical_device.getQueueFamilyProperties();
     if (family_properties.empty()) {
         LOG_CRITICAL(Render_Vulkan, "Physical device reported no queues.");
@@ -977,6 +1013,13 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceMultiDrawFeaturesEXT{
             .multiDraw = true,
         },
+        vk::PhysicalDeviceCooperativeMatrixFeaturesKHR{
+            .cooperativeMatrix = true,
+        },
+        vk::PhysicalDeviceShaderFloat8FeaturesEXT{
+            .shaderFloat8 = true,
+            .shaderFloat8CooperativeMatrix = true,
+        },
     };
 
     if (!custom_border_color) {
@@ -1037,6 +1080,12 @@ bool Instance::CreateDevice() {
     if (!address_binding_report) {
         device_chain.unlink<vk::PhysicalDeviceAddressBindingReportFeaturesEXT>();
     }
+    if (!fsr4_cooperative_matrix) {
+        device_chain.unlink<vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>();
+    }
+    if (!fsr4_float8) {
+        device_chain.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
+    }
 
     // VK_NVX_binary_import (DLSS) needs free address space below 1 TB, held out of the game's
     // until now (Core::ReleaseDriverVaHole).
@@ -1057,6 +1106,15 @@ bool Instance::CreateDevice() {
                     vk::to_string(device_result));
         dlss_device = false;
         enabled_extensions.resize(dlss_extensions_from);
+        // FSR 4's extensions came after DLSS's: gone with them, and their features.
+        if (fsr4_cooperative_matrix) {
+            device_chain.unlink<vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>();
+            fsr4_cooperative_matrix = false;
+        }
+        if (fsr4_float8) {
+            device_chain.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
+            fsr4_float8 = false;
+        }
         auto& device_ci = device_chain.get<vk::DeviceCreateInfo>();
         device_ci.enabledExtensionCount = static_cast<u32>(enabled_extensions.size());
         device_ci.ppEnabledExtensionNames = enabled_extensions.data();

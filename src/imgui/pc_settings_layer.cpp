@@ -189,13 +189,13 @@ bool DlssRunning() {
     return Render::Vk::Dlss::Enabled() && Render::Vk::Dlss::g_ready.load(std::memory_order_relaxed);
 }
 
-/// AMD's FSR 3 DLL is next to the exe (render/vulkan/vk_fsr3.h).
+/// AMD's FSR loader DLL is next to the exe (render/vulkan/vk_fsr3.h).
 bool Fsr3Files() {
     static const bool present = [] {
         const char* dir = SDL_GetBasePath(); // The exe's folder.
         std::error_code ec;
         return dir && std::filesystem::is_regular_file(
-                          std::filesystem::u8path(dir) / "amd_fidelityfx_vk.dll", ec);
+                          std::filesystem::u8path(dir) / "amd_fidelityfx_loader_vk.dll", ec);
     }();
     return present;
 }
@@ -300,10 +300,11 @@ void BuildRows() {
         }
     }
     if (has_fsr3) {
-        g_rows.push_back({TabDlss, "Advanced", "fsr3", "AMD FSR 3",
-                          "AMD's upscaling and anti-aliasing, on any graphics card. Native renders "
-                          "the whole screen; Quality 67%, Balanced 58%, Performance 50% per side. "
-                          "Not with DLSS.",
+        g_rows.push_back({TabDlss, "Advanced", "fsr3", "AMD FSR",
+                          "AMD's upscaling and anti-aliasing: FSR 4 on Radeon RX 7000/9000 with a "
+                          "current driver, FSR 3.1 on any other card. Native renders the whole "
+                          "screen; Quality 67%, Balanced 58%, Performance 50% per side. Not with "
+                          "DLSS.",
                           {"off", "native", "quality", "balanced", "performance"},
                           {"Off", "Native", "Quality", "Balanced", "Performance"}, true});
         if (Fsr3::FrameGenAvailable()) {
@@ -888,9 +889,9 @@ void DrawPage(const ImGuiViewport* viewport) {
         list->AddText(font, 26.0f * s, f(160, 300 + slide), C(White, 0.85f),
                       "The picture settings are on the DLSS / FSR tab while an upscaler runs.");
     } else if (rows.empty()) {
-        // The DLSS / FSR tab: no RTX card and no FSR 3 DLL.
-        const char* lines[] = {"NVIDIA DLSS needs a GeForce RTX graphics card, and AMD FSR 3",
-                               "amd_fidelityfx_vk.dll next to the game. This PC renders with",
+        // The DLSS / FSR tab: no RTX card and no FSR DLLs.
+        const char* lines[] = {"NVIDIA DLSS needs a GeForce RTX graphics card, and AMD FSR its",
+                               "amd_fidelityfx_*_vk.dll files next to the game. This PC renders with",
                                "Render Resolution and AMD FSR 1 instead (Graphics tab)."};
         float y = 300.0f;
         for (const char* line : lines) {

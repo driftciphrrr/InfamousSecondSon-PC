@@ -1011,7 +1011,7 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
         return v;
     };
     // FSR 3 (app_settings.cpp fsr3) takes DLSS's place when on: any GPU, AMD's DLL by the exe.
-    const bool fsr3_files = HasFile(dlss_dir.parent_path(), "amd_fidelityfx_vk.dll");
+    const bool fsr3_files = HasFile(dlss_dir.parent_path(), "amd_fidelityfx_loader_vk.dll");
     const auto fsr3_mode = [&]() -> std::string {
         const Option* o = find_option("fsr3");
         std::string v = Lower(o ? get(*o) : std::string{"off"});

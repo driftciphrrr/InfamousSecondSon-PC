@@ -1200,10 +1200,16 @@ add_custom_command(TARGET InfamousSecondSon POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/app/resources/tex_replace"
         "$<TARGET_FILE_DIR:InfamousSecondSon>/tex_replace"
-    # FSR 3 (settings.ini fsr3), loaded from next to the exe.
+    # AMD FSR (settings.ini fsr3): the loader DLL, which finds the two effect DLLs next to the exe,
+    # and AMD's licence for them.
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/externals/fidelityfx/bin/amd_fidelityfx_vk.dll"
-        "$<TARGET_FILE_DIR:InfamousSecondSon>/amd_fidelityfx_vk.dll")
+        "${CMAKE_CURRENT_SOURCE_DIR}/externals/fidelityfx/bin/amd_fidelityfx_loader_vk.dll"
+        "${CMAKE_CURRENT_SOURCE_DIR}/externals/fidelityfx/bin/amd_fidelityfx_upscaler_vk.dll"
+        "${CMAKE_CURRENT_SOURCE_DIR}/externals/fidelityfx/bin/amd_fidelityfx_framegeneration_vk.dll"
+        "$<TARGET_FILE_DIR:InfamousSecondSon>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/externals/fidelityfx/bin/LICENSE.md"
+        "$<TARGET_FILE_DIR:InfamousSecondSon>/amd_fidelityfx_LICENSE.md")
 
 if (NOT MSVC)
     target_compile_options(infamous_engine PUBLIC -Wno-invalid-offsetof)
@@ -1214,8 +1220,12 @@ add_compile_definitions(BOOST_ASIO_STANDALONE)
 target_include_directories(infamous_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # NVIDIA Streamline's MIT-licensed headers for DLSS (vk_dlss.cpp); its DLLs are loaded at run time.
 target_include_directories(infamous_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/externals/streamline-sdk/include)
-# AMD FidelityFX API headers (MIT) for FSR 3 (vk_fsr3.cpp); amd_fidelityfx_vk.dll is loaded at run time.
-target_include_directories(infamous_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/externals/fidelityfx/include)
+# AMD FSR SDK 2.4 API headers (MIT) for FSR (vk_fsr3.cpp), in the SDK's layout; the DLLs are loaded
+# at run time.
+target_include_directories(infamous_engine PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/externals/fidelityfx/api/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/externals/fidelityfx/upscalers/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/externals/fidelityfx/framegeneration/include)
 
 # Shaders sources
 set(HOST_SHADERS_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/src/render/host_shaders)

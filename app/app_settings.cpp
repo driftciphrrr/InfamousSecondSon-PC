@@ -684,8 +684,9 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         _putenv_s("INFAMOUS_DLSS_FG", "never");
     }
     // fsr3 = off (default), native (anti-aliasing at the game's resolution), quality, balanced or
-    // performance: AMD FSR 3.1 in DLSS's place, on any GPU (render/vulkan/vk_fsr3.h). Needs
-    // amd_fidelityfx_vk.dll next to the exe. It takes the DLSS path (the game's resolve, render
+    // performance: AMD FSR (4 where the GPU has it, else 3.1) in DLSS's place, on any GPU
+    // (render/vulkan/vk_fsr3.h). Needs amd_fidelityfx_loader_vk.dll and its effect DLLs next to
+    // the exe. It takes the DLSS path (the game's resolve, render
     // size and HUD layer), and FSR 1 off as FSR 3 upscales already. Both upscalers load at start
     // whatever these say; PC settings switches between them while playing. If both are set FSR 3
     // wins, and only one upscaler's frame generation can be on.

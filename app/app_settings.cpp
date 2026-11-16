@@ -468,6 +468,15 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         it != values.end() && !it->second.empty()) {
         _putenv_s("INFAMOUS_SKIP_VS", it->second.c_str());
     }
+    // host_passes = post_blur,... (or all) makes those game passes natively; host_pass_probe =
+    // <ps hash>[@<rt0 address>] fills that pass's target with magenta (pass_replace.h).
+    for (const auto& [key, env] : {std::pair{"host_passes", "INFAMOUS_HOST_PASSES"},
+                                   std::pair{"host_pass_probe", "INFAMOUS_HOST_PASS_PROBE"}}) {
+        if (const auto it = values.find(key);
+            it != values.end() && !it->second.empty() && !std::getenv(env)) {
+            _putenv_s(env, it->second.c_str());
+        }
+    }
     // gpu_profile = true times every draw and dispatch on the GPU and logs the costliest shaders
     // every 10 s. Slows the GPU while on, so like gpu_diagnostics it is only read if added.
     // gpu_profile = sampled times one frame in 500 only (a slightly slower frame every few

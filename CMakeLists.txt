@@ -969,6 +969,9 @@ set(VIDEO_CORE src/render/amdgpu/cb_db_extent.h
                src/render/vulkan/vk_swapchain.h
                src/render/vulkan/host_passes/fsr_pass.cpp
                src/render/vulkan/host_passes/fsr_pass.h
+               src/render/vulkan/host_passes/game_passes.cpp
+               src/render/vulkan/host_passes/pass_replace.cpp
+               src/render/vulkan/host_passes/pass_replace.h
                src/render/vulkan/host_passes/pp_pass.cpp
                src/render/vulkan/host_passes/pp_pass.h
                src/render/texture_cache/blit_helper.cpp

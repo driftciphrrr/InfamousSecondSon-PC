@@ -1,0 +1,949 @@
+// SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// The game's passes made natively (pass_replace.h), each reading and writing the images the
+// game's own draw would.
+
+#include <cmath>
+#include <cstring>
+#include <utility>
+#include <initializer_list>
+#include <span>
+#include <vector>
+#include <string_view>
+#include <unordered_map>
+
+#include "common/assert.h"
+#include "common/logging/log.h"
+#include "render/amdgpu/liverpool.h"
+#include "render/host_shaders/fs_tri_vert.h"
+#include "render/host_shaders/bloom_blur7_frag.h"
+#include "render/host_shaders/depth_haze_frag.h"
+#include "render/host_shaders/motion_composite_frag.h"
+#include "render/host_shaders/motion_gather_frag.h"
+#include "render/host_shaders/motion_prep_frag.h"
+#include "render/host_shaders/motion_tile_max_frag.h"
+#include "render/host_shaders/bloom_add_frag.h"
+#include "render/host_shaders/copy_scaled_frag.h"
+#include "render/host_shaders/tonemap_frag.h"
+#include "render/host_shaders/post_blur7_frag.h"
+#include "render/texture_cache/image_view.h"
+#include "render/texture_cache/texture_cache.h"
+#include "render/vulkan/host_passes/pass_replace.h"
+#include "render/vulkan/vk_instance.h"
+#include "render/vulkan/vk_platform.h"
+#include "render/vulkan/vk_runtime.h"
+#include "render/vulkan/vk_scheduler.h"
+#include "render/vulkan/vk_shader_util.h"
+#include "shader_translator/info.h"
+
+namespace Render::Vk::PassReplace {
+
+namespace {
+
+/// An image a full-screen pass samples, as the game's draw binds it.
+struct Input {
+    Render::Image* image;
+    vk::ImageView view;
+
+    bool IsDepth() const {
+        return static_cast<bool>(image->info.props.is_depth);
+    }
+    vk::ImageLayout Layout() const {
+        return IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                         : vk::ImageLayout::eShaderReadOnlyOptimal;
+    }
+};
+
+/// How a full-screen pass writes its target.
+enum class Blend {
+    Off,
+    /// colour SrcAlpha * src + (1 - SrcAlpha) * dst, alpha 0 (as the game's composites).
+    AlphaOverZeroAlpha,
+    /// colour src + dst, alpha 0 (as the game's bloom add).
+    AddZeroAlpha,
+};
+
+/// A full-screen pass: fs_tri.vert, one fragment shader reading combined image samplers at
+/// bindings 0.. (push descriptors) with push constants, writing one colour target.
+struct FullscreenPass {
+    vk::UniqueDescriptorSetLayout set_layout;
+    vk::UniquePipelineLayout layout;
+    std::vector<vk::UniqueSampler> samplers;
+    Blend blend_mode = Blend::Off;
+    std::unordered_map<vk::Format, vk::UniquePipeline> pipelines;
+
+    /// One sampler (filter) per input, clamped to the edge.
+    void Create(vk::Device device, u32 push_size, std::initializer_list<vk::Filter> filters,
+                Blend blend = Blend::Off) {
+        std::vector<Sampling> sampling;
+        for (const vk::Filter filter : filters) {
+            sampling.push_back({filter, vk::SamplerAddressMode::eClampToEdge});
+        }
+        Create(device, push_size, sampling, blend);
+    }
+
+    struct Sampling {
+        vk::Filter filter;
+        vk::SamplerAddressMode address;
+        /// With eClampToBorder: transparent black outside.
+    };
+
+    void Create(vk::Device device, u32 push_size, std::span<const Sampling> sampling,
+                Blend blend = Blend::Off) {
+        blend_mode = blend;
+        std::vector<vk::DescriptorSetLayoutBinding> bindings;
+        for (const auto [filter, address] : sampling) {
+            bindings.push_back({
+                .binding = static_cast<u32>(bindings.size()),
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eFragment,
+            });
+            samplers.push_back(Check<"create host pass sampler">(device.createSamplerUnique({
+                .magFilter = filter,
+                .minFilter = filter,
+                .mipmapMode = vk::SamplerMipmapMode::eNearest,
+                .addressModeU = address,
+                .addressModeV = address,
+                .addressModeW = address,
+                .maxLod = 0.0f,
+                .borderColor = vk::BorderColor::eFloatTransparentBlack,
+            })));
+        }
+        set_layout = Check<"create host pass set layout">(device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = static_cast<u32>(bindings.size()),
+            .pBindings = bindings.data(),
+        }));
+        const vk::PushConstantRange push{
+            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+            .offset = 0,
+            .size = push_size,
+        };
+        layout = Check<"create host pass layout">(device.createPipelineLayoutUnique({
+            .setLayoutCount = 1,
+            .pSetLayouts = &*set_layout,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &push,
+        }));
+    }
+
+    vk::Pipeline Get(vk::Device device, vk::Format format, std::span<const u32> fragment_spv,
+                     const char* name) {
+        if (const auto it = pipelines.find(format); it != pipelines.end()) {
+            return *it->second;
+        }
+        const vk::ShaderModule vs = CompileSPV(FS_TRI_VERT, device);
+        const vk::ShaderModule fs = CompileSPV(fragment_spv, device);
+        ASSERT(vs && fs);
+        SetObjectName(device, fs, name);
+        const std::array stages{
+            vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eVertex, .module = vs, .pName = "main"},
+            vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eFragment, .module = fs, .pName = "main"},
+        };
+        const vk::PipelineRenderingCreateInfo rendering{
+            .colorAttachmentCount = 1,
+            .pColorAttachmentFormats = &format,
+        };
+        const vk::PipelineVertexInputStateCreateInfo vertex_input{};
+        const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
+            .topology = vk::PrimitiveTopology::eTriangleList,
+        };
+        const vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
+        const vk::PipelineRasterizationStateCreateInfo raster{
+            .polygonMode = vk::PolygonMode::eFill,
+            .cullMode = vk::CullModeFlagBits::eNone,
+            .lineWidth = 1.0f,
+        };
+        const vk::PipelineMultisampleStateCreateInfo multisample{
+            .rasterizationSamples = vk::SampleCountFlagBits::e1,
+        };
+        const bool blended = blend_mode != Blend::Off;
+        const bool add = blend_mode == Blend::AddZeroAlpha;
+        const vk::PipelineColorBlendAttachmentState attachment{
+            .blendEnable = blended,
+            .srcColorBlendFactor = add ? vk::BlendFactor::eOne : vk::BlendFactor::eSrcAlpha,
+            .dstColorBlendFactor = add ? vk::BlendFactor::eOne : vk::BlendFactor::eOneMinusSrcAlpha,
+            .colorBlendOp = vk::BlendOp::eAdd,
+            .srcAlphaBlendFactor = vk::BlendFactor::eZero,
+            .dstAlphaBlendFactor = vk::BlendFactor::eZero,
+            .alphaBlendOp = vk::BlendOp::eAdd,
+            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+        };
+        const vk::PipelineColorBlendStateCreateInfo blend{
+            .attachmentCount = 1,
+            .pAttachments = &attachment,
+        };
+        const std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+        const vk::PipelineDynamicStateCreateInfo dynamic{
+            .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
+            .pDynamicStates = dynamic_states.data(),
+        };
+        auto pipeline = Check<"create host pass pipeline">(device.createGraphicsPipelineUnique(
+            {}, vk::GraphicsPipelineCreateInfo{
+                    .pNext = &rendering,
+                    .stageCount = static_cast<u32>(stages.size()),
+                    .pStages = stages.data(),
+                    .pVertexInputState = &vertex_input,
+                    .pInputAssemblyState = &input_assembly,
+                    .pViewportState = &viewport,
+                    .pRasterizationState = &raster,
+                    .pMultisampleState = &multisample,
+                    .pColorBlendState = &blend,
+                    .pDynamicState = &dynamic,
+                    .layout = *layout,
+                }));
+        device.destroyShaderModule(vs);
+        device.destroyShaderModule(fs);
+        LOG_INFO(Render_Vulkan, "Host pass pipeline {} for {}", name, vk::to_string(format));
+        return *pipelines.emplace(format, std::move(pipeline)).first->second;
+    }
+
+    /// Draws it: `inputs` sampled at bindings 0.., into `dst`'s view as the game's target. All
+    /// are put in their layouts here; `dst` is marked written by the GPU.
+    void Draw(Host& host, std::span<const Input> inputs, Render::Image& dst,
+              const Render::ImageViewInfo& dst_view_info, vk::Pipeline pipeline,
+              const void* push, u32 push_size) {
+        ASSERT(inputs.size() == samplers.size());
+        host.scheduler.EndRendering();
+        for (const Input& input : inputs) {
+            host.runtime.Transit(input.image, input.Layout(),
+                                 vk::PipelineStageFlagBits2::eFragmentShader,
+                                 vk::AccessFlagBits2::eShaderRead);
+        }
+        host.runtime.Transit(&dst, vk::ImageLayout::eColorAttachmentOptimal,
+                             vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                             vk::AccessFlagBits2::eColorAttachmentWrite |
+                                 vk::AccessFlagBits2::eColorAttachmentRead);
+        host.runtime.FlushBarriers();
+        const vk::ImageView dst_view = *dst.FindView(dst_view_info).image_view;
+        const u32 width = dst.info.size.width;
+        const u32 height = dst.info.size.height;
+
+        const vk::RenderingAttachmentInfo attachment{
+            .imageView = dst_view,
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eLoad,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+        };
+        std::array<vk::DescriptorImageInfo, 8> image_infos{};
+        std::array<vk::WriteDescriptorSet, 8> writes{};
+        ASSERT(inputs.size() <= image_infos.size());
+        for (u32 i = 0; i < inputs.size(); ++i) {
+            image_infos[i] = {
+                .sampler = *samplers[i],
+                .imageView = inputs[i].view,
+                .imageLayout = inputs[i].Layout(),
+            };
+            writes[i] = {
+                .dstBinding = i,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                .pImageInfo = &image_infos[i],
+            };
+        }
+        const auto cmdbuf = host.scheduler.CommandBuffer();
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+        cmdbuf.setViewport(0, vk::Viewport{.width = static_cast<float>(width),
+                                           .height = static_cast<float>(height),
+                                           .minDepth = 0.0f,
+                                           .maxDepth = 1.0f});
+        cmdbuf.setScissor(0, vk::Rect2D{.extent = {width, height}});
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *layout, 0,
+                                    std::span{writes.data(), inputs.size()});
+        cmdbuf.pushConstants(*layout, vk::ShaderStageFlagBits::eFragment, 0, push_size, push);
+        cmdbuf.beginRendering(vk::RenderingInfo{
+            .renderArea = {.extent = {width, height}},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &attachment,
+        });
+        cmdbuf.draw(3, 1, 0, 0);
+        cmdbuf.endRendering();
+        // The game's draws bind their own state: nothing may be taken as still bound.
+        host.scheduler.GetDynamicState().Invalidate();
+        dst.flags |= Render::ImageFlagBits::GpuModified;
+        dst.flags &= ~Render::ImageFlagBits::Dirty;
+    }
+};
+
+/// Texture `index` of the game's pixel shader as its draw would bind it: the image and the view
+/// with the T#'s swizzle. Null: not found.
+Render::Image* SampledImage(Host& host, u32 index, vk::ImageView& view) {
+    const auto& ps = host.ps;
+    if (index >= ps.images.size()) {
+        return nullptr;
+    }
+    const auto& image_desc = ps.images[index];
+    const auto tsharp = image_desc.GetSharp(ps);
+    if (tsharp.Address() == 0 || image_desc.is_written) {
+        return nullptr;
+    }
+    Render::TextureCache::ImageDesc desc{tsharp, image_desc};
+    const Render::ImageId id = host.texture_cache.FindImage(desc);
+    if (!id) {
+        return nullptr;
+    }
+    view = *host.texture_cache.FindTexture(id, desc).image_view;
+    return &host.texture_cache.GetImage(id);
+}
+
+/// Floats of constant buffer `index` of a game shader, from dword `dword` on.
+bool ReadConstants(const Shader::Info& stage, u32 index, u32 dword, std::span<float> out) {
+    if (index >= stage.buffers.size()) {
+        return false;
+    }
+    const auto vsharp = stage.buffers[index].GetSharp(stage);
+    const u64 bytes = u64{dword + static_cast<u32>(out.size())} * 4;
+    if (vsharp.base_address == 0 || bytes > vsharp.GetSize()) {
+        return false;
+    }
+    std::memcpy(out.data(), reinterpret_cast<const void*>(vsharp.base_address + dword * 4),
+                out.size() * 4);
+    return true;
+}
+
+bool ReadConstant(const Host& host, u32 index, u32 dword, float& out) {
+    return ReadConstants(host.ps, index, dword, std::span{&out, 1});
+}
+
+/// Whether the game's vertex shader draws the full-screen triangle the post passes draw with,
+/// from a 9-vec4 table in one of its buffers: positions (3,-1) (-1,3) (-1,-1), texcoords
+/// (2,1) (0,-1) (0,1). With it a pixel's texcoord is its position over the target's size, as
+/// the native passes take it.
+bool IsFullscreenTriangle(const Host& host) {
+    static constexpr std::array<float, 32> Expected{
+        3, -1, 0, 1, -1, 3, 0, 1, -1, -1, 0, 1, -1, -1, 0, 1,
+        2, 1,  0, 0, 0,  -1, 0, 0, 0, 1, 0, 0, 0,  1,  0, 0};
+    for (u32 index = 0; index < host.vs.buffers.size(); ++index) {
+        std::array<float, 32> table{};
+        if (!ReadConstants(host.vs, index, 0, table)) {
+            continue;
+        }
+        bool same = true;
+        for (u32 v = 0; v < 3 && same; ++v) {
+            for (u32 c = 0; c < 2; ++c) {
+                same &= table[v * 4 + c] == Expected[v * 4 + c] &&
+                        table[16 + v * 4 + c] == Expected[16 + v * 4 + c];
+            }
+        }
+        if (same) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The colour buffer's export swizzle, a byte per component (CompMapping::Map).
+u32 PackedExportMap(const Draw& draw) {
+    const AmdGpu::CompMapping swizzle = draw.regs.color_buffers[0].Swizzle();
+    u32 packed = 0;
+    for (u32 i = 0; i < 4; ++i) {
+        packed |= swizzle.Map(i) << (i * 8);
+    }
+    return packed;
+}
+
+/// Logs why a pass was left to the game, the first few times.
+template <typename... Args>
+void LeftToGame(u32& count, std::string_view pass, fmt::format_string<Args...> format,
+                Args&&... args) {
+    if (++count <= 8) {
+        LOG_WARNING(Render_Vulkan, "Host pass {}: left to the game, {}", pass,
+                    fmt::format(format, std::forward<Args>(args)...));
+    }
+}
+
+} // Anonymous namespace
+
+bool RunPostBlur(Host& host, const Draw& draw) {
+    struct Push {
+        float step[2];
+        float inv_size[2];
+        u32 export_map[4];
+    };
+    // Kept for the run and never destroyed: static destructors run after the device is gone.
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eNearest});
+        return p;
+    }();
+
+    vk::ImageView src_view{};
+    Render::Image* src = SampledImage(host, 0, src_view);
+    Render::Image* dst = host.color_target(host, 0);
+    Push push{};
+    const u32 width = draw.rt0_width;
+    const u32 height = draw.rt0_height;
+    const char* why = !src                       ? "input image not found"
+                      : !dst                     ? "target image not found"
+                      : src == dst               ? "input is the target"
+                      : width == 0 || height == 0 ? "no target extent"
+                      : dst->info.size.width != width || dst->info.size.height != height
+                          ? "target size differs from the draw's"
+                      : src->info.size.width != width || src->info.size.height != height
+                          ? "input size differs from the target's"
+                      : !ReadConstant(host, 0, 6, push.step[0]) ||
+                              !ReadConstant(host, 0, 7, push.step[1])
+                          ? "constants not read"
+                          : nullptr;
+    if (why) {
+        static u32 missed = 0;
+        if (++missed <= 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "Host pass post_blur: left to the game, {} (draw {}x{}, target {}, input "
+                        "{}, {} buffers, {} images)",
+                        why, width, height,
+                        dst ? fmt::format("{}x{}", dst->info.size.width, dst->info.size.height)
+                            : std::string{"-"},
+                        src ? fmt::format("{}x{}", src->info.size.width, src->info.size.height)
+                            : std::string{"-"},
+                        host.ps.buffers.size(), host.ps.images.size());
+        }
+        return false;
+    }
+    // One texel along one axis, as the game sets it (across, then down); anything else is not
+    // the pass this was made from, and the game's draw runs.
+    const auto close_to = [](float a, float b) { return std::abs(a - b) <= b * 1e-3f; };
+    const bool across = push.step[1] == 0.0f && close_to(push.step[0], 1.0f / width);
+    const bool down = push.step[0] == 0.0f && close_to(push.step[1], 1.0f / height);
+    // The game's shader as translated writes B, G, R, A of its sums: what this pass makes with
+    // the export swizzle 2 1 0 3. Under another swizzle the game's own code swaps, and this
+    // pass would differ, so it is left to the game.
+    const auto& cb = draw.regs.color_buffers[0];
+    const AmdGpu::CompMapping swizzle = cb.Swizzle();
+    for (u32 i = 0; i < 4; ++i) {
+        push.export_map[i] = swizzle.Map(i);
+    }
+    const bool swizzle_ok = push.export_map[0] == 2 && push.export_map[1] == 1 &&
+                            push.export_map[2] == 0 && push.export_map[3] == 3;
+    if (!(across || down) || !swizzle_ok) {
+        static u32 refused = 0;
+        if (++refused <= 4) {
+            LOG_WARNING(Render_Vulkan,
+                        "Host pass post_blur: left to the game (step {} {} at {}x{}, export map "
+                        "{} {} {} {})",
+                        push.step[0], push.step[1], width, height, push.export_map[0],
+                        push.export_map[1], push.export_map[2], push.export_map[3]);
+        }
+        return false;
+    }
+    push.inv_size[0] = 1.0f / static_cast<float>(width);
+    push.inv_size[1] = 1.0f / static_cast<float>(height);
+
+    const Render::ImageViewInfo dst_view_info{cb};
+    const vk::Pipeline pipeline =
+        pass.Get(host.instance.GetDevice(), dst_view_info.format, POST_BLUR7_FRAG, "post_blur7.frag");
+    static bool logged = false;
+    if (!std::exchange(logged, true)) {
+        LOG_INFO(Render_Vulkan,
+                 "Host pass post_blur: {}x{} {}, step {} {}, export map {} {} {} {}",
+                 width, height, vk::to_string(dst_view_info.format),
+                 push.step[0], push.step[1], push.export_map[0], push.export_map[1],
+                 push.export_map[2], push.export_map[3]);
+    }
+    pass.Draw(host, std::array{Input{src, src_view}}, *dst, dst_view_info, pipeline, &push,
+              sizeof(push));
+    return true;
+}
+
+bool RunBloomBlur(Host& host, const Draw& draw) {
+    struct Push {
+        float f[28];
+    };
+    static_assert(sizeof(Push) <= 128);
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eLinear});
+        return p;
+    }();
+    static u32 refused = 0;
+
+    vk::ImageView src_view{};
+    Render::Image* src = SampledImage(host, 0, src_view);
+    Render::Image* dst = host.color_target(host, 0);
+    const u32 width = draw.rt0_width;
+    const u32 height = draw.rt0_height;
+    if (!src || !dst || src == dst) {
+        LeftToGame(refused, "bloom_blur", "{} not found", !src ? "input" : "target");
+        return false;
+    }
+    if (width == 0 || height == 0 || dst->info.size.width != width ||
+        dst->info.size.height != height || src->info.size.width != width ||
+        src->info.size.height != height) {
+        LeftToGame(refused, "bloom_blur", "sizes: draw {}x{}, target {}x{}, input {}x{}", width,
+                   height, dst->info.size.width, dst->info.size.height, src->info.size.width,
+                   src->info.size.height);
+        return false;
+    }
+    if (!IsFullscreenTriangle(host)) {
+        LeftToGame(refused, "bloom_blur", "not the full-screen triangle");
+        return false;
+    }
+    // The vertex shader's taps: offset x, offset y and weight at dwords 4i, 4i+1, 4i+2.
+    std::array<float, 28> taps{};
+    if (!ReadConstants(host.vs, 1, 0, taps)) {
+        LeftToGame(refused, "bloom_blur", "tap constants not read");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / static_cast<float>(width);
+    push.f[1] = 1.0f / static_cast<float>(height);
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    for (u32 i = 0; i < 7; ++i) {
+        push.f[4 + 3 * i] = taps[4 * i];
+        push.f[5 + 3 * i] = taps[4 * i + 1];
+        push.f[6 + 3 * i] = taps[4 * i + 2];
+    }
+
+    const Render::ImageViewInfo dst_view_info{draw.regs.color_buffers[0]};
+    const vk::Pipeline pipeline = pass.Get(host.instance.GetDevice(), dst_view_info.format,
+                                           BLOOM_BLUR7_FRAG, "bloom_blur7.frag");
+    static u32 logged = 0;
+    if (logged < 4 && ++logged) {
+        LOG_INFO(Render_Vulkan,
+                 "Host pass bloom_blur: {}x{} {}, export map {:#010x}, taps ({} {} {}) ({} {} {}) "
+                 "... ({} {} {})",
+                 width, height, vk::to_string(dst_view_info.format), map, push.f[4], push.f[5],
+                 push.f[6], push.f[7], push.f[8], push.f[9], push.f[22], push.f[23], push.f[24]);
+    }
+    pass.Draw(host, std::array{Input{src, src_view}}, *dst, dst_view_info, pipeline, &push,
+              sizeof(push));
+    return true;
+}
+
+bool RunDepthHaze(Host& host, const Draw& draw) {
+    struct Push {
+        float f[8];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push),
+                  {vk::Filter::eNearest, vk::Filter::eLinear}, Blend::AlphaOverZeroAlpha);
+        return p;
+    }();
+    static u32 refused = 0;
+
+    vk::ImageView depth_view{}, blurred_view{};
+    Render::Image* depth = SampledImage(host, 0, depth_view);
+    Render::Image* blurred = SampledImage(host, 1, blurred_view);
+    Render::Image* dst = host.color_target(host, 0);
+    const u32 width = draw.rt0_width;
+    const u32 height = draw.rt0_height;
+    if (!depth || !blurred || !dst || dst == blurred) {
+        LeftToGame(refused, "depth_haze", "{} not found",
+                   !depth ? "depth" : !blurred ? "blurred frame" : "target");
+        return false;
+    }
+    if (!depth->info.props.is_depth || width == 0 || dst->info.size.width != width ||
+        dst->info.size.height != height || depth->info.size.width != width ||
+        depth->info.size.height != height) {
+        LeftToGame(refused, "depth_haze", "images: draw {}x{}, target {}x{}, depth {}x{}{}", width,
+                   height, dst->info.size.width, dst->info.size.height, depth->info.size.width,
+                   depth->info.size.height, depth->info.props.is_depth ? "" : " (not depth)");
+        return false;
+    }
+    if (!IsFullscreenTriangle(host)) {
+        LeftToGame(refused, "depth_haze", "not the full-screen triangle");
+        return false;
+    }
+    std::array<float, 6> c{};
+    if (!ReadConstants(host.ps, 0, 0, c)) {
+        LeftToGame(refused, "depth_haze", "constants not read");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / static_cast<float>(width);
+    push.f[1] = 1.0f / static_cast<float>(height);
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    push.f[3] = c[0];
+    push.f[4] = c[1];
+    push.f[5] = c[2];
+    push.f[6] = c[4];
+    push.f[7] = c[5];
+
+    const Render::ImageViewInfo dst_view_info{draw.regs.color_buffers[0]};
+    const vk::Pipeline pipeline = pass.Get(host.instance.GetDevice(), dst_view_info.format,
+                                           DEPTH_HAZE_FRAG, "depth_haze.frag");
+    static u32 logged = 0;
+    if (logged < 2 && ++logged) {
+        LOG_INFO(Render_Vulkan,
+                 "Host pass depth_haze: {}x{} {}, blurred {}x{}, export map {:#010x}, constants "
+                 "{} {} {} {} {}",
+                 width, height, vk::to_string(dst_view_info.format), blurred->info.size.width,
+                 blurred->info.size.height, map, c[0], c[1], c[2], c[4], c[5]);
+    }
+    pass.Draw(host, std::array{Input{depth, depth_view}, Input{blurred, blurred_view}}, *dst,
+              dst_view_info, pipeline, &push, sizeof(push));
+    return true;
+}
+
+namespace {
+
+/// The pass's target 0, its view as the game's, and its size as the draw's; null target if any
+/// differs.
+Render::Image* Target(Host& host, const Draw& draw, std::string_view name, u32& refused) {
+    Render::Image* dst = host.color_target(host, 0);
+    if (!dst || draw.rt0_width == 0 || dst->info.size.width != draw.rt0_width ||
+        dst->info.size.height != draw.rt0_height) {
+        LeftToGame(refused, name, "target {} (draw {}x{})",
+                   dst ? fmt::format("{}x{}", dst->info.size.width, dst->info.size.height)
+                       : std::string{"not found"},
+                   draw.rt0_width, draw.rt0_height);
+        return nullptr;
+    }
+    if (!IsFullscreenTriangle(host)) {
+        LeftToGame(refused, name, "not the full-screen triangle");
+        return nullptr;
+    }
+    return dst;
+}
+
+/// The game's sampled images 0..N-1, all found and none the target; logs the first missing.
+template <size_t N>
+bool Inputs(Host& host, const Render::Image* dst, std::array<Input, N>& inputs,
+            std::string_view name, u32& refused) {
+    for (u32 i = 0; i < N; ++i) {
+        inputs[i].image = SampledImage(host, i, inputs[i].view);
+        if (!inputs[i].image || inputs[i].image == dst) {
+            LeftToGame(refused, name, "input {} {}", i,
+                       inputs[i].image ? "is the target" : "not found");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SameSize(const Render::Image& a, const Render::Image& b) {
+    return a.info.size.width == b.info.size.width && a.info.size.height == b.info.size.height;
+}
+
+void LogOnce(u32& logged, std::string_view name, const Draw& draw, const Render::Image& dst,
+             u32 map, std::string_view extra) {
+    if (logged < 2 && ++logged) {
+        LOG_INFO(Render_Vulkan, "Host pass {}: {}x{} {}, export map {:#010x}{}", name,
+                 draw.rt0_width, draw.rt0_height, vk::to_string(dst.info.pixel_format), map,
+                 extra);
+    }
+}
+
+} // Anonymous namespace
+
+bool RunMotionPrep(Host& host, const Draw& draw) {
+    struct Push {
+        float f[4];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eLinear});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "motion_prep", refused);
+    std::array<Input, 1> in{};
+    if (!dst || !Inputs(host, dst, in, "motion_prep", refused)) {
+        return false;
+    }
+    float strength = 0;
+    if (!ReadConstant(host, 0, 12, strength)) {
+        LeftToGame(refused, "motion_prep", "constants not read");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    push.f[3] = strength;
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "motion_prep", draw, *dst, map, fmt::format(", strength {}", strength));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, MOTION_PREP_FRAG, "motion_prep.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunMotionTileMax(Host& host, const Draw& draw) {
+    struct Push {
+        u32 u[2];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eNearest});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "motion_tile_max", refused);
+    std::array<Input, 1> in{};
+    if (!dst || !Inputs(host, dst, in, "motion_tile_max", refused)) {
+        return false;
+    }
+    // Blocks of whole texels, the same across and down, as the game's steps make them.
+    const u32 src_w = in[0].image->info.size.width;
+    const u32 src_h = in[0].image->info.size.height;
+    const u32 block = src_w / draw.rt0_width;
+    std::array<float, 4> c{};
+    const bool read = ReadConstants(host.ps, 0, 16, c);
+    const auto close_to = [](float a, float b) { return std::abs(a - b) <= std::abs(b) * 1e-3f; };
+    if (block == 0 || src_w != block * draw.rt0_width || src_h != block * draw.rt0_height ||
+        !read || !close_to(c[0], 2.0f / src_w) || !close_to(c[1], 2.0f / src_h) ||
+        block != 20) {
+        LeftToGame(refused, "motion_tile_max", "blocks: {}x{} into {}x{}, steps {} {}", src_w,
+                   src_h, draw.rt0_width, draw.rt0_height, c[0], c[1]);
+        return false;
+    }
+    Push push{{block, PackedExportMap(draw)}};
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "motion_tile_max", draw, *dst, push.u[1], fmt::format(", block {}", block));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, MOTION_TILE_MAX_FRAG,
+                       "motion_tile_max.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunMotionGather(Host& host, const Draw& draw) {
+    struct Push {
+        float f[7];
+    };
+    using S = FullscreenPass::Sampling;
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        constexpr auto clamp = vk::SamplerAddressMode::eClampToEdge;
+        const std::array sampling{
+            S{vk::Filter::eNearest, clamp},                           // Tile max.
+            S{vk::Filter::eLinear, clamp},                            // Colour.
+            S{vk::Filter::eNearest, clamp},                           // Velocity.
+            S{vk::Filter::eNearest, vk::SamplerAddressMode::eRepeat}, // Noise.
+            S{vk::Filter::eNearest, clamp},                           // Depth.
+            S{vk::Filter::eNearest, clamp},                           // Colour, point.
+        };
+        p->Create(host.instance.GetDevice(), sizeof(Push), sampling);
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "motion_gather", refused);
+    std::array<Input, 5> in{};
+    if (!dst || !Inputs(host, dst, in, "motion_gather", refused)) {
+        return false;
+    }
+    const auto& [tile, colour, velocity, noise, depth] = in;
+    if (!SameSize(*colour.image, *dst) || !SameSize(*velocity.image, *dst) ||
+        !SameSize(*depth.image, *dst) || !depth.IsDepth()) {
+        LeftToGame(refused, "motion_gather", "inputs not at the target's size, or no depth");
+        return false;
+    }
+    std::array<float, 2> noise_scale{}, depth_scale{};
+    if (!ReadConstants(host.ps, 0, 46, noise_scale) || !ReadConstants(host.ps, 1, 20, depth_scale)) {
+        LeftToGame(refused, "motion_gather", "constants not read");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    push.f[3] = noise_scale[0];
+    push.f[4] = noise_scale[1];
+    push.f[5] = depth_scale[0];
+    push.f[6] = depth_scale[1];
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "motion_gather", draw, *dst, map,
+            fmt::format(", noise scale {} {}, depth {} {}", noise_scale[0], noise_scale[1],
+                        depth_scale[0], depth_scale[1]));
+    const std::array inputs{tile, colour, velocity, noise, depth, colour};
+    pass.Draw(host, inputs, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, MOTION_GATHER_FRAG,
+                       "motion_gather.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunMotionComposite(Host& host, const Draw& draw) {
+    struct Push {
+        float f[4];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push),
+                  {vk::Filter::eNearest, vk::Filter::eLinear}, Blend::AlphaOverZeroAlpha);
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "motion_composite", refused);
+    std::array<Input, 2> in{};
+    if (!dst || !Inputs(host, dst, in, "motion_composite", refused)) {
+        return false;
+    }
+    float strength = 0;
+    if (!SameSize(*in[0].image, *dst) || !ReadConstant(host, 0, 0, strength)) {
+        LeftToGame(refused, "motion_composite", "velocity not at the target's size, or no constants");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    push.f[3] = strength;
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "motion_composite", draw, *dst, map, fmt::format(", strength {}", strength));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, MOTION_COMPOSITE_FRAG,
+                       "motion_composite.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunCopyScaled(Host& host, const Draw& draw) {
+    struct Push {
+        float f[3];
+    };
+    // Point or bilinear, as the game's sampler for the draw is.
+    static std::array<FullscreenPass*, 2>& passes = *[&] {
+        auto* p = new std::array<FullscreenPass*, 2>{new FullscreenPass, new FullscreenPass};
+        (*p)[0]->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eNearest});
+        (*p)[1]->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eLinear});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "copy_scaled", refused);
+    std::array<Input, 1> in{};
+    if (!dst || !Inputs(host, dst, in, "copy_scaled", refused)) {
+        return false;
+    }
+    if (host.ps.samplers.empty()) {
+        LeftToGame(refused, "copy_scaled", "no sampler");
+        return false;
+    }
+    const AmdGpu::Sampler ssharp = host.ps.samplers[0].GetSharp(host.ps);
+    const bool bilinear = ssharp.xy_min_filter != AmdGpu::Filter::Point ||
+                          ssharp.xy_mag_filter != AmdGpu::Filter::Point;
+    if (ssharp.clamp_x != AmdGpu::ClampMode::ClampLastTexel ||
+        ssharp.clamp_y != AmdGpu::ClampMode::ClampLastTexel) {
+        LeftToGame(refused, "copy_scaled", "sampler not clamped to the edge");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "copy_scaled", draw, *dst, map,
+            fmt::format(", from {}x{}, {}", in[0].image->info.size.width,
+                        in[0].image->info.size.height, bilinear ? "bilinear" : "point"));
+    FullscreenPass& pass = *passes[bilinear ? 1 : 0];
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, COPY_SCALED_FRAG, "copy_scaled.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunBloomAdd(Host& host, const Draw& draw) {
+    struct Push {
+        float f[8];
+    };
+    using S = FullscreenPass::Sampling;
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        const std::array sampling{
+            S{vk::Filter::eLinear, vk::SamplerAddressMode::eClampToEdge},   // Lens dirt.
+            S{vk::Filter::eLinear, vk::SamplerAddressMode::eClampToBorder}, // Bloom.
+        };
+        p->Create(host.instance.GetDevice(), sizeof(Push), sampling, Blend::AddZeroAlpha);
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "bloom_add", refused);
+    std::array<Input, 2> in{};
+    if (!dst || !Inputs(host, dst, in, "bloom_add", refused)) {
+        return false;
+    }
+    std::array<float, 8> c{};
+    if (!ReadConstants(host.ps, 0, 0, c)) {
+        LeftToGame(refused, "bloom_add", "constants not read");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    push.f[3] = c[0];
+    push.f[4] = c[4];
+    push.f[5] = c[5];
+    push.f[6] = c[6];
+    push.f[7] = c[7];
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "bloom_add", draw, *dst, map,
+            fmt::format(", strength {}, mask {} {} {} {}", c[0], c[4], c[5], c[6], c[7]));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, BLOOM_ADD_FRAG, "bloom_add.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunTonemap(Host& host, const Draw& draw) {
+    struct Push {
+        float f[25];
+    };
+    static_assert(sizeof(Push) <= 128);
+    using S = FullscreenPass::Sampling;
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        constexpr auto clamp = vk::SamplerAddressMode::eClampToEdge;
+        const std::array sampling{
+            S{vk::Filter::eLinear, clamp},                            // Distortion.
+            S{vk::Filter::eLinear, clamp},                            // HDR frame.
+            S{vk::Filter::eLinear, clamp},                            // Bloom.
+            S{vk::Filter::eLinear, clamp},                            // LUT.
+            S{vk::Filter::eLinear, clamp},                            // Second LUT.
+            S{vk::Filter::eNearest, vk::SamplerAddressMode::eRepeat}, // Noise.
+        };
+        p->Create(host.instance.GetDevice(), sizeof(Push), sampling);
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "tonemap", refused);
+    std::array<Input, 6> in{};
+    if (!dst || !Inputs(host, dst, in, "tonemap", refused)) {
+        return false;
+    }
+    if (!SameSize(*in[1].image, *dst) || in[3].image->info.type != AmdGpu::ImageType::Color3D ||
+        in[4].image->info.type != AmdGpu::ImageType::Color3D) {
+        LeftToGame(refused, "tonemap", "frame not at the target's size, or LUTs not 3D");
+        return false;
+    }
+    std::array<float, 20> c{};
+    std::array<float, 2> noise_scale{};
+    if (!ReadConstants(host.ps, 0, 0, c) || !ReadConstants(host.ps, 1, 46, noise_scale)) {
+        LeftToGame(refused, "tonemap", "constants not read");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    push.f[3] = noise_scale[0];
+    push.f[4] = noise_scale[1];
+    std::memcpy(&push.f[5], c.data(), sizeof(c));
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "tonemap", draw, *dst, map,
+            fmt::format(", exposure {}, threshold {}, toe {} {}, shoulder {} {}, LUT {}x{}x{}",
+                        c[0], c[1], c[2], c[3], c[4], c[5], in[3].image->info.size.width,
+                        in[3].image->info.size.height, in[3].image->info.size.depth));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, TONEMAP_FRAG, "tonemap.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+} // namespace Render::Vk::PassReplace

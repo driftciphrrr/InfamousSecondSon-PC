@@ -1,0 +1,105 @@
+// SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <string_view>
+
+#include "common/types.h"
+
+namespace AmdGpu {
+union Regs;
+union CbDbExtent;
+} // namespace AmdGpu
+
+namespace Render {
+struct Image;
+class TextureCache;
+} // namespace Render
+
+namespace Shader {
+struct Info;
+}
+
+namespace Render::Vk {
+class Instance;
+class Rasterizer;
+class Runtime;
+class Scheduler;
+} // namespace Render::Vk
+
+/// Moving the renderer to native one pass at a time: draws of the game's passes, picked by pixel
+/// shader (and, where one shader serves several passes, by render target), are made by the
+/// emulator's own Vulkan work instead. The game still runs as before; each replaced pass reads
+/// and writes the same images the game's would, so passes are swapped back to front, each
+/// compared with the game's own (INFAMOUS_AB=host_passes: the game's passes every other 10 s).
+///
+/// INFAMOUS_HOST_PASSES=<name>,<name> or all: the replacements made.
+/// INFAMOUS_HOST_PASS_PROBE=<ps hash>[@<rt0 address>]: that pass's target is filled with
+///   magenta instead of drawn, to see on screen which pass a shader from a trace is.
+/// tools/trace_passes.py makes the list of a frame's passes from a frame trace (Ctrl+F12).
+namespace Render::Vk::PassReplace {
+
+/// The draw a replacement is offered.
+struct Draw {
+    const AmdGpu::Regs& regs;
+    u64 ps_hash;     ///< 0: no pixel shader.
+    u64 vs_hash;
+    VAddr rt0;       ///< 0: no colour target 0.
+    u32 rt0_width;
+    u32 rt0_height;
+};
+
+/// What a replacement can reach of the rasterizer.
+struct Host {
+    Rasterizer& rasterizer;
+    const Instance& instance;
+    Scheduler& scheduler;
+    Runtime& runtime;
+    Render::TextureCache& texture_cache;
+    const Shader::Info& ps; ///< The game's pixel shader of the draw (its resources, user data).
+    const Shader::Info& vs; ///< And its vertex shader.
+    const AmdGpu::Regs& regs;              ///< The draw's registers (the draw thread's copy).
+    const AmdGpu::CbDbExtent* cb_extents; ///< The draw's colour target extents, by slot.
+    /// The image of colour target `slot` of the draw (null: none, or not found).
+    Render::Image* (*color_target)(const Host& host, u32 slot);
+};
+
+/// True: the pass's draw was made, the game's is left out. False: the game's draw runs.
+using Handler = bool (*)(Host& host, const Draw& draw);
+
+struct Replacement {
+    std::string_view name;
+    u64 ps_hash;
+    VAddr rt0 = 0;   ///< 0: any target.
+    u32 rt0_width = 0;  ///< 0: any size.
+    u32 rt0_height = 0;
+    Handler run = nullptr;
+};
+
+/// Whether any replacement is on this run (read once).
+bool AnyEnabled();
+
+/// Whether some replacement on this run is keyed on this pixel shader, whatever the A/B phase:
+/// such draws are never taken as repeat draws, which would go past the replacement.
+bool Covers(u64 ps_hash);
+
+/// The replacement for this draw now, if any (off in the A/B test's phase B).
+const Replacement* Find(const Draw& draw);
+
+/// The replacements (game_passes.cpp).
+bool RunPostBlur(Host& host, const Draw& draw);
+bool RunBloomBlur(Host& host, const Draw& draw);
+bool RunDepthHaze(Host& host, const Draw& draw);
+bool RunMotionPrep(Host& host, const Draw& draw);
+bool RunMotionTileMax(Host& host, const Draw& draw);
+bool RunMotionGather(Host& host, const Draw& draw);
+bool RunMotionComposite(Host& host, const Draw& draw);
+bool RunCopyScaled(Host& host, const Draw& draw);
+bool RunBloomAdd(Host& host, const Draw& draw);
+bool RunTonemap(Host& host, const Draw& draw);
+
+/// Counts a replacement made, logged now and then.
+void NoteRun(const Replacement& replacement);
+
+} // namespace Render::Vk::PassReplace

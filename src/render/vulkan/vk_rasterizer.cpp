@@ -23,6 +23,7 @@
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_pipeline_cache.h"
 #include "render/vulkan/vk_rasterizer.h"
+#include "render/vulkan/host_passes/pass_replace.h"
 #include "render/vulkan/vk_dlss.h"
 #include "render/vulkan/vk_dlss_upscale.h"
 #include "render/vulkan/vk_fsr3.h"
@@ -1294,6 +1295,15 @@ void Rasterizer::RememberRepeatDraw(const GraphicsPipeline* pipeline, bool is_in
             repeat_draw_off = true;
         }
     }
+    if (PassReplace::AnyEnabled()) [[unlikely]] {
+        // A replaced pass's draws, made the game's way in the A/B test's phase B, mustn't come
+        // back as repeat draws, which go past the replacement.
+        const auto* fs = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
+        if (fs && PassReplace::Covers(fs->pgm_hash)) {
+            last.valid = false;
+            return;
+        }
+    }
     bool written = false;
     for (const auto* stage : pipeline->GetStages()) {
         if (!stage) {
@@ -2484,6 +2494,11 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
     if (IsSkippedVertexShader(pipeline)) [[unlikely]] {
         repeat_draw.valid = false;
         TraceSkip("D", "vertex shader in skip_vertex_shaders");
+        return;
+    }
+    if (PassReplace::AnyEnabled() &&
+        RunHostPass(pipeline, regs, &liverpool->ActiveCbExtent(0))) [[unlikely]] {
+        repeat_draw.valid = false;
         return;
     }
     if (Dlss::Enabled()) [[unlikely]] {

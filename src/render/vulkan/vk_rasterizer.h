@@ -238,6 +238,9 @@ private:
     /// The game's temporal anti-aliasing resolve, made by DLSS (vk_dlss.h). False: not made, the
     /// game's own draw runs.
     bool DlssResolve();
+    /// The draw made by a host pass instead (host_passes/pass_replace.h). False: the game's runs.
+    bool RunHostPass(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs,
+                     const AmdGpu::CbDbExtent* cb_extents);
     struct {
         u64 calls{};
         u64 evaluated{};

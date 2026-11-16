@@ -1,0 +1,223 @@
+// SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <array>
+#include <utility>
+#include <atomic>
+#include <bit>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "common/ab_test.h"
+#include "common/logging/log.h"
+#include "render/vulkan/host_passes/pass_replace.h"
+#include "render/vulkan/vk_runtime.h"
+
+namespace Render::Vk::PassReplace {
+
+namespace {
+
+/// INFAMOUS_HOST_PASS_PROBE: the pass's target 0 filled with magenta.
+bool RunProbe(Host& host, const Draw&) {
+    Render::Image* target = host.color_target(host, 0);
+    if (!target) {
+        return false;
+    }
+    host.runtime.ClearImage(target, Render::SubresourceRange{},
+                            vk::ClearValue{.color = vk::ClearColorValue{
+                                               std::array{1.0f, 0.0f, 1.0f, 1.0f}}});
+    return true;
+}
+
+/// The game's passes made natively so far, back of the frame first (docs/native/frame_passes.md).
+constexpr std::array Known{
+    // The post chain's half-size blur, across then down (P521/P522).
+    Replacement{.name = "post_blur", .ps_hash = 0x6ad2f056, .run = RunPostBlur},
+    // The bloom chain's blur, at every size of the chain (P492-P499 and on).
+    Replacement{.name = "bloom_blur", .ps_hash = 0x6d29fb0f, .run = RunBloomBlur},
+    // The distance blur laid over the frame by depth (P483).
+    Replacement{.name = "depth_haze", .ps_hash = 0xf47f183e, .run = RunDepthHaze},
+    // Motion blur (P485-P490): velocity prep, tile max, the gather (twice), the composite. The
+    // half-size depth (ps 0x9f350c18) is still the game's.
+    Replacement{.name = "motion_prep", .ps_hash = 0xa0b195ed, .run = RunMotionPrep},
+    Replacement{.name = "motion_tile_max", .ps_hash = 0x57128c6d, .run = RunMotionTileMax},
+    Replacement{.name = "motion_gather", .ps_hash = 0xae9a2520, .run = RunMotionGather},
+    Replacement{.name = "motion_composite", .ps_hash = 0x5acb9dad, .run = RunMotionComposite},
+    // The bloom chain's halving and the frame copies (P494-P507, P517, P518).
+    Replacement{.name = "copy_scaled", .ps_hash = 0xbb06bcb3, .run = RunCopyScaled},
+    // Bloom times lens dirt, added to the frame (P510).
+    Replacement{.name = "bloom_add", .ps_hash = 0xa291d5b2, .run = RunBloomAdd},
+    // Tone mapping and grading to 8 bits (P513).
+    Replacement{.name = "tonemap", .ps_hash = 0x46335d73, .run = RunTonemap},
+};
+
+struct Registry {
+    std::vector<Replacement> on;
+    std::vector<std::atomic<u64>> runs;
+};
+
+bool InList(std::string_view list, std::string_view name) {
+    if (list == "all") {
+        return true;
+    }
+    while (!list.empty()) {
+        const auto comma = list.find(',');
+        if (list.substr(0, comma) == name) {
+            return true;
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        list.remove_prefix(comma + 1);
+    }
+    return false;
+}
+
+Registry MakeRegistry() {
+    Registry registry;
+    if (const char* env = std::getenv("INFAMOUS_HOST_PASSES"); env && *env) {
+        for (const auto& replacement : Known) {
+            if (!replacement.name.empty() && replacement.run && InList(env, replacement.name)) {
+                registry.on.push_back(replacement);
+            }
+        }
+    }
+    if (const char* env = std::getenv("INFAMOUS_HOST_PASS_PROBE"); env && *env) {
+        char* end = nullptr;
+        const u64 hash = std::strtoull(env, &end, 16);
+        VAddr rt0 = 0;
+        if (end && *end == '@') {
+            rt0 = std::strtoull(end + 1, nullptr, 16);
+        }
+        if (hash != 0) {
+            registry.on.push_back({.name = "probe", .ps_hash = hash, .rt0 = rt0, .run = RunProbe});
+        }
+    }
+    registry.runs = std::vector<std::atomic<u64>>(registry.on.size());
+    for (const auto& r : registry.on) {
+        LOG_WARNING(Render_Vulkan, "Host pass '{}': ps {:#x}{} made natively", r.name, r.ps_hash,
+                    r.rt0 ? fmt::format(" into {:#x}", r.rt0) : std::string{});
+    }
+    return registry;
+}
+
+Registry& Get() {
+    static Registry registry = MakeRegistry();
+    return registry;
+}
+
+} // Anonymous namespace
+
+bool AnyEnabled() {
+    static const bool any = !Get().on.empty();
+    return any;
+}
+
+bool Covers(u64 ps_hash) {
+    for (const auto& r : Get().on) {
+        if (r.ps_hash == ps_hash) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const Replacement* Find(const Draw& draw) {
+    if (draw.ps_hash == 0) {
+        return nullptr;
+    }
+    static const bool ab = Common::AbTest::Tests("host_passes");
+    if (ab && Common::AbTest::PhaseB()) {
+        return nullptr;
+    }
+    for (const auto& r : Get().on) {
+        if (r.ps_hash != draw.ps_hash || (r.rt0 && r.rt0 != draw.rt0) ||
+            (r.rt0_width && r.rt0_width != draw.rt0_width) ||
+            (r.rt0_height && r.rt0_height != draw.rt0_height)) {
+            continue;
+        }
+        return &r;
+    }
+    return nullptr;
+}
+
+void NoteRun(const Replacement& replacement) {
+    auto& registry = Get();
+    const auto index = static_cast<size_t>(&replacement - registry.on.data());
+    if (index >= registry.runs.size()) {
+        return;
+    }
+    const u64 n = ++registry.runs[index];
+    if (n <= 2 || std::has_single_bit(n)) {
+        LOG_INFO(Render_Vulkan, "Host pass '{}' made {} times", replacement.name, n);
+    }
+}
+
+} // namespace Render::Vk::PassReplace
+
+// The rasterizer's side, here to keep vk_rasterizer.cpp to its hooks.
+#include "render/amdgpu/liverpool.h"
+#include "render/texture_cache/texture_cache.h"
+#include "render/vulkan/vk_pipeline_cache.h"
+#include "render/vulkan/vk_rasterizer.h"
+
+namespace Render::Vk {
+
+bool Rasterizer::RunHostPass(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs,
+                             const AmdGpu::CbDbExtent* cb_extents) {
+    // The registers and extents are the caller's: Liverpool::ActiveRegs() reads a thread_local
+    // set in vk_rasterizer.cpp, which read here gave the live registers (no colour targets,
+    // 11-16), not the draw thread's copy.
+    if (static bool checked = false; !std::exchange(checked, true) &&
+                                     &liverpool->ActiveRegs() != &regs) {
+        LOG_WARNING(Render_Vulkan, "Host passes: ActiveRegs() differs here from the draw's");
+    }
+    const auto* fs = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
+    const bool has_rt0 = static_cast<bool>(regs.color_buffers[0]);
+    const AmdGpu::CbDbExtent extent = cb_extents[0];
+    const PassReplace::Draw draw{
+        .regs = regs,
+        .ps_hash = fs ? fs->pgm_hash : 0,
+        .vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
+        .rt0 = has_rt0 ? regs.color_buffers[0].Address() : 0,
+        .rt0_width = has_rt0 ? u32{extent.width} : 0u,
+        .rt0_height = has_rt0 ? u32{extent.height} : 0u,
+    };
+    if (static bool seen = false; !seen && PassReplace::Covers(draw.ps_hash)) {
+        seen = true;
+        LOG_INFO(Render_Vulkan, "Host passes: first draw of ps {:#x} reached ({}x{} into {:#x})",
+                 draw.ps_hash, draw.rt0_width, draw.rt0_height, draw.rt0);
+    }
+    const PassReplace::Replacement* replacement = PassReplace::Find(draw);
+    if (!replacement || !fs) {
+        return false;
+    }
+    PassReplace::Host host{
+        .rasterizer = *this,
+        .instance = instance,
+        .scheduler = scheduler,
+        .runtime = runtime,
+        .texture_cache = texture_cache,
+        .ps = *fs,
+        .vs = pipeline->GetStage(Shader::SwStage::Vertex),
+        .regs = regs,
+        .cb_extents = cb_extents,
+        .color_target = [](const PassReplace::Host& h, u32 slot) -> Render::Image* {
+            if (slot >= std::size(h.regs.color_buffers) || !h.regs.color_buffers[slot]) {
+                return nullptr;
+            }
+            Render::TextureCache::ImageDesc desc{h.regs.color_buffers[slot], h.cb_extents[slot]};
+            const Render::ImageId id = h.texture_cache.FindImage(desc, true);
+            return id ? &h.texture_cache.GetImage(id) : nullptr;
+        },
+    };
+    if (!replacement->run(host, draw)) {
+        return false;
+    }
+    PassReplace::NoteRun(*replacement);
+    TraceSkip("D", fmt::format("host pass {}", replacement->name), draw.ps_hash);
+    return true;
+}
+
+} // namespace Render::Vk

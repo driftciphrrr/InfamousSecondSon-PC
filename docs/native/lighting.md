@@ -113,6 +113,35 @@ at 28..30; the view vector is its normalised negation.
 When the shadow mask is above 0: sun direction at constants dwords 36..38. Terms seen so far:
 `N.L` saturated, and `(1 + L.V)^5` (a forward-scattering lobe). (Continuing.)
 
-## 7. Point / spot lights, probes, output
+The sun's result is scaled by its colour at constants dwords 40..42 and seeds the pixel's
+light sum.
 
-(Not decoded yet.)
+## 7. Point, spot and box lights (buffer 4, 176-byte records)
+
+The pixel loops over its tile's first list (section 4), each light read once per wave
+(`subgroupBroadcastFirst`). A record, by dword:
+
+| Dwords | Meaning |
+|---|---|
+| 0..2 | position (view space) |
+| 3, 7 | distance attenuation: `saturate(dist * dw3 + dw7)` |
+| 4..6 | colour |
+| 8, 9 | intensity terms (scale the diffuse / specular) |
+| 10 | size: when > 0, softens the specular for a light of that size: `(1 - g) * saturate(size / max(1, dist - size / 2))` |
+| 11 | type: 2 = spot, 3 = box (projector); others point |
+| 12..15 | spot: direction xyz and cone scale |
+| 16, 17 | spot: cone offset, minimum distance (the light is off nearer than it) |
+| 18 | material mask: 1 = skip pixels with stencil bit 0 set, 2 = skip those without |
+| 20..35 | box: a 4x4 transform of the pixel into the box (rows of 4) |
+| 36..43 | box: a second set of rows for the falloff at its faces |
+
+- Spot: `attenuation * (dist >= dw17) * saturate(dot(dir, L) * dw15 + dw16)`.
+- Box: the pixel moved into the box's space; each axis saturated; the light direction is the
+  box's when the pixel is closer than 0.01 to its centre, else toward it; attenuation
+  `saturate(dw3 * dist + 1)`.
+- The BRDF is the sun's (section 6) with the light's direction, and the light's colour and
+  intensity scale the result; it is added to the pixel's sum.
+
+The second list (negative-w lights, shared bytes 496..) loops the same way after it. (Still to
+read: what is different for them, the coarse list, volumes, reflection probes, the output
+write and image 10.)

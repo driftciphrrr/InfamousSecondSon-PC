@@ -39,6 +39,15 @@ bool GraphicsPipeline::IsDepthOnly(const Shader::Info& fs) const {
     // count when no attachment takes them (11-09: none was left out with "no outputs" required;
     // a GCN pixel shader exports somewhere even when it does nothing).
     const char* why = nullptr;
+    // Only pixel shaders checked by hand: has_discard, stores and buffers below aren't kept in
+    // the shader cache (Info::Serialize writes InfoPersistent only), so for shaders loaded from
+    // it they read as "does nothing". Alpha-tested casters (0x9ddf3a70) lost their discard in
+    // the shadow maps, and the water reflection's depth pass its clip plane: the water tower's
+    // lattice streaked over the Salmon Bay water (11-13). 0x1318ddd4 is the shadow maps' empty
+    // shader (~2.7k draws a frame); its clip plane permutation is excluded by the caller.
+    if (fs.pgm_hash != 0x1318ddd4) {
+        return false;
+    }
     if (fs.has_discard) {
         why = "discard";
     } else if (fs.has_storage_images || fs.uses_dma ||
@@ -126,7 +135,12 @@ GraphicsPipeline::GraphicsPipeline(
     // at 2K) on a pass without colour writes: the pipeline gets no fragment stage, so the GPU
     // only tests and writes depth. Not with discard (NVIDIA's clip distance emulation is one),
     // outputs, resources or a written colour attachment. INFAMOUS_DEPTH_ONLY=0 keeps it.
-    if (const auto* fs = infos[u32(Shader::SwStage::Fragment)]; fs && IsDepthOnly(*fs)) {
+    // The clip plane permutation discards (NVIDIA's emulation, from runtime info, which the
+    // pipeline cache keeps; the shader info's has_discard it doesn't).
+    const bool fs_clips =
+        runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation;
+    if (const auto* fs = infos[u32(Shader::SwStage::Fragment)];
+        fs && !fs_clips && IsDepthOnly(*fs)) {
         inputs.modules[u32(Shader::SwStage::Fragment)] = vk::ShaderModule{};
         static std::atomic<u32> logged{0};
         if (logged++ < 4) {

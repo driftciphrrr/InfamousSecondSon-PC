@@ -851,6 +851,20 @@ static bool TryPatchJit(void* code_address) {
         return false;
     }
 
+    // A fault while patching (decoding the faulting code) comes back here on the same thread:
+    // locking the module again threw inside the exception handler and ended the game in abort(),
+    // hiding the first fault (the tester's crash.dmp of 11-16). Not patched: the crash is reported.
+    static thread_local bool t_patching = false;
+    if (t_patching) {
+        return false;
+    }
+    t_patching = true;
+    struct Reset {
+        ~Reset() {
+            t_patching = false;
+        }
+    } reset;
+
     std::unique_lock lock{module->mutex};
 
     // Return early if already patched, in case multiple threads signaled at the same time.

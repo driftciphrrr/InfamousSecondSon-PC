@@ -240,7 +240,7 @@ private:
     bool DlssResolve();
     /// The draw made by a host pass instead (host_passes/pass_replace.h). False: the game's runs.
     bool RunHostPass(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs,
-                     const AmdGpu::CbDbExtent* cb_extents);
+                     const AmdGpu::CbDbExtent* cb_extents, AmdGpu::CbDbExtent db_extent);
     struct {
         u64 calls{};
         u64 evaluated{};

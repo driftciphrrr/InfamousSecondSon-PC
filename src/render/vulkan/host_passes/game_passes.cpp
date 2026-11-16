@@ -25,7 +25,11 @@
 #include "render/host_shaders/motion_tile_max_frag.h"
 #include "render/host_shaders/bloom_add_frag.h"
 #include "render/host_shaders/copy_scaled_frag.h"
+#include "render/host_shaders/bloom_bright_frag.h"
+#include "render/host_shaders/bloom_combine_frag.h"
+#include "render/host_shaders/depth_copy_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
+#include "render/vulkan/liverpool_to_vk.h"
 #include "render/host_shaders/post_blur7_frag.h"
 #include "render/texture_cache/image_view.h"
 #include "render/texture_cache/texture_cache.h"
@@ -62,6 +66,8 @@ enum class Blend {
     AlphaOverZeroAlpha,
     /// colour src + dst, alpha 0 (as the game's bloom add).
     AddZeroAlpha,
+    /// colour src + dst * SrcAlpha, alpha 0 (as the game's bloom combine).
+    AddScaledDstZeroAlpha,
 };
 
 /// A full-screen pass: fs_tri.vert, one fragment shader reading combined image samplers at
@@ -87,13 +93,18 @@ struct FullscreenPass {
         vk::Filter filter;
         vk::SamplerAddressMode address;
         /// With eClampToBorder: transparent black outside.
+        /// A comparison sampler (sampler2DShadow) when not eNever.
+        vk::CompareOp compare = vk::CompareOp::eNever;
     };
+
+    /// Writes a depth target (gl_FragDepth, test always) instead of a colour one.
+    bool depth_target = false;
 
     void Create(vk::Device device, u32 push_size, std::span<const Sampling> sampling,
                 Blend blend = Blend::Off) {
         blend_mode = blend;
         std::vector<vk::DescriptorSetLayoutBinding> bindings;
-        for (const auto [filter, address] : sampling) {
+        for (const auto [filter, address, compare] : sampling) {
             bindings.push_back({
                 .binding = static_cast<u32>(bindings.size()),
                 .descriptorType = vk::DescriptorType::eCombinedImageSampler,
@@ -107,6 +118,8 @@ struct FullscreenPass {
                 .addressModeU = address,
                 .addressModeV = address,
                 .addressModeW = address,
+                .compareEnable = compare != vk::CompareOp::eNever,
+                .compareOp = compare,
                 .maxLod = 0.0f,
                 .borderColor = vk::BorderColor::eFloatTransparentBlack,
             })));
@@ -145,8 +158,14 @@ struct FullscreenPass {
                 .stage = vk::ShaderStageFlagBits::eFragment, .module = fs, .pName = "main"},
         };
         const vk::PipelineRenderingCreateInfo rendering{
-            .colorAttachmentCount = 1,
-            .pColorAttachmentFormats = &format,
+            .colorAttachmentCount = depth_target ? 0u : 1u,
+            .pColorAttachmentFormats = depth_target ? nullptr : &format,
+            .depthAttachmentFormat = depth_target ? format : vk::Format::eUndefined,
+        };
+        const vk::PipelineDepthStencilStateCreateInfo depth_state{
+            .depthTestEnable = depth_target,
+            .depthWriteEnable = depth_target,
+            .depthCompareOp = vk::CompareOp::eAlways,
         };
         const vk::PipelineVertexInputStateCreateInfo vertex_input{};
         const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
@@ -162,11 +181,20 @@ struct FullscreenPass {
             .rasterizationSamples = vk::SampleCountFlagBits::e1,
         };
         const bool blended = blend_mode != Blend::Off;
-        const bool add = blend_mode == Blend::AddZeroAlpha;
+        const auto [src_factor, dst_factor] = [&] {
+            switch (blend_mode) {
+            case Blend::AddZeroAlpha:
+                return std::pair{vk::BlendFactor::eOne, vk::BlendFactor::eOne};
+            case Blend::AddScaledDstZeroAlpha:
+                return std::pair{vk::BlendFactor::eOne, vk::BlendFactor::eSrcAlpha};
+            default:
+                return std::pair{vk::BlendFactor::eSrcAlpha, vk::BlendFactor::eOneMinusSrcAlpha};
+            }
+        }();
         const vk::PipelineColorBlendAttachmentState attachment{
             .blendEnable = blended,
-            .srcColorBlendFactor = add ? vk::BlendFactor::eOne : vk::BlendFactor::eSrcAlpha,
-            .dstColorBlendFactor = add ? vk::BlendFactor::eOne : vk::BlendFactor::eOneMinusSrcAlpha,
+            .srcColorBlendFactor = src_factor,
+            .dstColorBlendFactor = dst_factor,
             .colorBlendOp = vk::BlendOp::eAdd,
             .srcAlphaBlendFactor = vk::BlendFactor::eZero,
             .dstAlphaBlendFactor = vk::BlendFactor::eZero,
@@ -175,7 +203,7 @@ struct FullscreenPass {
                               vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
         };
         const vk::PipelineColorBlendStateCreateInfo blend{
-            .attachmentCount = 1,
+            .attachmentCount = depth_target ? 0u : 1u,
             .pAttachments = &attachment,
         };
         const std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
@@ -193,6 +221,7 @@ struct FullscreenPass {
                     .pViewportState = &viewport,
                     .pRasterizationState = &raster,
                     .pMultisampleState = &multisample,
+                    .pDepthStencilState = &depth_state,
                     .pColorBlendState = &blend,
                     .pDynamicState = &dynamic,
                     .layout = *layout,
@@ -215,10 +244,21 @@ struct FullscreenPass {
                                  vk::PipelineStageFlagBits2::eFragmentShader,
                                  vk::AccessFlagBits2::eShaderRead);
         }
-        host.runtime.Transit(&dst, vk::ImageLayout::eColorAttachmentOptimal,
-                             vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                             vk::AccessFlagBits2::eColorAttachmentWrite |
-                                 vk::AccessFlagBits2::eColorAttachmentRead);
+        const vk::ImageLayout dst_layout = depth_target
+                                               ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                               : vk::ImageLayout::eColorAttachmentOptimal;
+        if (depth_target) {
+            host.runtime.Transit(&dst, dst_layout,
+                                 vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                     vk::PipelineStageFlagBits2::eLateFragmentTests,
+                                 vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+                                     vk::AccessFlagBits2::eDepthStencilAttachmentRead);
+        } else {
+            host.runtime.Transit(&dst, dst_layout,
+                                 vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                 vk::AccessFlagBits2::eColorAttachmentWrite |
+                                     vk::AccessFlagBits2::eColorAttachmentRead);
+        }
         host.runtime.FlushBarriers();
         const vk::ImageView dst_view = *dst.FindView(dst_view_info).image_view;
         const u32 width = dst.info.size.width;
@@ -226,7 +266,7 @@ struct FullscreenPass {
 
         const vk::RenderingAttachmentInfo attachment{
             .imageView = dst_view,
-            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .imageLayout = dst_layout,
             .loadOp = vk::AttachmentLoadOp::eLoad,
             .storeOp = vk::AttachmentStoreOp::eStore,
         };
@@ -259,8 +299,9 @@ struct FullscreenPass {
         cmdbuf.beginRendering(vk::RenderingInfo{
             .renderArea = {.extent = {width, height}},
             .layerCount = 1,
-            .colorAttachmentCount = 1,
-            .pColorAttachments = &attachment,
+            .colorAttachmentCount = depth_target ? 0u : 1u,
+            .pColorAttachments = depth_target ? nullptr : &attachment,
+            .pDepthAttachment = depth_target ? &attachment : nullptr,
         });
         cmdbuf.draw(3, 1, 0, 0);
         cmdbuf.endRendering();
@@ -942,6 +983,189 @@ bool RunTonemap(Host& host, const Draw& draw) {
                         in[3].image->info.size.height, in[3].image->info.size.depth));
     pass.Draw(host, in, *dst, view,
               pass.Get(host.instance.GetDevice(), view.format, TONEMAP_FRAG, "tonemap.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunBloomBright(Host& host, const Draw& draw) {
+    struct Push {
+        float f[26];
+    };
+    static_assert(sizeof(Push) <= 128);
+    using S = FullscreenPass::Sampling;
+    static u32 refused = 0, logged = 0;
+    if (host.ps.samplers.empty()) {
+        LeftToGame(refused, "bloom_bright", "no samplers");
+        return false;
+    }
+    // The depth comparison as the game's sampler has it (equal: how much is sky, at depth 0).
+    const AmdGpu::Sampler depth_sampler = host.ps.samplers[0].GetSharp(host.ps);
+    const vk::CompareOp compare = LiverpoolToVK::DepthCompare(depth_sampler.depth_compare_func);
+    static const vk::CompareOp built_with = compare;
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        const std::array sampling{
+            S{vk::Filter::eLinear, vk::SamplerAddressMode::eClampToEdge, compare}, // Depth.
+            S{vk::Filter::eLinear, vk::SamplerAddressMode::eClampToEdge},          // HDR frame.
+        };
+        p->Create(host.instance.GetDevice(), sizeof(Push), sampling);
+        return p;
+    }();
+    if (compare != built_with || compare == vk::CompareOp::eNever) {
+        LeftToGame(refused, "bloom_bright", "depth comparison {}", vk::to_string(compare));
+        return false;
+    }
+    Render::Image* dst = Target(host, draw, "bloom_bright", refused);
+    std::array<Input, 2> in{};
+    if (!dst || !Inputs(host, dst, in, "bloom_bright", refused)) {
+        return false;
+    }
+    if (!in[0].IsDepth() || !SameSize(*in[0].image, *in[1].image)) {
+        LeftToGame(refused, "bloom_bright", "no depth, or depth and frame of other sizes");
+        return false;
+    }
+    // Rows: the taps' offsets (x, y at dwords 0-1, 4-5, 8-9, 12-13), then five of
+    // (scale, threshold, knee) from dword 16.
+    std::array<float, 36> c{};
+    if (!ReadConstants(host.ps, 0, 0, c)) {
+        LeftToGame(refused, "bloom_bright", "constants not read");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    for (u32 i = 0; i < 4; ++i) {
+        push.f[3 + 2 * i] = c[4 * i];
+        push.f[4 + 2 * i] = c[4 * i + 1];
+    }
+    for (u32 row = 0; row < 5; ++row) {
+        push.f[11 + 3 * row] = c[16 + 4 * row];
+        push.f[12 + 3 * row] = c[17 + 4 * row];
+        push.f[13 + 3 * row] = c[18 + 4 * row];
+    }
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "bloom_bright", draw, *dst, map,
+            fmt::format(", taps ({} {}) .., rows ({} {} {}) .. ({} {} {}), compare {}", c[0], c[1],
+                        c[16], c[17], c[18], c[32], c[33], c[34], vk::to_string(compare)));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, BLOOM_BRIGHT_FRAG,
+                       "bloom_bright.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunBloomCombine(Host& host, const Draw& draw) {
+    struct Push {
+        float f[8];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push),
+                  {vk::Filter::eNearest, vk::Filter::eLinear, vk::Filter::eLinear,
+                   vk::Filter::eNearest},
+                  Blend::AddScaledDstZeroAlpha);
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "bloom_combine", refused);
+    std::array<Input, 4> in{};
+    if (!dst || !Inputs(host, dst, in, "bloom_combine", refused)) {
+        return false;
+    }
+    // The game's sizes for the bicubic levels (dwords 8-9, 12-13) must be the images' own, as
+    // the native pass takes them from the images.
+    std::array<float, 30> c{};
+    if (!ReadConstants(host.ps, 0, 0, c)) {
+        LeftToGame(refused, "bloom_combine", "constants not read");
+        return false;
+    }
+    const auto size_is = [](const Render::Image& image, float w, float h) {
+        return image.info.size.width == static_cast<u32>(w) &&
+               image.info.size.height == static_cast<u32>(h) && w == std::floor(w) &&
+               h == std::floor(h);
+    };
+    if (!size_is(*in[0].image, c[8], c[9]) || !size_is(*in[3].image, c[12], c[13])) {
+        LeftToGame(refused, "bloom_combine", "level sizes {}x{} / {}x{} vs constants {} {} / {} {}",
+                   in[0].image->info.size.width, in[0].image->info.size.height,
+                   in[3].image->info.size.width, in[3].image->info.size.height, c[8], c[9], c[12],
+                   c[13]);
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    push.f[3] = c[16];
+    push.f[4] = c[20];
+    push.f[5] = c[24];
+    push.f[6] = c[28];
+    push.f[7] = c[29];
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "bloom_combine", draw, *dst, map,
+            fmt::format(", weights {} {} {} {}, alpha {}", c[16], c[20], c[24], c[28], c[29]));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, BLOOM_COMBINE_FRAG,
+                       "bloom_combine.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunDepthCopy(Host& host, const Draw& draw) {
+    struct Push {
+        float f[2];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->depth_target = true;
+        p->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eNearest});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    const auto& regs = draw.regs;
+    // Depth only: no colour target, depth written, compared always.
+    if (draw.rt0 != 0 || !regs.depth_buffer.DepthValid() || !regs.depth_control.depth_enable ||
+        !regs.depth_control.depth_write_enable ||
+        regs.depth_control.depth_func != AmdGpu::CompareFunc::Always ||
+        (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())) {
+        LeftToGame(refused, "depth_copy", "not a depth-only, always-pass, depth-write draw");
+        return false;
+    }
+    const auto htile = regs.depth_htile_data_base.GetAddress();
+    Render::TextureCache::ImageDesc desc{regs.depth_buffer, regs.depth_view, regs.depth_control,
+                                         htile, host.db_extent};
+    const Render::ImageId id = host.texture_cache.FindImage(desc);
+    if (!id) {
+        LeftToGame(refused, "depth_copy", "depth target not found");
+        return false;
+    }
+    Render::Image& dst = host.texture_cache.GetImage(id);
+    if (!IsFullscreenTriangle(host)) {
+        LeftToGame(refused, "depth_copy", "not the full-screen triangle");
+        return false;
+    }
+    std::array<Input, 1> in{};
+    if (!Inputs(host, &dst, in, "depth_copy", refused)) {
+        return false;
+    }
+    if (!in[0].IsDepth() || dst.info.size.width == 0) {
+        LeftToGame(refused, "depth_copy", "source not depth");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / dst.info.size.width;
+    push.f[1] = 1.0f / dst.info.size.height;
+    const Render::ImageViewInfo view{regs.depth_buffer, regs.depth_view, regs.depth_control};
+    if (logged < 2 && ++logged) {
+        LOG_INFO(Render_Vulkan, "Host pass depth_copy: {}x{} {} from {}x{} {}",
+                 dst.info.size.width, dst.info.size.height, vk::to_string(view.format),
+                 in[0].image->info.size.width, in[0].image->info.size.height,
+                 vk::to_string(in[0].image->info.pixel_format));
+    }
+    pass.Draw(host, in, dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, DEPTH_COPY_FRAG, "depth_copy.frag"),
               &push, sizeof(push));
     return true;
 }

@@ -50,6 +50,11 @@ constexpr std::array Known{
     Replacement{.name = "bloom_add", .ps_hash = 0xa291d5b2, .run = RunBloomAdd},
     // Tone mapping and grading to 8 bits (P513).
     Replacement{.name = "tonemap", .ps_hash = 0x46335d73, .run = RunTonemap},
+    // Bloom's bright pass (P491) and combine of the chain's levels (P506).
+    Replacement{.name = "bloom_bright", .ps_hash = 0x87ad72dc, .run = RunBloomBright},
+    Replacement{.name = "bloom_combine", .ps_hash = 0xeadaa935, .run = RunBloomCombine},
+    // The half-size depth the motion blur reads (P486).
+    Replacement{.name = "depth_copy", .ps_hash = 0x9f350c18, .run = RunDepthCopy},
 };
 
 struct Registry {
@@ -165,7 +170,7 @@ void NoteRun(const Replacement& replacement) {
 namespace Render::Vk {
 
 bool Rasterizer::RunHostPass(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs,
-                             const AmdGpu::CbDbExtent* cb_extents) {
+                             const AmdGpu::CbDbExtent* cb_extents, AmdGpu::CbDbExtent db_extent) {
     // The registers and extents are the caller's: Liverpool::ActiveRegs() reads a thread_local
     // set in vk_rasterizer.cpp, which read here gave the live registers (no colour targets,
     // 11-16), not the draw thread's copy.
@@ -203,6 +208,7 @@ bool Rasterizer::RunHostPass(const GraphicsPipeline* pipeline, const AmdGpu::Reg
         .vs = pipeline->GetStage(Shader::SwStage::Vertex),
         .regs = regs,
         .cb_extents = cb_extents,
+        .db_extent = db_extent,
         .color_target = [](const PassReplace::Host& h, u32 slot) -> Render::Image* {
             if (slot >= std::size(h.regs.color_buffers) || !h.regs.color_buffers[slot]) {
                 return nullptr;

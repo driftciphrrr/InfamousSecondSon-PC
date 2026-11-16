@@ -2497,7 +2497,8 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
         return;
     }
     if (PassReplace::AnyEnabled() &&
-        RunHostPass(pipeline, regs, &liverpool->ActiveCbExtent(0))) [[unlikely]] {
+        RunHostPass(pipeline, regs, &liverpool->ActiveCbExtent(0), liverpool->ActiveDbExtent()))
+        [[unlikely]] {
         repeat_draw.valid = false;
         return;
     }

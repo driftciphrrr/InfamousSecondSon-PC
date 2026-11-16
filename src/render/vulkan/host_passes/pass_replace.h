@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "common/types.h"
+#include "render/amdgpu/cb_db_extent.h"
 
 namespace AmdGpu {
 union Regs;
@@ -61,6 +62,7 @@ struct Host {
     const Shader::Info& vs; ///< And its vertex shader.
     const AmdGpu::Regs& regs;              ///< The draw's registers (the draw thread's copy).
     const AmdGpu::CbDbExtent* cb_extents; ///< The draw's colour target extents, by slot.
+    AmdGpu::CbDbExtent db_extent;          ///< And its depth target's.
     /// The image of colour target `slot` of the draw (null: none, or not found).
     Render::Image* (*color_target)(const Host& host, u32 slot);
 };
@@ -98,6 +100,9 @@ bool RunMotionComposite(Host& host, const Draw& draw);
 bool RunCopyScaled(Host& host, const Draw& draw);
 bool RunBloomAdd(Host& host, const Draw& draw);
 bool RunTonemap(Host& host, const Draw& draw);
+bool RunBloomBright(Host& host, const Draw& draw);
+bool RunBloomCombine(Host& host, const Draw& draw);
+bool RunDepthCopy(Host& host, const Draw& draw);
 
 /// Counts a replacement made, logged now and then.
 void NoteRun(const Replacement& replacement);

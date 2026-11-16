@@ -1207,30 +1207,29 @@ bool RunLinearDepth(Host& host, const Draw& draw) {
         LeftToGame(refused, "linear_depth", "sampler not point, clamped to the edge");
         return false;
     }
-    // Pixel shader constants 0-1 (bias, scale); the vertex shader's (0xe7376f3c) texcoord
-    // offset is its buffer 2's dwords 2-3 (buffer 1 is the full-screen triangle).
-    std::array<float, 2> c{};
-    std::array<float, 2> offset{};
+    // Pixel shader constants 0-1 (bias, scale). The vertex shader (0xe7376f3c) takes its
+    // texcoord offset from the same buffer (the traces show one address for both), dwords 2-3.
+    std::array<float, 4> c{};
     if (draw.vs_hash != 0xe7376f3c) {
         LeftToGame(refused, "linear_depth", "vertex shader {:#x}", draw.vs_hash);
         return false;
     }
-    if (!ReadConstants(host.ps, 0, 0, c) || !ReadConstants(host.vs, 2, 2, offset)) {
+    if (!ReadConstants(host.ps, 0, 0, c)) {
         LeftToGame(refused, "linear_depth", "constants not read");
         return false;
     }
     Push push{};
     push.f[0] = 1.0f / draw.rt0_width;
     push.f[1] = 1.0f / draw.rt0_height;
-    push.f[2] = offset[0];
-    push.f[3] = offset[1];
+    push.f[2] = c[2];
+    push.f[3] = c[3];
     push.f[4] = c[0];
     push.f[5] = c[1];
     const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
     LogOnce(logged, "linear_depth", draw, *dst, PackedExportMap(draw),
             fmt::format(", from {}x{}, bias {} scale {}, offset {} {}",
                         in[0].image->info.size.width, in[0].image->info.size.height, c[0], c[1],
-                        offset[0], offset[1]));
+                        c[2], c[3]));
     pass.Draw(host, in, *dst, view,
               pass.Get(host.instance.GetDevice(), view.format, LINEAR_DEPTH_FRAG,
                        "linear_depth.frag"),
@@ -1299,7 +1298,8 @@ bool RunAmbientOcclusion(Host& host, const Draw& draw) {
         std::array<float, 192> kernel;
         FullscreenPass pass;
     };
-    static std::vector<std::unique_ptr<Variant>> variants;
+    // Never freed, as the other passes: not destroyed after the device at exit.
+    static auto& variants = *new std::vector<std::unique_ptr<Variant>>;
     static u32 refused = 0, logged = 0;
     Render::Image* dst = Target(host, draw, "ambient_occlusion", refused);
     std::array<Input, 2> in{};
@@ -1322,9 +1322,9 @@ bool RunAmbientOcclusion(Host& host, const Draw& draw) {
         LeftToGame(refused, "ambient_occlusion", "sampler not point, clamped to the edge");
         return false;
     }
+    // The vertex shader's normal texcoord offset is dwords 2-3 of this same buffer.
     std::array<float, 227> c{};
-    std::array<float, 2> offset{};
-    if (!ReadConstants(host.ps, 0, 0, c) || !ReadConstants(host.vs, 2, 2, offset)) {
+    if (!ReadConstants(host.ps, 0, 0, c)) {
         LeftToGame(refused, "ambient_occlusion", "constants not read");
         return false;
     }
@@ -1364,8 +1364,8 @@ bool RunAmbientOcclusion(Host& host, const Draw& draw) {
     Push push{};
     push.f[0] = 1.0f / draw.rt0_width;
     push.f[1] = 1.0f / draw.rt0_height;
-    push.f[2] = offset[0];
-    push.f[3] = offset[1];
+    push.f[2] = c[2];
+    push.f[3] = c[3];
     std::memcpy(&push.f[4], &c[4], 10 * 4);
     std::memcpy(&push.f[14], &c[216], 3 * 4);
     std::memcpy(&push.f[17], &c[220], 3 * 4);

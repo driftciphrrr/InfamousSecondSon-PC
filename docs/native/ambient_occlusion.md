@@ -11,7 +11,7 @@ decal/G-buffer draws of P426 (ps 0x85940765, 0x3539184e). Four full-screen draws
 | P425 | `0x4b2aa69c` | `ao_blur` | R8 (vertical) | linear depth, P424's result |
 
 Both custom vertex shaders draw the usual full-screen triangle; their texcoords are shifted by
-the pixel shader's own constant buffer, dwords 2-3 (vs buffer 2): a quarter texel
+the pixel shader's own constant buffer (bound to the vertex shader too), dwords 2-3: a quarter texel
 (0.25 / 960, 0.25 / 540). P422 shifts its only texcoord; P423 only the normals' (attr0.zw),
 not the depth's (attr0.xy). All samplers are point, clamped; every texcoord's x has its low
 mantissa bit cleared, as the GCN shaders do.

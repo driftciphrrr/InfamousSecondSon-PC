@@ -6,7 +6,7 @@ then lights each pixel from the G-buffer, accumulating into the HDR frame. This 
 what has been worked out from the emulator's translation of the shader, as the basis for the
 native version. Nothing here is the game's code.
 
-Status: **being decoded** (culling done, shading not yet).
+Status: **structure decoded**; exact shading math to be transcribed while porting.
 
 ## Inputs (as bound for the game's shader)
 
@@ -142,6 +142,69 @@ The pixel loops over its tile's first list (section 4), each light read once per
 - The BRDF is the sun's (section 6) with the light's direction, and the light's colour and
   intensity scale the result; it is added to the pixel's sum.
 
-The second list (negative-w lights, shared bytes 496..) loops the same way after it. (Still to
-read: what is different for them, the coarse list, volumes, reflection probes, the output
-write and image 10.)
+## 8. Shadowed spot lights (the second list)
+
+The negative-w lights (shared bytes 496..) are spots with a shadow of their own. Same record,
+plus:
+
+- dw 19: a layer of image 6 (R8 array, 4 layers): the light's screen-space shadow, fetched at
+  the pixel and multiplied in;
+- constants dword `56 + 4 * layer`: that shadow's strength on the bit-2 materials.
+
+The coarse-only list is not shaded here (it goes to the tile lists for later passes).
+
+## 9. Ambient, and the diffuse buffer (image 10)
+
+- Irradiance: the normal picks a face and texel of an 8x8 cube (image 7, an array of 6-face
+  cubes; face from the largest axis, the texel `n.uv / (2 |n.major|) + 1.5`), scaled by c39.
+- Image 8 (RGBA16F 1080p): per-pixel ambient, floored at c43; its alpha, times c54, an
+  occlusion term.
+- Image 9 (32x32 RG16): a BRDF table at (`gloss`, `N.V`), its x times the specular colour and
+  y times the GB2 term, for the environment's specular.
+- c31, c34, c35: per-material ambient scales, chosen by stencil bit 0.
+
+The diffuse lighting (sun + lights + ambient) is **written to image 10** (RGBA16F) as B, G, R, A;
+tiles with only sky write 0 there.
+
+## 10. Reflection probes (buffer 5, 176-byte records; the volumes list)
+
+For each probe in the tile's volume list (up to 128):
+
+- weight: three axes of the pixel in the probe's box space, `saturate(|p| * scale + offset)`,
+  times a strength (byte 72);
+- parallax correction: the reflected ray against the probe's box (min of the slab exits, capped
+  at 1e6), then from the probe's centre (bytes 108..124);
+- the cube: image 11 (BC6H 256x256, 2048 layers: probe index at byte 76 times 8 plus the face),
+  at mip `5 * (1 - gloss)`;
+- weighted sum of colour and weight.
+
+If the weights sum below 1, the global sky probe fills the rest: its box at constants 44..52,
+its cube in image 12 (8 layers), same mip.
+
+The specular strength comes from a cubic of gloss:
+`g * ((-3.135 g + 7.611) g - 6.3832) + 1.9072`.
+
+## 11. Light cards (buffer 6, 112-byte records; count c26)
+
+Textured area lights facing the pixel (skipped when the plane test fails by 1e-4): a distance
+falloff, a colour from a ramp (image 13, BC1 512x1 array, row by layer), a texture (image 14
+BC6H, image 15 BC1, 32 layers) at a mip from the distance; composited front to back
+(`sum += (1 - alpha) * card`).
+
+## 12. Output (image 17)
+
+`HDR = image 16 (what is already in the frame) + diffuse + specular (probes, sky, cards)`,
+written as B, G, R, A with image 16's alpha.
+
+## The native version
+
+Order to port in, each checked against the game's with `ab_test = host_passes`:
+
+1. the whole shader at once is needed (one dispatch), but sections can be stubbed by reading
+   the game's inputs the same way;
+2. **tile lists first** (sections 1-4): exact, since later passes read them;
+3. then the G-buffer and sun (5, 6), lights (7, 8), ambient (9), probes (10), cards (11).
+
+The interface (18 images, 7 buffers, push block) is the emulator's for this shader, so the
+native shader declares the same bindings and runs on the game's pipeline layout (compute host
+passes, `pass_replace.h`).

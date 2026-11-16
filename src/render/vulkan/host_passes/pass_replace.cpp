@@ -15,6 +15,7 @@
 #include "common/logging/log.h"
 #include "render/vulkan/host_passes/pass_replace.h"
 #include "render/host_shaders/exposure_meter_comp.h"
+#include "render/host_shaders/tiled_lighting_comp.h"
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_platform.h"
 #include "render/vulkan/vk_runtime.h"
@@ -173,6 +174,15 @@ constexpr std::array KnownCompute{
                        .buffers = 3,
                        .images = 2,
                        .samplers = 1},
+    // The frame's tiled deferred lighting (P443): culling, the tile lists, every light,
+    // ambient, reflections (docs/native/lighting.md).
+    ComputeReplacement{.name = "tiled_lighting",
+                       .cs_hash = 0xce1675e0,
+                       .spirv = TILED_LIGHTING_COMP,
+                       .local_size = {16, 16, 1},
+                       .buffers = 8,
+                       .images = 18,
+                       .samplers = 3},
 };
 
 struct ComputeState {

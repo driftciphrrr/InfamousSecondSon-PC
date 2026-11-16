@@ -1,0 +1,586 @@
+// SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+
+// The frame's tiled deferred lighting (game cs 0xce1675e0), made natively. One group per 16x16
+// tile, one thread per pixel. See docs/native/lighting.md for what each part is.
+//
+//   1. The tile's depth range.
+//   2. Lights and reflection probes culled against the tile; the tile's light lists written
+//      out for the passes after (they read them, so they are kept exactly as the game's).
+//   3. Per pixel, from the G-buffer: the sun, point / spot / box lights, shadowed spots,
+//      ambient (written to the diffuse buffer), reflection probes or the sky, light cards;
+//      added to the frame.
+//
+// The interface (bindings, push block) is the emulator's for the game's shader, so this runs on
+// the game's pipeline layout with the resources the emulator binds for it.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer FrameConstants { uint data[]; } frame_c;
+layout(set = 0, binding = 1, std430) readonly buffer CullLights { uint data[]; } cull_lights;
+layout(set = 0, binding = 2, std430) readonly buffer CullVolumes { uint data[]; } cull_volumes;
+layout(set = 0, binding = 3, std430) coherent buffer TileLists { uint16_t data[]; } tile_lists;
+layout(set = 0, binding = 4, std430) readonly buffer Lights { uint data[]; } lights;
+layout(set = 0, binding = 5, std430) readonly buffer Probes { uint data[]; } probes;
+layout(set = 0, binding = 6, std430) readonly buffer Cards { uint data[]; } cards;
+layout(set = 0, binding = 7, std430) readonly buffer UserData { uint data[]; } user_data;
+
+layout(push_constant, std430) uniform AuxData {
+    float xoffset;
+    float yoffset;
+    float xscale;
+    float yscale;
+    uvec4 buf_offsets0;
+    uvec4 buf_offsets1;
+    uvec2 buf_offsets2;
+    float jitter_x;
+    float jitter_y;
+} push_data;
+
+layout(set = 0, binding = 8) uniform texture2D depth_image;
+layout(set = 0, binding = 9) uniform texture2D gbuffer0;   // Albedo, sRGB.
+layout(set = 0, binding = 10) uniform texture2D gbuffer1;  // Normal, octahedral.
+layout(set = 0, binding = 11) uniform texture2D sun_shadow;
+layout(set = 0, binding = 12) uniform texture2D gbuffer2;  // x specular amount, y light amount,
+                                                           // z reflectance (sRGB), w gloss.
+layout(set = 0, binding = 13) uniform utexture2D stencil;  // Material flags.
+layout(set = 0, binding = 14) uniform texture2DArray spot_shadows;
+layout(set = 0, binding = 15) uniform texture2DArray irradiance_cube; // 8x8, a face per layer.
+layout(set = 0, binding = 16) uniform texture2D ambient;   // Per pixel; alpha: occlusion.
+layout(set = 0, binding = 17) uniform texture2D brdf_lut;
+layout(set = 0, binding = 18) uniform writeonly image2D diffuse_out;
+layout(set = 0, binding = 19) uniform texture2DArray probe_cubes;
+layout(set = 0, binding = 20) uniform texture2DArray sky_cube;
+layout(set = 0, binding = 21) uniform texture2DArray card_ramps;
+layout(set = 0, binding = 22) uniform texture2DArray card_colour;
+layout(set = 0, binding = 23) uniform texture2DArray card_alpha_map;
+layout(set = 0, binding = 24) uniform texture2D frame_in;
+layout(set = 0, binding = 25) uniform writeonly image2D frame_out;
+layout(set = 0, binding = 26) uniform sampler linear_clamp;
+layout(set = 0, binding = 27) uniform sampler linear_mips;
+layout(set = 0, binding = 28) uniform sampler linear_wrap;
+
+// ---------------------------------------------------------------------------------------------
+// Buffers, at the offsets the emulator binds them with.
+
+uint Offset(uint word, uint field) {
+    return bitfieldExtract(word, int(field * 8u), 8) >> 2u;
+}
+
+uint CU(uint i) { return frame_c.data[Offset(push_data.buf_offsets0.x, 0u) + i]; }
+float C(uint i) { return uintBitsToFloat(CU(i)); }
+float CullLight(uint i) { return uintBitsToFloat(cull_lights.data[Offset(push_data.buf_offsets0.x, 1u) + i]); }
+float CullVolume(uint i) { return uintBitsToFloat(cull_volumes.data[Offset(push_data.buf_offsets0.x, 2u) + i]); }
+uint LU(uint i) { return lights.data[Offset(push_data.buf_offsets0.y, 0u) + i]; }
+float L(uint i) { return uintBitsToFloat(LU(i)); }
+float P(uint i) { return uintBitsToFloat(probes.data[Offset(push_data.buf_offsets0.y, 1u) + i]); }
+float K(uint i) { return uintBitsToFloat(cards.data[Offset(push_data.buf_offsets0.y, 2u) + i]); }
+
+void WriteList(uint index, uint value) {
+    if (user_data.data[182] > index) {
+        const uint base = bitfieldExtract(push_data.buf_offsets0.x, 24, 8) >> 1u;
+        tile_lists.data[index + base] = uint16_t(value);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared memory.
+
+shared uint tile_depth_min;
+shared uint tile_depth_max;
+shared uint tile_has_sky;
+shared uint list_lit_count;      // Lights passing both tests (the first list).
+shared uint list_lit[122];
+shared uint list_shadowed_count; // Shadowed spots passing both (the second list).
+// The game's has room for 4 before it runs into the coarse list's counter; this one holds more,
+// so tiles with over 4 shadowed spots (not seen) are the one place the two differ.
+shared uint list_shadowed[256];
+shared uint list_coarse_count;   // Lights passing only the coarse test.
+shared uint list_coarse[126];
+shared uint list_probe_count;    // Reflection probes.
+shared uint list_probe[128];
+
+// ---------------------------------------------------------------------------------------------
+// Helpers.
+
+float SrgbToLinear(float x) {
+    return (0.03928 >= x) ? 0.07739938 * x : exp2(2.4 * log2(abs(fma(0.94786733, x, 0.0521327))));
+}
+
+vec3 OctahedralNormal(vec2 encoded) {
+    const float x = 2.0 * encoded.x - 1.0;
+    const float y = 2.0 * encoded.y - 1.0;
+    const float base = 1.0 - abs(x);
+    const float z = base - abs(y);
+    vec2 xy;
+    if (base < abs(y)) {
+        const float sx = (0.0 <= x) ? 1.0 : -1.0;
+        xy = vec2(sx * -abs(y) + sx, (0.0 <= y) ? base : -base);
+    } else {
+        xy = vec2(x, y);
+    }
+    return vec3(xy, z) * inversesqrt(dot(xy, xy) + z * z);
+}
+
+// A cube's texel as the game's GPU picks it: the face from the largest axis, then the face's
+// coordinates. Returns (u, v, face).
+vec3 CubeCoord(vec3 d) {
+    const vec3 a = abs(d);
+    float sc, tc, face, major;
+    if (a.z >= a.x && a.z >= a.y) {
+        sc = (d.z < 0.0) ? -d.x : d.x;
+        tc = -d.y;
+        face = (d.z < 0.0) ? 5.0 : 4.0;
+        major = d.z;
+    } else if (a.y >= a.x) {
+        sc = d.x;
+        tc = (d.y < 0.0) ? -d.z : d.z;
+        face = (d.y < 0.0) ? 3.0 : 2.0;
+        major = d.y;
+    } else {
+        sc = (d.x < 0.0) ? d.z : -d.z;
+        tc = -d.y;
+        face = float(d.x < 0.0);
+        major = d.x;
+    }
+    const float inv = 1.0 / abs(major * 2.0);
+    return vec3(sc * inv + 0.5, tc * inv + 0.5, face);
+}
+
+// A light's distance and direction to the pixel, and its attenuation.
+struct LightRay {
+    vec3 dir;     // From the light toward the pixel, normalised.
+    float dist2;
+    float atten;
+};
+
+// The pixel's surface, from the G-buffer.
+struct Surface {
+    vec3 pos;
+    vec3 view;    // From the camera toward the pixel, normalised.
+    vec3 n;
+    vec3 albedo;
+    float spec_amount;  // G-buffer 2 x.
+    float light_amount; // G-buffer 2 y.
+    float f0;
+    float f90;
+    float gloss;
+    float r;            // Roughness term from gloss.
+    float k;            // Smith-Schlick k.
+    float nv;           // saturate(-n.view)
+    float g_v;          // 2 * (nv + k (1 - nv))
+    float translucency; // 0.5 on stencil bit 2 materials.
+    bool flag0;         // Stencil bit 0.
+};
+
+// The specular and diffuse BRDF terms of a light, without its colour: returns (specular
+// factor, 1 - F, n.l (saturated), back n.l (saturated, light from behind)).
+vec4 Brdf(Surface s, vec3 l_dir, float a) {
+    const vec3 h = normalize(-s.view - l_dir);
+    const float lh = dot(l_dir, h);
+    const float nh = clamp(dot(s.n, h), 0.0, 1.0);
+    const float nl_raw = dot(s.n, l_dir);
+    const float nl = min(1.0, max(0.0, -nl_raw));
+    const float x = 1.0 + lh;
+    const float f5 = (x * x * x) * (x * x);
+    const float fresnel = s.f0 + (s.f90 - s.f0) * f5;
+    const float a2 = a * a;
+    const float denom = 1.0 + (a2 * nh * nh - nh * nh);
+    const float vis = (1.0 / (s.g_v * (nl + s.k - s.k * nl) * 2.0)) * (1.0 / (denom * denom));
+    return vec4(vis * fresnel * a2, 1.0 - fresnel, nl, clamp(max(0.0, nl_raw), 0.0, 1.0));
+}
+
+// The record's size softens the roughness for lights that are not points.
+float SizedRoughness(Surface s, float size, float dist2) {
+    if (size > 0.0) {
+        const float t = size * (1.0 / max(1.0, -0.5 * size + sqrt(dist2)));
+        return (1.0 - s.r) * clamp(t, 0.0, 1.0) + s.r;
+    }
+    return s.r;
+}
+
+bool MaskedOut(uint mask, bool flag0) {
+    return (mask == 1u && flag0) || (mask == 2u && !flag0);
+}
+
+// The ambient's luminance estimate (9 terms: x, y, z, constant, xy, yz, zz, xz, xx - yy).
+float Sh9(float c[9], vec3 n) {
+    return c[0] * n.x + c[3] + c[1] * n.y + c[2] * n.z + c[4] * (n.x * n.y) +
+           c[5] * (n.y * n.z) + c[6] * (n.z * n.z) + c[7] * (n.x * n.z) +
+           c[8] * (n.x * n.x - n.y * n.y);
+}
+
+// ---------------------------------------------------------------------------------------------
+
+void main() {
+    const uint thread = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    const uvec2 pixel = uvec2(CU(4), CU(5)) + gl_WorkGroupID.xy * 16u + gl_LocalInvocationID.xy;
+
+    if (thread == 0u) {
+        tile_depth_min = 0x7FFFFFFFu;
+        tile_depth_max = 0u;
+        tile_has_sky = 0u;
+        list_lit_count = 0u;
+        list_shadowed_count = 0u;
+        list_coarse_count = 0u;
+        list_probe_count = 0u;
+    }
+    const float depth = texelFetch(depth_image, ivec2(pixel), 0).x;
+    barrier();
+
+    // 1. The tile's depth range (sky, depth 0, is flagged instead).
+    if (depth != 0.0) {
+        atomicMin(tile_depth_min, floatBitsToUint(depth));
+        atomicMax(tile_depth_max, floatBitsToUint(depth));
+    } else {
+        tile_has_sky = 1u;
+    }
+    barrier();
+
+    const float d_max = uintBitsToFloat(tile_depth_max);
+    const float d_min = uintBitsToFloat(tile_depth_min);
+    const bool sky = tile_has_sky != 0u;
+    const float inv_far = 1.0 / (d_max * C(25) + C(24));
+    const float inv_near_neg = 1.0 / -(C(25) * d_min + C(24));
+    const float half_depth = (d_max - d_min) * 0.5;
+    const vec3 tile_centre = vec3(float(CU(4) + gl_WorkGroupID.x * 16u + 8u),
+                                  float(CU(5) + gl_WorkGroupID.y * 16u + 8u), (d_min + d_max) * 0.5);
+
+    // The tile's side planes: column boundaries at dword 72 + 4x, rows at 876 + 4y.
+    const uint col = 72u + gl_WorkGroupID.x * 4u;
+    const uint row = 876u + gl_WorkGroupID.y * 4u;
+    const vec4 left = vec4(C(col), C(col + 1u), C(col + 2u), C(col + 3u));
+    const vec4 right = vec4(C(col + 4u), C(col + 5u), C(col + 6u), C(col + 7u));
+    const vec4 top = vec4(C(row), C(row + 1u), C(row + 2u), C(row + 3u));
+    const vec4 bottom = vec4(C(row + 4u), C(row + 5u), C(row + 6u), C(row + 7u));
+    const vec3 depth_axis = vec3(C(0), C(1), C(2));
+
+    // A plane against the tile's box in (pixel x, pixel y, depth).
+    #define BOX_OUTSIDE(pl) \
+        (dot((pl).xyz, tile_centre) - ((abs((pl).x) + abs((pl).y)) * 8.0 + half_depth * abs((pl).z)))
+
+    // 2a. Lights: each thread one per pass of 256 (past the last, the last again, as the
+    // game's).
+    for (uint pass = 0u; pass < CU(7); ++pass) {
+        const uint index = min(CU(6), pass * 256u + thread);
+        const uint base = index * 20u;
+        const vec4 sphere = vec4(CullLight(base), CullLight(base + 1u), CullLight(base + 2u),
+                                 CullLight(base + 3u));
+        const float radius = abs(sphere.w);
+        const float d_left = dot(left.xyz, sphere.xyz) - left.w;
+        const float d_right = dot(right.xyz, sphere.xyz) - right.w;
+        const float d_top = dot(top.xyz, sphere.xyz) - top.w;
+        const float d_bottom = dot(bottom.xyz, sphere.xyz) - bottom.w;
+        const float d_near = dot(depth_axis, sphere.xyz) + inv_near_neg;
+        const bool sides = max(d_bottom, max(max(-d_left, -d_top), d_right)) < radius;
+        const bool coarse = sides && (sky || d_near < radius);
+        if (!coarse) {
+            continue;
+        }
+        const float d_far = -dot(depth_axis, sphere.xyz) + inv_far;
+        bool fine = max(d_far, d_near) < radius;
+        for (uint p = 1u; p <= 4u && fine; ++p) {
+            const vec4 pl = vec4(CullLight(base + p * 4u), CullLight(base + p * 4u + 1u),
+                                 CullLight(base + p * 4u + 2u), CullLight(base + p * 4u + 3u));
+            fine = BOX_OUTSIDE(pl) < pl.w;
+        }
+        if (fine) {
+            if (0.0 > sphere.w) {
+                list_shadowed[min(255u, atomicAdd(list_shadowed_count, 1u))] = index;
+            } else {
+                list_lit[min(121u, atomicAdd(list_lit_count, 1u))] = index;
+            }
+        } else {
+            list_coarse[min(125u, atomicAdd(list_coarse_count, 1u))] = index;
+        }
+    }
+
+    // 2b. Reflection probes: thread i tests probe i (six planes).
+    if (CU(55) > thread) {
+        bool inside = true;
+        for (uint p = 0u; p < 6u && inside; ++p) {
+            const uint b = thread * 24u + (5u - p) * 4u;
+            const vec4 pl = vec4(CullVolume(b), CullVolume(b + 1u), CullVolume(b + 2u),
+                                 CullVolume(b + 3u));
+            inside = BOX_OUTSIDE(pl) < pl.w;
+        }
+        if (inside) {
+            list_probe[min(127u, atomicAdd(list_probe_count, 1u))] = thread;
+        }
+    }
+    barrier();
+
+    // 2c. The tile's lists for the passes after: lit (up to 122), shadowed, a terminator,
+    // coarse (to 126 in all), a terminator.
+    const uint tile_base = (gl_WorkGroupID.x + CU(3) * gl_WorkGroupID.y) * 128u;
+    const uint lit_count = min(122u, list_lit_count);
+    const uint shadowed_count = list_shadowed_count;
+    for (uint i = thread; i < lit_count; i += 256u) {
+        WriteList(tile_base + i, list_lit[i]);
+    }
+    for (uint i = thread; i < shadowed_count; i += 256u) {
+        WriteList(tile_base + lit_count + i, list_shadowed[min(255u, i)]);
+    }
+    const uint after_shadowed = tile_base + lit_count + shadowed_count;
+    const uint coarse_count = min((126u - lit_count) - shadowed_count, list_coarse_count);
+    for (uint i = thread; i < coarse_count; i += 256u) {
+        WriteList(after_shadowed + 1u + i, list_coarse[i]);
+    }
+    if (thread == 0u) {
+        WriteList(after_shadowed, 0xFFFFu);
+        WriteList(after_shadowed + 1u + coarse_count, 0xFFFFu);
+    }
+
+    // 3. Shading, in tiles with any geometry.
+    if (tile_depth_max == 0u) {
+        imageStore(diffuse_out, ivec2(pixel), vec4(0.0));
+        return;
+    }
+
+    Surface s;
+    const vec4 gb0 = texelFetch(gbuffer0, ivec2(pixel), 0);
+    s.albedo = vec3(SrgbToLinear(gb0.x), SrgbToLinear(gb0.y), SrgbToLinear(gb0.z));
+    s.n = OctahedralNormal(texelFetch(gbuffer1, ivec2(pixel), 0).xy);
+
+    // Position: the pixel and its depth through the inverse projection (constants 8..23),
+    // relative to the camera (28..30).
+    {
+        const float px = float(int(pixel.x));
+        const float py = float(int(pixel.y));
+        const float w = C(11) * px + C(15) * py + C(19) * depth + C(23);
+        const float inv_w = 1.0 / w;
+        s.pos = vec3(C(8) * px + C(12) * py + C(16) * depth + C(20),
+                     C(9) * px + C(13) * py + C(17) * depth + C(21),
+                     C(10) * px + C(14) * py + C(18) * depth + C(22)) * inv_w;
+        s.view = normalize(s.pos - vec3(C(28), C(29), C(30)));
+    }
+    const float n_dot_view = dot(s.n, s.view);
+    s.nv = min(1.0, max(0.0, -n_dot_view));
+
+    const vec4 gb2 = texelFetch(gbuffer2, ivec2(pixel), 0);
+    const uint flags = texelFetch(stencil, ivec2(pixel), 0).x;
+    s.spec_amount = gb2.x;
+    s.light_amount = gb2.y;
+    s.f0 = SrgbToLinear(gb2.z);
+    s.f90 = clamp(C(32) * s.f0 + C(33), 0.0, 1.0);
+    s.gloss = gb2.w;
+    {
+        const float g = gb2.w;
+        s.r = (1.0 / fma(g, fma(0.01471809, g, -0.00024165), 0.00257877)) *
+              fma(fma(0.00111787, g, -0.00294856), g, 0.00209781);
+    }
+    s.k = fma(0.3625, s.r, 0.15625);
+    s.g_v = 2.0 * (s.nv + s.k - s.k * s.nv);
+    s.translucency = (0u != (4u & flags)) ? 0.5 : 0.0;
+    s.flag0 = (1u & flags) != 0u;
+
+    // The sun.
+    vec3 lit = vec3(0.0);
+    const float shadow = texelFetch(sun_shadow, ivec2(pixel), 0).x;
+    if (0.0 < shadow) {
+        const vec3 sun = vec3(C(36), C(37), C(38));
+        const vec4 b = Brdf(s, sun, s.r);
+        const float direct = shadow * b.z;
+        const float spec = b.x * direct;
+        const float diffuse = b.y * (shadow * s.translucency * b.w + direct);
+        lit = vec3(C(40), C(41), C(42)) * (s.albedo * diffuse + spec);
+    }
+
+    // Point, spot and box lights.
+    for (uint i = 0u; i < lit_count; ++i) {
+        const uint rec = list_lit[i] * 44u;  // 176 bytes.
+        const uint type = LU(rec + 11u);
+        LightRay ray;
+        if (type != 3u) {
+            const vec3 d = s.pos - vec3(L(rec), L(rec + 1u), L(rec + 2u));
+            ray.dist2 = dot(d, d);
+            const float dist = sqrt(ray.dist2);
+            ray.dir = d * inversesqrt(ray.dist2);
+            ray.atten = clamp(L(rec + 3u) * dist + L(rec + 7u), 0.0, 1.0);
+            if (type == 2u) {
+                ray.atten = float(L(rec + 17u) <= dist) * ray.atten *
+                            clamp(dot(vec3(L(rec + 12u), L(rec + 13u), L(rec + 14u)), ray.dir) *
+                                      L(rec + 15u) + L(rec + 16u), 0.0, 1.0);
+            }
+        } else {
+            // Box: the pixel into the box, clamped, back out to the nearest point of it.
+            const vec3 uvw = clamp(vec3(
+                L(rec + 20u) * s.pos.x + L(rec + 21u) * s.pos.y + L(rec + 22u) * s.pos.z + L(rec + 23u),
+                L(rec + 24u) * s.pos.x + L(rec + 25u) * s.pos.y + L(rec + 26u) * s.pos.z + L(rec + 27u),
+                L(rec + 28u) * s.pos.x + L(rec + 29u) * s.pos.y + L(rec + 30u) * s.pos.z + L(rec + 31u)),
+                0.0, 1.0);
+            const vec3 nearest = vec3(
+                L(rec + 32u) * uvw.x + L(rec + 33u) * uvw.y + L(rec + 34u) * uvw.z + L(rec + 35u),
+                L(rec + 36u) * uvw.x + L(rec + 37u) * uvw.y + L(rec + 38u) * uvw.z + L(rec + 39u),
+                L(rec + 40u) * uvw.x + L(rec + 41u) * uvw.y + L(rec + 42u) * uvw.z + L(rec + 43u));
+            const vec3 d = s.pos - nearest;
+            ray.dist2 = dot(d, d);
+            const float dist = sqrt(ray.dist2);
+            ray.dir = (0.01 < dist) ? d * inversesqrt(ray.dist2) : -s.n;
+            ray.atten = clamp(L(rec + 3u) * dist + 1.0, 0.0, 1.0);
+        }
+        const float energy = MaskedOut(LU(rec + 18u), s.flag0) ? 0.0 : ray.atten * ray.atten;
+        if (!(1e-6 < energy)) {
+            continue;
+        }
+        const float a = SizedRoughness(s, L(rec + 10u), ray.dist2);
+        const vec4 b = Brdf(s, ray.dir, a);
+        const float direct = s.light_amount * energy * b.z;
+        const float spec = L(rec + 8u) * b.x * direct;
+        const float diffuse = b.y * direct * L(rec + 9u);
+        lit += vec3(L(rec + 4u), L(rec + 5u), L(rec + 6u)) * (s.albedo * diffuse + spec);
+    }
+
+    // Shadowed spots: their own shadow (a layer of spot_shadows) and translucency strength.
+    for (uint i = 0u; i < shadowed_count; ++i) {
+        const uint rec = list_shadowed[min(255u, i)] * 44u;
+        const vec3 d = s.pos - vec3(L(rec), L(rec + 1u), L(rec + 2u));
+        const float dist2 = dot(d, d);
+        const float dist = sqrt(dist2);
+        const vec3 dir = d * inversesqrt(dist2);
+        const float cone = clamp(dot(vec3(L(rec + 12u), L(rec + 13u), L(rec + 14u)), dir) *
+                                     L(rec + 15u) + L(rec + 16u), 0.0, 1.0);
+        const float atten = float(L(rec + 17u) <= dist) *
+                            clamp(L(rec + 3u) * dist + L(rec + 7u), 0.0, 1.0) * cone;
+        const float energy = MaskedOut(LU(rec + 18u), s.flag0) ? 0.0 : atten * atten;
+        if (!(1e-6 < energy)) {
+            continue;
+        }
+        const uint layer = LU(rec + 19u);
+        const float a = SizedRoughness(s, L(rec + 10u), dist2);
+        const vec4 b = Brdf(s, dir, a);
+        const float shadowed = energy * texelFetch(spot_shadows, ivec3(pixel, layer), 0).x;
+        const float direct = shadowed * b.z;
+        const float spec = L(rec + 8u) * b.x * direct;
+        const float back = C(56u + layer * 4u) * s.translucency * shadowed;
+        const float diffuse = b.y * (b.w * back + direct) * L(rec + 9u);
+        lit += vec3(L(rec + 4u), L(rec + 5u), L(rec + 6u)) * (s.albedo * diffuse + spec);
+    }
+
+    // Ambient: the sky's irradiance and the per-pixel ambient, mixed by its occlusion.
+    const vec3 irr_coord = CubeCoord(s.n);
+    const vec3 irradiance = C(39) * textureLod(sampler2DArray(irradiance_cube, linear_clamp),
+                                               irr_coord, 0.0).rgb;
+    const vec4 ambient_px = texelFetch(ambient, ivec2(pixel), 0);
+    const vec3 amb = max(vec3(C(43)), ambient_px.rgb);
+    const float occlusion = ambient_px.w;
+    const float sky_scale = s.flag0 ? 1.0 : C(31);
+    const float amb_scale = s.flag0 ? C(35) : C(34);
+    const vec3 ambient_light = mix(sky_scale * irradiance, amb_scale * amb, occlusion);
+    const float amb_luma = dot(amb, vec3(0.2126, 0.7152, 0.0722));
+
+    const vec2 env = textureLod(sampler2D(brdf_lut, linear_clamp), vec2(s.gloss, -n_dot_view), 0.0).xy;
+    const float env_spec = env.x * s.f0 + env.y * s.f90;
+    const vec3 diffuse = s.albedo * (s.light_amount - s.light_amount * env_spec) * ambient_light + lit;
+    imageStore(diffuse_out, ivec2(pixel), vec4(diffuse, env_spec).zyxw);
+
+    // Reflections: probes (parallax-corrected), the sky for what they leave, then light cards.
+    const vec3 refl = s.view - 2.0 * n_dot_view * s.n;
+    const float mip = 5.0 - 5.0 * s.gloss;
+    const float probe_occlusion = C(54) * occlusion;
+    const float sh_xx_yy = s.n.x * s.n.x - s.n.y * s.n.y;
+    float weight = 0.0;
+    vec3 probe_sum = vec3(0.0);
+    const uint probe_count = min(128u, list_probe_count);
+    for (uint i = 0u; i < probe_count; ++i) {
+        const uint rec = list_probe[i] * 44u;
+        const vec3 local = vec3(
+            P(rec) * s.pos.x + P(rec + 3u) * s.pos.y + P(rec + 6u) * s.pos.z + P(rec + 9u),
+            P(rec + 1u) * s.pos.x + P(rec + 4u) * s.pos.y + P(rec + 7u) * s.pos.z + P(rec + 10u),
+            P(rec + 2u) * s.pos.x + P(rec + 5u) * s.pos.y + P(rec + 8u) * s.pos.z + P(rec + 11u));
+        const float w = P(rec + 18u) * clamp(P(rec + 12u) * abs(local.x) + P(rec + 15u), 0.0, 1.0) *
+                        clamp(P(rec + 13u) * abs(local.y) + P(rec + 16u), 0.0, 1.0) *
+                        clamp(P(rec + 14u) * abs(local.z) + P(rec + 17u), 0.0, 1.0);
+        if (w == 0.0) {
+            continue;
+        }
+        // The ray's exit from two slabs of the box (planes at dwords 32.., 35.., 38.., 41..).
+        float t = 1000000.0;
+        for (uint axis = 0u; axis < 2u; ++axis) {
+            const vec3 pl = vec3(P(rec + 32u + axis), P(rec + 35u + axis), P(rec + 38u + axis));
+            const float inv = 1.0 / dot(pl, refl);
+            const float at = dot(pl, s.pos) + P(rec + 41u + axis);
+            t = min(t, max(inv - inv * at, -inv - inv * at));
+        }
+        const vec3 hit = s.pos + refl * t - vec3(P(rec + 29u), P(rec + 30u), P(rec + 31u));
+        vec3 coord = CubeCoord(hit);
+        coord.z += P(rec + 19u) * 8.0;
+        coord.z = fma(floor(coord.z / 8.0), -2.0, coord.z);
+        const vec3 cube = textureLod(sampler2DArray(probe_cubes, linear_mips), coord, mip).rgb;
+        float sh[9] = float[](P(rec + 20u), P(rec + 21u), P(rec + 22u), P(rec + 23u), P(rec + 24u),
+                              P(rec + 25u), P(rec + 26u), P(rec + 27u), P(rec + 28u));
+        const float scale = C(53) * probe_occlusion * (amb_luma * (1.0 / Sh9(sh, s.n)) - 1.0) + C(53);
+        weight += w;
+        probe_sum += cube * w * scale;
+    }
+
+    if (depth == 0.0) {
+        return;  // Sky in a tile with geometry: the frame is left as it is.
+    }
+    vec3 specular;
+    if (1.0 > weight) {
+        float sh[9] = float[](C(44), C(45), C(46), C(47), C(48), C(49), C(50), C(51), C(52));
+        const float scale = probe_occlusion * (amb_luma * (1.0 / Sh9(sh, s.n)) - 1.0) + 1.0;
+        const vec3 sky_coord = CubeCoord(refl);
+        const vec3 sky_light = textureLod(sampler2DArray(sky_cube, linear_mips), sky_coord, mip).rgb;
+        specular = C(53) * (1.0 - weight) * sky_light * scale + probe_sum;
+    } else {
+        specular = probe_sum * (1.0 / weight);
+    }
+
+    // Light cards: rectangles the reflection may hit, blended over one another.
+    const float spread_g = fma(s.gloss, fma(fma(-3.135, s.gloss, 7.611), s.gloss, -6.3832), 1.9072);
+    vec3 card_sum = vec3(0.0);
+    float card_alpha = 0.0;
+    for (uint i = 0u; i < CU(26); ++i) {
+        const uint rec = i * 28u;  // 112 bytes.
+        const vec3 plane_n = vec3(K(rec + 2u), K(rec + 5u), K(rec + 8u));
+        const float in_front = dot(plane_n, s.pos) + K(rec + 11u);
+        const float toward = dot(plane_n, refl);
+        vec4 card = vec4(0.0);
+        if (!((1e-4 > in_front) || (-1e-4 < toward))) {
+            const vec3 axis_u = vec3(K(rec), K(rec + 3u), K(rec + 6u));
+            const vec3 axis_v = vec3(K(rec + 1u), K(rec + 4u), K(rec + 7u));
+            const float u0 = dot(axis_u, s.pos) + K(rec + 9u);
+            const float v0 = dot(axis_v, s.pos) + K(rec + 10u);
+            const float spread = spread_g * spread_g * (u0 * u0 + v0 * v0 + in_front * in_front);
+            const float t = (1.0 / -toward) * in_front;
+            const float u = t * dot(axis_u, refl) + u0;
+            const float v = t * dot(axis_v, refl) + v0;
+            const float soft = sqrt(spread);
+            const float hu = max(0.0, K(rec + 18u) - soft);
+            const float hv = max(0.0, K(rec + 19u) - soft);
+            const float du = u - min(hu, max(-hu, u));
+            const float dv = v - min(hv, max(-hv, v));
+            const float inv_spread = 1.0 / spread;
+            const float falloff = clamp(1.0 - inv_spread * (du * du + dv * dv), 0.0, 1.0);
+            if (falloff != 0.0) {
+                const vec2 tex = vec2(K(rec + 12u) * u + K(rec + 14u) * v + K(rec + 16u),
+                                      K(rec + 13u) * u + K(rec + 15u) * v + K(rec + 17u));
+                const float layer = roundEven(K(rec + 22u));
+                const float lod = log2(K(rec + 21u) * spread) * 0.5;
+                const vec3 ramp = textureLod(sampler2DArray(card_ramps, linear_wrap),
+                                             vec3(K(rec + 27u), 0.0, K(rec + 22u)), 0.0).rgb;
+                const vec3 colour = textureLod(sampler2DArray(card_colour, linear_mips),
+                                               vec3(tex, layer), lod).rgb;
+                const float alpha_tex = textureLod(sampler2DArray(card_alpha_map, linear_mips),
+                                                   vec3(tex, layer), lod).y;
+                card.rgb = vec3(K(rec + 23u), K(rec + 24u), K(rec + 25u)) * colour * ramp;
+                card.a = K(rec + 26u) * falloff * falloff * alpha_tex * min(1.0, K(rec + 20u) * inv_spread);
+            }
+        }
+        card_sum = mix(card_sum, card.rgb, card.a);
+        card_alpha = card_alpha + card.a - card_alpha * card.a;
+    }
+
+    const vec3 reflections = specular * (1.0 - card_alpha) + card_sum;
+    const vec4 frame = texelFetch(frame_in, ivec2(pixel), 0);
+    const vec3 result = frame.rgb + diffuse + s.spec_amount * env_spec * reflections;
+    imageStore(frame_out, ivec2(pixel), vec4(result, frame.w).zyxw);
+}

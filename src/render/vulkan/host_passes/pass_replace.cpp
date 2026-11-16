@@ -72,6 +72,8 @@ constexpr std::array Known{
     Replacement{.name = "ssr_quarter", .ps_hash = 0x1bb30935, .run = RunSsrQuarter},
     Replacement{.name = "ssr_fill", .ps_hash = 0xdac9874d, .run = RunSsrFill},
     Replacement{.name = "ssr_blur", .ps_hash = 0xd5da1f3b, .run = RunSsrBlur},
+    // The reflections' trace with history (P446).
+    Replacement{.name = "ssr_trace", .ps_hash = 0x204f45fe, .run = RunSsrTrace},
 };
 
 struct Registry {

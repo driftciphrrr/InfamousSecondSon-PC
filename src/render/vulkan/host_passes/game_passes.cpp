@@ -36,6 +36,7 @@
 #include "render/host_shaders/ssr_quarter_frag.h"
 #include "render/host_shaders/ssr_fill_frag.h"
 #include "render/host_shaders/ssr_blur_frag.h"
+#include "render/host_shaders/ssr_trace_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/host_shaders/post_blur7_frag.h"
@@ -1555,6 +1556,84 @@ bool RunSsrBlur(Host& host, const Draw& draw) {
     LogOnce(logged, "ssr_blur", draw, *dst, map, fmt::format(", step {} {}", c[18], c[19]));
     pass.Draw(host, in, *dst, view,
               pass.Get(host.instance.GetDevice(), view.format, SSR_BLUR_FRAG, "ssr_blur.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunSsrTrace(Host& host, const Draw& draw) {
+    struct Push {
+        float f[55];
+    };
+    // The quarter frame point (0) and bilinear (2), the normals (texel loads), the history.
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push),
+                  {vk::Filter::eNearest, vk::Filter::eNearest, vk::Filter::eLinear,
+                   vk::Filter::eNearest});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    if (host.instance.MaxPushConstantsSize() < sizeof(Push)) {
+        LeftToGame(refused, "ssr_trace", "push constants {} bytes, {} needed",
+                   host.instance.MaxPushConstantsSize(), sizeof(Push));
+        return false;
+    }
+    Render::Image* dst = Target(host, draw, "ssr_trace", refused);
+    std::array<Input, 3> in{};
+    if (!dst || !Inputs(host, dst, in, "ssr_trace", refused)) {
+        return false;
+    }
+    if (!SameSize(*in[0].image, *dst) || !SameSize(*in[2].image, *dst) || in[1].IsDepth()) {
+        LeftToGame(refused, "ssr_trace", "inputs: quarter frame and history not the target's size");
+        return false;
+    }
+    if (host.ps.samplers.size() < 2) {
+        LeftToGame(refused, "ssr_trace", "{} samplers", host.ps.samplers.size());
+        return false;
+    }
+    const AmdGpu::Sampler point = host.ps.samplers[0].GetSharp(host.ps);
+    const AmdGpu::Sampler linear = host.ps.samplers[1].GetSharp(host.ps);
+    const auto clamped = [](const AmdGpu::Sampler& ss) {
+        return ss.clamp_x == AmdGpu::ClampMode::ClampLastTexel &&
+               ss.clamp_y == AmdGpu::ClampMode::ClampLastTexel;
+    };
+    if (point.xy_min_filter != AmdGpu::Filter::Point ||
+        point.xy_mag_filter != AmdGpu::Filter::Point ||
+        linear.xy_min_filter != AmdGpu::Filter::Bilinear ||
+        linear.xy_mag_filter != AmdGpu::Filter::Bilinear || !clamped(point) || !clamped(linear)) {
+        LeftToGame(refused, "ssr_trace", "samplers not point and bilinear, clamped to the edge");
+        return false;
+    }
+    std::array<float, 22> c{};
+    std::array<float, 16> to_view{};
+    std::array<float, 16> to_screen{};
+    std::array<float, 3> camera{};
+    if (!ReadConstants(host.ps, 0, 0, c) || !ReadConstants(host.ps, 1, 16, to_view) ||
+        !ReadConstants(host.ps, 2, 0, to_screen) || !ReadConstants(host.ps, 2, 32, camera)) {
+        LeftToGame(refused, "ssr_trace", "constants not read");
+        return false;
+    }
+    Push push{};
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[0], &map, 4);
+    push.f[1] = c[20];
+    push.f[2] = c[21];
+    push.f[3] = c[12];
+    push.f[4] = c[13];
+    push.f[5] = c[14];
+    std::memcpy(&push.f[6], c.data(), 12 * 4);
+    std::memcpy(&push.f[18], to_view.data(), sizeof(to_view));
+    std::memcpy(&push.f[34], to_screen.data(), sizeof(to_screen));
+    std::memcpy(&push.f[50], camera.data(), sizeof(camera));
+    push.f[53] = 1.0f / draw.rt0_width;
+    push.f[54] = 1.0f / draw.rt0_height;
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "ssr_trace", draw, *dst, map,
+            fmt::format(", normals {}x{} (scale {} {}), fade {}, depth bias {} scale {}",
+                        in[1].image->info.size.width, in[1].image->info.size.height, c[20], c[21],
+                        c[12], c[13], c[14]));
+    pass.Draw(host, std::array{in[0], in[1], in[0], in[2]}, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, SSR_TRACE_FRAG, "ssr_trace.frag"),
               &push, sizeof(push));
     return true;
 }

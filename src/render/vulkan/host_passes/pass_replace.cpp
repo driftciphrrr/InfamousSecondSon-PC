@@ -66,6 +66,12 @@ constexpr std::array Known{
     Replacement{.name = "linear_depth", .ps_hash = 0xc5589edb, .run = RunLinearDepth},
     Replacement{.name = "ao_blur", .ps_hash = 0x4b2aa69c, .run = RunAoBlur},
     Replacement{.name = "ambient_occlusion", .ps_hash = 0xa43fe5bd, .run = RunAmbientOcclusion},
+    // Screen-space reflections: half and quarter frames (P444, P445), hole fill (P448), blur
+    // (P449, P450). docs/native/reflections.md.
+    Replacement{.name = "ssr_half", .ps_hash = 0xc0edcaf3, .run = RunSsrHalf},
+    Replacement{.name = "ssr_quarter", .ps_hash = 0x1bb30935, .run = RunSsrQuarter},
+    Replacement{.name = "ssr_fill", .ps_hash = 0xdac9874d, .run = RunSsrFill},
+    Replacement{.name = "ssr_blur", .ps_hash = 0xd5da1f3b, .run = RunSsrBlur},
 };
 
 struct Registry {

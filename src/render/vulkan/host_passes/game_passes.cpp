@@ -32,6 +32,10 @@
 #include "render/host_shaders/linear_depth_frag.h"
 #include "render/host_shaders/ao_blur_frag.h"
 #include "render/host_shaders/ambient_occlusion_frag.h"
+#include "render/host_shaders/ssr_half_frag.h"
+#include "render/host_shaders/ssr_quarter_frag.h"
+#include "render/host_shaders/ssr_fill_frag.h"
+#include "render/host_shaders/ssr_blur_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/host_shaders/post_blur7_frag.h"
@@ -1383,6 +1387,174 @@ bool RunAmbientOcclusion(Host& host, const Draw& draw) {
     pass.Draw(host, in, *dst, view,
               pass.Get(host.instance.GetDevice(), view.format, AMBIENT_OCCLUSION_FRAG,
                        "ambient_occlusion.frag", &specialization),
+              &push, sizeof(push));
+    return true;
+}
+
+namespace {
+
+/// The four reflection passes' sampler-less inputs (texel loads) need no filtering.
+FullscreenPass& PointPass(Host& host, u32 push_size, u32 inputs) {
+    auto* p = new FullscreenPass;
+    std::vector<vk::Filter> filters(inputs, vk::Filter::eNearest);
+    std::vector<FullscreenPass::Sampling> sampling;
+    for (const vk::Filter filter : filters) {
+        sampling.push_back({filter, vk::SamplerAddressMode::eClampToEdge});
+    }
+    p->Create(host.instance.GetDevice(), push_size, sampling);
+    return *p;
+}
+
+bool HalfOf(const Render::Image& big, const Render::Image& small) {
+    return big.info.size.width == small.info.size.width * 2 &&
+           big.info.size.height == small.info.size.height * 2;
+}
+
+} // Anonymous namespace
+
+bool RunSsrHalf(Host& host, const Draw& draw) {
+    struct Push {
+        float f[3];
+    };
+    static FullscreenPass& pass = PointPass(host, sizeof(Push), 3);
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "ssr_half", refused);
+    std::array<Input, 3> in{};
+    if (!dst || !Inputs(host, dst, in, "ssr_half", refused)) {
+        return false;
+    }
+    // Depth, its stencil, the lit frame; each twice the target's size.
+    if (!in[0].IsDepth() || in[1].image != in[0].image || in[2].IsDepth() ||
+        !HalfOf(*in[0].image, *dst) || !HalfOf(*in[2].image, *dst)) {
+        LeftToGame(refused, "ssr_half", "inputs not depth, stencil, frame at twice the size");
+        return false;
+    }
+    std::array<float, 2> c{};
+    if (!ReadConstants(host.ps, 0, 0, c)) {
+        LeftToGame(refused, "ssr_half", "constants not read");
+        return false;
+    }
+    Push push{};
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[0], &map, 4);
+    push.f[1] = c[0];
+    push.f[2] = c[1];
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "ssr_half", draw, *dst, map,
+            fmt::format(", from {}x{}, depth bias {} scale {}", in[2].image->info.size.width,
+                        in[2].image->info.size.height, c[0], c[1]));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, SSR_HALF_FRAG, "ssr_half.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunSsrQuarter(Host& host, const Draw& draw) {
+    struct Push {
+        float f[4];
+    };
+    static FullscreenPass& pass = PointPass(host, sizeof(Push), 1);
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "ssr_quarter", refused);
+    std::array<Input, 1> in{};
+    if (!dst || !Inputs(host, dst, in, "ssr_quarter", refused)) {
+        return false;
+    }
+    std::array<float, 5> c{};
+    if (!ReadConstants(host.ps, 0, 0, c)) {
+        LeftToGame(refused, "ssr_quarter", "constants not read");
+        return false;
+    }
+    Push push{};
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[0], &map, 4);
+    push.f[1] = c[0];
+    push.f[2] = c[1];
+    push.f[3] = c[4];
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "ssr_quarter", draw, *dst, map,
+            fmt::format(", from {}x{}, ratio {}", in[0].image->info.size.width,
+                        in[0].image->info.size.height, c[4]));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, SSR_QUARTER_FRAG,
+                       "ssr_quarter.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunSsrFill(Host& host, const Draw& draw) {
+    struct Push {
+        float f[3];
+    };
+    static FullscreenPass& pass = PointPass(host, sizeof(Push), 2);
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "ssr_fill", refused);
+    std::array<Input, 2> in{};
+    if (!dst || !Inputs(host, dst, in, "ssr_fill", refused)) {
+        return false;
+    }
+    if (!SameSize(*in[0].image, *dst) || !SameSize(*in[1].image, *dst)) {
+        LeftToGame(refused, "ssr_fill", "inputs not the target's size");
+        return false;
+    }
+    std::array<float, 15> c{};
+    if (!ReadConstants(host.ps, 0, 0, c)) {
+        LeftToGame(refused, "ssr_fill", "constants not read");
+        return false;
+    }
+    Push push{};
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[0], &map, 4);
+    push.f[1] = c[13];
+    push.f[2] = c[14];
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "ssr_fill", draw, *dst, map,
+            fmt::format(", depth bias {} scale {}", c[13], c[14]));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, SSR_FILL_FRAG, "ssr_fill.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunSsrBlur(Host& host, const Draw& draw) {
+    struct Push {
+        float f[5];
+    };
+    static FullscreenPass& pass = PointPass(host, sizeof(Push), 1);
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "ssr_blur", refused);
+    std::array<Input, 1> in{};
+    if (!dst || !Inputs(host, dst, in, "ssr_blur", refused)) {
+        return false;
+    }
+    if (host.ps.samplers.empty()) {
+        LeftToGame(refused, "ssr_blur", "no sampler");
+        return false;
+    }
+    const AmdGpu::Sampler ssharp = host.ps.samplers[0].GetSharp(host.ps);
+    if (ssharp.xy_min_filter != AmdGpu::Filter::Point ||
+        ssharp.xy_mag_filter != AmdGpu::Filter::Point ||
+        ssharp.clamp_x != AmdGpu::ClampMode::ClampLastTexel ||
+        ssharp.clamp_y != AmdGpu::ClampMode::ClampLastTexel) {
+        LeftToGame(refused, "ssr_blur", "sampler not point, clamped to the edge");
+        return false;
+    }
+    std::array<float, 20> c{};
+    if (!ReadConstants(host.ps, 0, 0, c)) {
+        LeftToGame(refused, "ssr_blur", "constants not read");
+        return false;
+    }
+    Push push{};
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[0], &map, 4);
+    push.f[1] = 1.0f / draw.rt0_width;
+    push.f[2] = 1.0f / draw.rt0_height;
+    push.f[3] = c[18];
+    push.f[4] = c[19];
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "ssr_blur", draw, *dst, map, fmt::format(", step {} {}", c[18], c[19]));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, SSR_BLUR_FRAG, "ssr_blur.frag"),
               &push, sizeof(push));
     return true;
 }

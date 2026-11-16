@@ -5,6 +5,7 @@
 // game's own draw would.
 
 #include <cmath>
+#include <memory>
 #include <cstring>
 #include <utility>
 #include <initializer_list>
@@ -30,6 +31,7 @@
 #include "render/host_shaders/depth_copy_frag.h"
 #include "render/host_shaders/linear_depth_frag.h"
 #include "render/host_shaders/ao_blur_frag.h"
+#include "render/host_shaders/ambient_occlusion_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/host_shaders/post_blur7_frag.h"
@@ -145,7 +147,7 @@ struct FullscreenPass {
     }
 
     vk::Pipeline Get(vk::Device device, vk::Format format, std::span<const u32> fragment_spv,
-                     const char* name) {
+                     const char* name, const vk::SpecializationInfo* specialization = nullptr) {
         if (const auto it = pipelines.find(format); it != pipelines.end()) {
             return *it->second;
         }
@@ -156,8 +158,10 @@ struct FullscreenPass {
         const std::array stages{
             vk::PipelineShaderStageCreateInfo{
                 .stage = vk::ShaderStageFlagBits::eVertex, .module = vs, .pName = "main"},
-            vk::PipelineShaderStageCreateInfo{
-                .stage = vk::ShaderStageFlagBits::eFragment, .module = fs, .pName = "main"},
+            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment,
+                                              .module = fs,
+                                              .pName = "main",
+                                              .pSpecializationInfo = specialization},
         };
         const vk::PipelineRenderingCreateInfo rendering{
             .colorAttachmentCount = depth_target ? 0u : 1u,
@@ -1207,8 +1211,11 @@ bool RunLinearDepth(Host& host, const Draw& draw) {
     // offset is its buffer 2's dwords 2-3 (buffer 1 is the full-screen triangle).
     std::array<float, 2> c{};
     std::array<float, 2> offset{};
-    if (!ReadConstants(host.ps, 0, 0, c) ||
-        (draw.vs_hash == 0xe7376f3c && !ReadConstants(host.vs, 2, 2, offset))) {
+    if (draw.vs_hash != 0xe7376f3c) {
+        LeftToGame(refused, "linear_depth", "vertex shader {:#x}", draw.vs_hash);
+        return false;
+    }
+    if (!ReadConstants(host.ps, 0, 0, c) || !ReadConstants(host.vs, 2, 2, offset)) {
         LeftToGame(refused, "linear_depth", "constants not read");
         return false;
     }
@@ -1278,6 +1285,104 @@ bool RunAoBlur(Host& host, const Draw& draw) {
     FullscreenPass& pass = *passes[bilinear ? 1 : 0];
     pass.Draw(host, in, *dst, view,
               pass.Get(host.instance.GetDevice(), view.format, AO_BLUR_FRAG, "ao_blur.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunAmbientOcclusion(Host& host, const Draw& draw) {
+    struct Push {
+        float f[23];
+    };
+    // The kernel (constants 24-215) as specialization constants, one pass per kernel seen (the
+    // game's is fixed; a few kept in case a scene has its own).
+    struct Variant {
+        std::array<float, 192> kernel;
+        FullscreenPass pass;
+    };
+    static std::vector<std::unique_ptr<Variant>> variants;
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "ambient_occlusion", refused);
+    std::array<Input, 2> in{};
+    if (!dst || !Inputs(host, dst, in, "ambient_occlusion", refused)) {
+        return false;
+    }
+    if (draw.vs_hash != 0x3f94c5dc) {
+        LeftToGame(refused, "ambient_occlusion", "vertex shader {:#x}", draw.vs_hash);
+        return false;
+    }
+    if (host.ps.samplers.empty()) {
+        LeftToGame(refused, "ambient_occlusion", "no sampler");
+        return false;
+    }
+    const AmdGpu::Sampler ssharp = host.ps.samplers[0].GetSharp(host.ps);
+    if (ssharp.xy_min_filter != AmdGpu::Filter::Point ||
+        ssharp.xy_mag_filter != AmdGpu::Filter::Point ||
+        ssharp.clamp_x != AmdGpu::ClampMode::ClampLastTexel ||
+        ssharp.clamp_y != AmdGpu::ClampMode::ClampLastTexel) {
+        LeftToGame(refused, "ambient_occlusion", "sampler not point, clamped to the edge");
+        return false;
+    }
+    std::array<float, 227> c{};
+    std::array<float, 2> offset{};
+    if (!ReadConstants(host.ps, 0, 0, c) || !ReadConstants(host.vs, 2, 2, offset)) {
+        LeftToGame(refused, "ambient_occlusion", "constants not read");
+        return false;
+    }
+    std::array<float, 192> kernel;
+    std::memcpy(kernel.data(), &c[24], sizeof(kernel));
+    Variant* variant = nullptr;
+    for (const auto& v : variants) {
+        if (std::memcmp(v->kernel.data(), kernel.data(), sizeof(kernel)) == 0) {
+            variant = v.get();
+            break;
+        }
+    }
+    bool new_kernel = false;
+    if (!variant) {
+        if (variants.size() >= 4) {
+            LeftToGame(refused, "ambient_occlusion", "a fifth kernel");
+            return false;
+        }
+        auto v = std::make_unique<Variant>();
+        v->kernel = kernel;
+        v->pass.Create(host.instance.GetDevice(), sizeof(Push),
+                       {vk::Filter::eNearest, vk::Filter::eNearest});
+        variant = v.get();
+        variants.push_back(std::move(v));
+        new_kernel = true;
+    }
+    std::array<vk::SpecializationMapEntry, 192> entries;
+    for (u32 i = 0; i < 192; ++i) {
+        entries[i] = {.constantID = i, .offset = i * 4, .size = 4};
+    }
+    const vk::SpecializationInfo specialization{
+        .mapEntryCount = static_cast<u32>(entries.size()),
+        .pMapEntries = entries.data(),
+        .dataSize = sizeof(kernel),
+        .pData = variant->kernel.data(),
+    };
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    push.f[2] = offset[0];
+    push.f[3] = offset[1];
+    std::memcpy(&push.f[4], &c[4], 10 * 4);
+    std::memcpy(&push.f[14], &c[216], 3 * 4);
+    std::memcpy(&push.f[17], &c[220], 3 * 4);
+    std::memcpy(&push.f[20], &c[224], 3 * 4);
+    if (new_kernel) {
+        LOG_INFO(Render_Vulkan, "Host pass ambient_occlusion: kernel {} of 4", variants.size());
+    }
+    LogOnce(logged, "ambient_occlusion", draw, *dst, PackedExportMap(draw),
+            fmt::format(", normals {}x{}, depth {}x{}, scale {} {}, depth range {} {}",
+                        in[0].image->info.size.width, in[0].image->info.size.height,
+                        in[1].image->info.size.width, in[1].image->info.size.height, c[4], c[5],
+                        c[8], c[9]));
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    FullscreenPass& pass = variant->pass;
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, AMBIENT_OCCLUSION_FRAG,
+                       "ambient_occlusion.frag", &specialization),
               &push, sizeof(push));
     return true;
 }

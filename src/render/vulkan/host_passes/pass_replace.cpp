@@ -65,6 +65,7 @@ constexpr std::array Known{
     Replacement{.name = "depth_copy", .ps_hash = 0x9f350c18, .run = RunDepthCopy},
     Replacement{.name = "linear_depth", .ps_hash = 0xc5589edb, .run = RunLinearDepth},
     Replacement{.name = "ao_blur", .ps_hash = 0x4b2aa69c, .run = RunAoBlur},
+    Replacement{.name = "ambient_occlusion", .ps_hash = 0xa43fe5bd, .run = RunAmbientOcclusion},
 };
 
 struct Registry {

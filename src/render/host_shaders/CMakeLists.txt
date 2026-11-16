@@ -63,6 +63,8 @@ add_host_shader(game/tonemap.frag tonemap_frag)
 add_host_shader(game/bloom_bright.frag bloom_bright_frag)
 add_host_shader(game/bloom_combine.frag bloom_combine_frag)
 add_host_shader(game/depth_copy.frag depth_copy_frag)
+add_host_shader(game/linear_depth.frag linear_depth_frag)
+add_host_shader(game/ao_blur.frag ao_blur_frag)
 add_host_shader(game/exposure_meter.comp exposure_meter_comp)
 add_host_shader(game/tiled_lighting.comp tiled_lighting_comp)
 

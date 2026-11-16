@@ -63,6 +63,8 @@ constexpr std::array Known{
     Replacement{.name = "bloom_combine", .ps_hash = 0xeadaa935, .run = RunBloomCombine},
     // The half-size depth the motion blur reads (P486).
     Replacement{.name = "depth_copy", .ps_hash = 0x9f350c18, .run = RunDepthCopy},
+    Replacement{.name = "linear_depth", .ps_hash = 0xc5589edb, .run = RunLinearDepth},
+    Replacement{.name = "ao_blur", .ps_hash = 0x4b2aa69c, .run = RunAoBlur},
 };
 
 struct Registry {

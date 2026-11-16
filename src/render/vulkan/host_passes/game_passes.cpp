@@ -28,6 +28,8 @@
 #include "render/host_shaders/bloom_bright_frag.h"
 #include "render/host_shaders/bloom_combine_frag.h"
 #include "render/host_shaders/depth_copy_frag.h"
+#include "render/host_shaders/linear_depth_frag.h"
+#include "render/host_shaders/ao_blur_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/host_shaders/post_blur7_frag.h"
@@ -1166,6 +1168,116 @@ bool RunDepthCopy(Host& host, const Draw& draw) {
     }
     pass.Draw(host, in, dst, view,
               pass.Get(host.instance.GetDevice(), view.format, DEPTH_COPY_FRAG, "depth_copy.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunLinearDepth(Host& host, const Draw& draw) {
+    struct Push {
+        float f[6];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eNearest});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "linear_depth", refused);
+    std::array<Input, 1> in{};
+    if (!dst || !Inputs(host, dst, in, "linear_depth", refused)) {
+        return false;
+    }
+    if (!in[0].IsDepth()) {
+        LeftToGame(refused, "linear_depth", "source not depth");
+        return false;
+    }
+    if (host.ps.samplers.empty()) {
+        LeftToGame(refused, "linear_depth", "no sampler");
+        return false;
+    }
+    const AmdGpu::Sampler ssharp = host.ps.samplers[0].GetSharp(host.ps);
+    if (ssharp.xy_min_filter != AmdGpu::Filter::Point ||
+        ssharp.xy_mag_filter != AmdGpu::Filter::Point ||
+        ssharp.clamp_x != AmdGpu::ClampMode::ClampLastTexel ||
+        ssharp.clamp_y != AmdGpu::ClampMode::ClampLastTexel) {
+        LeftToGame(refused, "linear_depth", "sampler not point, clamped to the edge");
+        return false;
+    }
+    // Pixel shader constants 0-1 (bias, scale); the vertex shader's (0xe7376f3c) texcoord
+    // offset is its buffer 2's dwords 2-3 (buffer 1 is the full-screen triangle).
+    std::array<float, 2> c{};
+    std::array<float, 2> offset{};
+    if (!ReadConstants(host.ps, 0, 0, c) ||
+        (draw.vs_hash == 0xe7376f3c && !ReadConstants(host.vs, 2, 2, offset))) {
+        LeftToGame(refused, "linear_depth", "constants not read");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    push.f[2] = offset[0];
+    push.f[3] = offset[1];
+    push.f[4] = c[0];
+    push.f[5] = c[1];
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "linear_depth", draw, *dst, PackedExportMap(draw),
+            fmt::format(", from {}x{}, bias {} scale {}, offset {} {}",
+                        in[0].image->info.size.width, in[0].image->info.size.height, c[0], c[1],
+                        offset[0], offset[1]));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, LINEAR_DEPTH_FRAG,
+                       "linear_depth.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunAoBlur(Host& host, const Draw& draw) {
+    struct Push {
+        float f[7];
+    };
+    // Point or bilinear, as the game's sampler for the draw is (one for both images).
+    static std::array<FullscreenPass*, 2>& passes = *[&] {
+        auto* p = new std::array<FullscreenPass*, 2>{new FullscreenPass, new FullscreenPass};
+        (*p)[0]->Create(host.instance.GetDevice(), sizeof(Push),
+                        {vk::Filter::eNearest, vk::Filter::eNearest});
+        (*p)[1]->Create(host.instance.GetDevice(), sizeof(Push),
+                        {vk::Filter::eLinear, vk::Filter::eLinear});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "ao_blur", refused);
+    std::array<Input, 2> in{};
+    if (!dst || !Inputs(host, dst, in, "ao_blur", refused)) {
+        return false;
+    }
+    if (host.ps.samplers.empty()) {
+        LeftToGame(refused, "ao_blur", "no sampler");
+        return false;
+    }
+    const AmdGpu::Sampler ssharp = host.ps.samplers[0].GetSharp(host.ps);
+    const bool bilinear = ssharp.xy_min_filter != AmdGpu::Filter::Point ||
+                          ssharp.xy_mag_filter != AmdGpu::Filter::Point;
+    if (ssharp.clamp_x != AmdGpu::ClampMode::ClampLastTexel ||
+        ssharp.clamp_y != AmdGpu::ClampMode::ClampLastTexel) {
+        LeftToGame(refused, "ao_blur", "sampler not clamped to the edge");
+        return false;
+    }
+    std::array<float, 5> c{};
+    if (!ReadConstants(host.ps, 0, 16, c)) {
+        LeftToGame(refused, "ao_blur", "constants not read");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    std::memcpy(&push.f[2], c.data(), sizeof(c));
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "ao_blur", draw, *dst, PackedExportMap(draw),
+            fmt::format(", {}, offsets {} {} / {} {}, depth scale {}",
+                        bilinear ? "bilinear" : "point", c[0], c[1], c[2], c[3], c[4]));
+    FullscreenPass& pass = *passes[bilinear ? 1 : 0];
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, AO_BLUR_FRAG, "ao_blur.frag"),
               &push, sizeof(push));
     return true;
 }

@@ -105,6 +105,8 @@ bool RunTonemap(Host& host, const Draw& draw);
 bool RunBloomBright(Host& host, const Draw& draw);
 bool RunBloomCombine(Host& host, const Draw& draw);
 bool RunDepthCopy(Host& host, const Draw& draw);
+bool RunLinearDepth(Host& host, const Draw& draw);
+bool RunAoBlur(Host& host, const Draw& draw);
 
 /// Compute: the game's dispatch with a native shader written against the same interface
 /// (bindings and push block as the emulator translates the game's shader), so the game's

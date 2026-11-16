@@ -469,6 +469,57 @@ void BufferCache::OnBackingWritten(VAddr device_addr, u64 size) {
     memory_tracker->MarkRegionAsCpuModifiedUnlessGpuModified(device_addr, size);
 }
 
+/// The compute shader binding resources on this thread (the GPU thread), 0 otherwise.
+static thread_local u64 t_writer_shader = 0;
+
+void BufferCache::SetWriterShader(u64 hash) {
+    t_writer_shader = hash;
+}
+
+bool BufferCache::IsStaleReadShader(u64 hash) {
+    static const std::vector<u64> listed = [] {
+        std::vector<u64> hashes;
+        const char* env = std::getenv("INFAMOUS_STALE_READ_SHADERS");
+        std::string_view rest = env ? env : "";
+        while (!rest.empty()) {
+            const size_t comma = rest.find(',');
+            const std::string item{rest.substr(0, comma)};
+            if (const u64 value = std::strtoull(item.c_str(), nullptr, 16); value != 0) {
+                hashes.push_back(value);
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            rest.remove_prefix(comma + 1);
+        }
+        for (const u64 value : hashes) {
+            LOG_WARNING(Render, "Output of compute shader {:#x} may be read back a frame late "
+                                "(INFAMOUS_STALE_READ_SHADERS)",
+                        value);
+        }
+        return hashes;
+    }();
+    return hash == 0xa8b68717 || std::ranges::find(listed, hash) != listed.end();
+}
+
+void BufferCache::NoteFaultBlockWriter(VAddr device_addr, u64 size) {
+    const u64 shader = t_writer_shader;
+    if (shader == 0 || watched_fault_blocks[0].load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    const VAddr end = device_addr + size;
+    for (const auto& watched : watched_fault_blocks) {
+        const VAddr block = watched.load(std::memory_order_relaxed);
+        if (block == 0) {
+            break;
+        }
+        if (block < end && device_addr < block + 64_KB) {
+            std::scoped_lock lock{written_bindings_mutex};
+            ++fault_block_writers[{block, shader}];
+        }
+    }
+}
+
 void BufferCache::NoteWrittenBinding(VAddr device_addr, u64 size) {
     // Most dispatches bind what the one before them did. Small bindings are left out: they are
     // many, each at memory of its own, and mark little more than what is written.
@@ -527,6 +578,40 @@ std::string BufferCache::WrittenBindingReport() {
             report += fmt::format(" {:#x} {}", blocks[i].second, blocks[i].first);
         }
         report += ")";
+    }
+    // What wrote the blocks watched since the last report: a compute shader named here whose
+    // output the game can take a frame late can go in INFAMOUS_STALE_READ_SHADERS.
+    if (watched_fault_blocks[0].load(std::memory_order_relaxed) != 0) {
+        std::vector<std::pair<u32, std::pair<VAddr, u64>>> writers;
+        for (const auto& [key, binds] : fault_block_writers) {
+            writers.emplace_back(binds, key);
+        }
+        std::ranges::sort(writers, std::greater{});
+        if (writers.empty()) {
+            report += "; no compute shader bound the most faulted blocks for writing (draws "
+                      "or DMA wrote them)";
+        } else {
+            report += "; compute shaders binding the most faulted blocks for writing:";
+            for (size_t i = 0; i < std::min<size_t>(writers.size(), 8); ++i) {
+                const auto& [binds, key] = writers[i];
+                report += fmt::format(" {:#x} by cs {:#x} x{}", key.first, key.second, binds);
+            }
+        }
+        fault_block_writers.clear();
+    }
+    {
+        // Watched until the next report: blocks game threads faulted on 10 times a second.
+        std::vector<std::pair<u32, VAddr>> blocks;
+        for (const auto& [block, faults] : outside_fault_blocks) {
+            if (faults >= 100) {
+                blocks.emplace_back(faults, block);
+            }
+        }
+        std::ranges::sort(blocks, std::greater{});
+        for (size_t i = 0; i < watched_fault_blocks.size(); ++i) {
+            watched_fault_blocks[i].store(i < blocks.size() ? blocks[i].second : 0,
+                                          std::memory_order_relaxed);
+        }
         outside_fault_blocks.clear();
     }
     for (size_t i = 0; i < std::min<size_t>(hit.size(), 8); ++i) {
@@ -1079,6 +1164,9 @@ bool BufferCache::IsFullyMarked(VAddr device_addr, u64 size, u64 generation) {
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer,
                                                         bool is_read_tracked) {
+    if (is_written && size != 0) {
+        NoteFaultBlockWriter(device_addr, size);
+    }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
 

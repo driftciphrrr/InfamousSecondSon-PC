@@ -403,7 +403,7 @@ private:
         std::chrono::steady_clock::time_point when{};
     };
     std::mutex tolerant_mutex;
-    std::array<TolerantWrite, 8> tolerant_writes{};
+    std::array<TolerantWrite, 16> tolerant_writes{};
     u32 tolerant_next{};
     void NoteTolerantWrite(VAddr device_addr, u64 size);
     bool ReleaseTolerantRead(const std::shared_ptr<Readback>& readback);
@@ -412,8 +412,19 @@ private:
     std::vector<std::pair<VAddr, VAddr>> tolerant_pending;
 
 public:
-    /// Set by the rasterizer while it binds the exposure meter's compute shader.
+    /// Set by the rasterizer while it binds the exposure meter's compute shader, or one named
+    /// in INFAMOUS_STALE_READ_SHADERS.
     bool tolerant_writer = false;
+
+    /// Compute shaders whose output game threads may read one frame late, as the exposure
+    /// meter's is: the exposure meter, and any listed in INFAMOUS_STALE_READ_SHADERS (hex
+    /// hashes, comma separated; none by default, as a late read of the wrong output can break
+    /// effects or game logic, as the particle arena's did).
+    static bool IsStaleReadShader(u64 hash);
+
+    /// The compute shader whose resources are being bound on this thread (0 for none), so the
+    /// readback report can name what writes the memory game threads wait on most.
+    static void SetWriterShader(u64 hash);
 
     /// After the exposure meter's dispatch: copies its output back and lets the game read the
     /// memory at once (the last value until the copy is done), so its read doesn't fault.
@@ -472,6 +483,13 @@ private:
     u64 faults_outside_bindings{};
     /// Copy-back faults outside those bindings, by 64 KB block.
     std::map<VAddr, u32> outside_fault_blocks;
+    /// The 64 KB blocks faulted on most in the last report, watched for the compute shaders
+    /// binding them for writing (0 ends the list).
+    std::array<std::atomic<VAddr>, 4> watched_fault_blocks{};
+    /// Binds for writing of a watched block, by block and compute shader. Under
+    /// written_bindings_mutex.
+    std::map<std::pair<VAddr, u64>, u32> fault_block_writers;
+    void NoteFaultBlockWriter(VAddr device_addr, u64 size);
     void NoteWrittenBinding(VAddr device_addr, u64 size);
     void NoteReadbackFault(VAddr device_addr);
     std::string WrittenBindingReport();

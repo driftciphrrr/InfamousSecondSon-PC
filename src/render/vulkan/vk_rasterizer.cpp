@@ -228,8 +228,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         const char* ordered_env = std::getenv("INFAMOUS_ORDERED_TASKS");
         ordered_tasks = !(ordered_env && ordered_env[0] == '0');
         const char* front_env = std::getenv("INFAMOUS_FRONT_LOOKUP");
-        front_lookup = front_env && front_env[0] == '1' && pipeline_cache.CanLookUpAhead();
-        if (front_env && front_env[0] == '1' && !front_lookup) {
+        // On unless turned off (settings.ini front_lookup = false): the draw workers need it.
+        const bool front_wanted = !(front_env && front_env[0] == '0');
+        front_lookup = front_wanted && pipeline_cache.CanLookUpAhead();
+        if (front_wanted && !front_lookup) {
             LOG_WARNING(Render_Vulkan,
                         "Pipelines not looked up ahead: shaders are translated in place");
         }
@@ -2238,15 +2240,6 @@ bool IsSkippedVertexShader(const GraphicsPipeline* pipeline) {
         }
         return list;
     }();
-    // ab_test = water_shadow: the water's shadow draws (pixel shader 0xb585d534) left out every
-    // other 10 s, to tell whether the streaks on the Salmon Bay water come from them (11-13).
-    static const bool water_ab = Common::AbTest::Tests("water_shadow");
-    if (water_ab && Common::AbTest::PhaseB()) [[unlikely]] {
-        const auto* fs = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
-        if (fs && fs->pgm_hash == 0xb585d534) {
-            return true;
-        }
-    }
     if (hashes.empty()) [[likely]] {
         return false;
     }
@@ -2852,11 +2845,15 @@ void Rasterizer::DispatchDirectNow() {
     RepeatTick(DsLookup);
     DispatchTick(0);
     unordered_dispatch = IsUnorderedDispatch(cs_program.NumWorkgroups());
-    // The game's exposure meter: its output may be read back stale (BufferCache).
-    buffer_cache.tolerant_writer = cs.pgm_hash == 0xa8b68717;
+    // The game's exposure meter, and shaders in INFAMOUS_STALE_READ_SHADERS: their output may
+    // be read back stale (BufferCache).
+    const bool stale_read_writer = buffer_cache.IsStaleReadShader(cs.pgm_hash);
+    buffer_cache.tolerant_writer = stale_read_writer;
+    buffer_cache.SetWriterShader(cs.pgm_hash);
     const bool bound = BindResources(pipeline);
     RepeatTick(DsBind);
     DispatchTick(1);
+    buffer_cache.SetWriterShader(0);
     buffer_cache.tolerant_writer = false;
     unordered_dispatch = false;
     if (!bound) {
@@ -2907,7 +2904,7 @@ void Rasterizer::DispatchDirectNow() {
         Common::Perf::Count(Common::Perf::Counter::WorkSwitches);
     }
     scheduler.CountWork();
-    if (cs.pgm_hash == 0xa8b68717) {
+    if (stale_read_writer) {
         buffer_cache.ReleaseTolerantAhead();
     }
     RepeatTick(DsRecord);

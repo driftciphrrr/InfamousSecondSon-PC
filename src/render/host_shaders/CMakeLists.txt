@@ -63,6 +63,7 @@ add_host_shader(game/tonemap.frag tonemap_frag)
 add_host_shader(game/bloom_bright.frag bloom_bright_frag)
 add_host_shader(game/bloom_combine.frag bloom_combine_frag)
 add_host_shader(game/depth_copy.frag depth_copy_frag)
+add_host_shader(game/exposure_meter.comp exposure_meter_comp)
 
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)

@@ -1,0 +1,118 @@
+# Deferred lighting (game cs 0xce1675e0): what it does
+
+The frame's lighting is one compute dispatch (P443 in `frame_passes.md`): 120x68 groups of
+16x16 threads, one thread per pixel at 1920x1080. It culls the frame's lights per 16x16 tile and
+then lights each pixel from the G-buffer, accumulating into the HDR frame. This file records
+what has been worked out from the emulator's translation of the shader, as the basis for the
+native version. Nothing here is the game's code.
+
+Status: **being decoded** (culling done, shading not yet).
+
+## Inputs (as bound for the game's shader)
+
+| Binding | What | Notes |
+|---|---|---|
+| buffer 0 | frame constants (5568 bytes) | dwords below |
+| buffer 1 | lights, 20 dwords (80 bytes) each, up to 2000 | sphere + 4 planes |
+| buffer 2 | volumes, 24 dwords (96 bytes) each | culled one per thread |
+| buffer 3 | per-tile light lists, u16 (written) | 6.5 MB |
+| buffer 4..6 | light / projector parameters (176-byte records) | |
+| image 0, 5 | depth (D32S8, depth view) | read per pixel; image 5 the same depth |
+| image 1 | G-buffer 0, RGBA8 | |
+| image 2 | G-buffer 1, RGBA16 unorm | |
+| image 3 | sun shadow mask, R8 (the cascades' screen-space result) | |
+| image 4 | G-buffer 2, RGBA8 | |
+| image 6 | R8 array, 4 layers | |
+| image 7 | 8x8 RGBA16F array, 6 layers | |
+| image 8 | RGBA16F 1080p | |
+| image 9 | 32x32 RG16 unorm | likely a BRDF table |
+| image 11 | BC6H 256x256 array, 2048 layers | reflection probes |
+| image 12 | BC6H 256x256 array, 8 layers | |
+| image 13 | BC1 sRGB 512x1 array, 32 layers | light colour ramps? |
+| image 14, 15 | BC6H / BC1 256x256 arrays, 32 layers | projector textures? |
+| image 10 | RGBA16F 1080p (written) | |
+| image 16 / 17 | the HDR frame, read and written | lighting is added to it |
+
+Samplers: bilinear clamp (no mips), bilinear clamp (mips), bilinear wrap.
+
+## 1. Tile depth range
+
+Each thread fetches its pixel's depth (image 0, at the pixel plus a frame offset from constants
+dwords 4..5). Non-zero depths go into an atomic min/max for the tile (shared memory); a depth of
+0 (sky, reversed Z) sets a "tile has sky" flag instead.
+
+The tile's range in view space comes from the constants: `z = c25 * depth + c24`, with
+`1 / z_max` and `-1 / z_min` kept for the tests, and the range's centre and half width.
+The tile centre in pixels is `(offset + tile * 16 + 8)`.
+
+## 2. Light culling (buffer 1, loop over all lights, 256 per pass)
+
+Each thread takes light `pass * 256 + thread` (clamped to the count at constants dword 6; the
+pass count is dword 7). A light record (20 dwords):
+
+- dwords 0..3: sphere: centre xyz (view space), radius w. The sign of w is the light's kind:
+  negative goes to a list of its own.
+- dwords 4..7, 8..11, 12..15, 16..19: four planes (normal xyz, distance w) bounding the light's
+  shape more tightly than the sphere.
+
+Coarse test: the sphere against the tile's four side planes (per tile column at constants byte
+288 + 16 * x, per row at byte 3504 + 16 * y, 8 dwords each) and against the tile's depth range,
+or against the near plane only when the tile has sky.
+
+Fine test (for those that pass): each of the light's four planes against the tile's box in
+(pixel x, pixel y, depth): `dot(plane.xyz, centre) - (|a| + |b|) * 8 - half_depth * |c| <
+plane.w` for all four.
+
+Results, in shared memory:
+
+| List | Holds | Cap |
+|---|---|---|
+| bytes 492 / 496.. | lights with negative w that pass both tests | none |
+| bytes 0 / 4.. | other lights that pass both | 122 |
+| bytes 512 / 516.. | lights passing only the coarse test | 126 |
+
+## 3. Volumes (buffer 2)
+
+If `thread < constants dword 55`, the thread tests volume `thread` (24 dwords: six planes)
+against the tile the same way; those inside go to a list at shared bytes 1020 / 1024.. (cap 127).
+
+## 4. Tile light lists (buffer 3, written)
+
+Per tile, 128 u16 entries from `(tile.x + c3 * tile.y) * 128` (c3 = constants dword 3), only
+where the index is below the buffer's size (user data dword 182):
+
+1. the lights that passed both tests (up to 122),
+2. then the negative-w lights,
+3. then a terminator (0xFFFF),
+4. then the coarse-only lights, as many as fit in 126 in all,
+5. then another terminator.
+
+**Later passes read these lists** (likely the forward pass P451), so a native version must
+write them exactly as the game does, even before its own shading is complete.
+
+## 5. Shading: the G-buffer
+
+Only for tiles that have geometry (the tile's max depth is not 0). Per pixel:
+
+| Source | Channels | Meaning |
+|---|---|---|
+| image 1 (RGBA8) | rgb | albedo, stored sRGB (decoded with the exact sRGB curve: `x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055)^2.4`) |
+| image 2 (RGBA16 unorm) | xy | normal, octahedral: `n = 2 * xy - 1`, z = `1 - abs(x) - abs(y)`, folded when z < 0 |
+| image 4 (RGBA8) | x | kept for later (shared memory) |
+| | z | sRGB-decoded, then `saturate(c32 * v + c33)` |
+| | w | gloss; a rational curve gives the specular power-like term (`0.3625 * f(w) + 0.15625`) |
+| image 5 (stencil, uint) | bit 0, bit 2 | material flags (bit 2: 0.5 on the shadowed term) |
+| image 3 (R8) | x | sun shadow (0 = in shadow) |
+
+Position: the pixel and its depth to view space with constants dwords 8..23 (a 4x4 inverse
+projection, by rows: x at 8..10, y at 12..14, depth terms 16..19 and 20..23), minus the camera
+at 28..30; the view vector is its normalised negation.
+
+## 6. Shading: the sun
+
+When the shadow mask is above 0: sun direction at constants dwords 36..38. Terms seen so far:
+`N.L` saturated, and `(1 + L.V)^5` (a forward-scattering lobe). (Continuing.)
+
+## 7. Point / spot lights, probes, output
+
+(Not decoded yet.)

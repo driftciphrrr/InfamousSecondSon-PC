@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <span>
+#include <unordered_map>
 #include <utility>
 #include <atomic>
 #include <bit>
@@ -12,7 +14,12 @@
 #include "common/ab_test.h"
 #include "common/logging/log.h"
 #include "render/vulkan/host_passes/pass_replace.h"
+#include "render/host_shaders/exposure_meter_comp.h"
+#include "render/vulkan/vk_instance.h"
+#include "render/vulkan/vk_platform.h"
 #include "render/vulkan/vk_runtime.h"
+#include "render/vulkan/vk_shader_util.h"
+#include "shader_translator/info.h"
 
 namespace Render::Vk::PassReplace {
 
@@ -114,10 +121,6 @@ Registry& Get() {
 
 } // Anonymous namespace
 
-bool AnyEnabled() {
-    static const bool any = !Get().on.empty();
-    return any;
-}
 
 bool Covers(u64 ps_hash) {
     for (const auto& r : Get().on) {
@@ -145,6 +148,116 @@ const Replacement* Find(const Draw& draw) {
         return &r;
     }
     return nullptr;
+}
+
+namespace {
+
+/// A game compute shader made natively (ComputePipeline).
+struct ComputeReplacement {
+    std::string_view name;
+    u64 cs_hash;
+    std::span<const u32> spirv;
+    std::array<u32, 3> local_size;
+    /// The interface the native shader declares: the game's must have the same counts.
+    u32 buffers;
+    u32 images;
+    u32 samplers;
+};
+
+constexpr std::array KnownCompute{
+    // The auto-exposure meter (P512).
+    ComputeReplacement{.name = "exposure_meter",
+                       .cs_hash = 0xa8b68717,
+                       .spirv = EXPOSURE_METER_COMP,
+                       .local_size = {32, 18, 1},
+                       .buffers = 3,
+                       .images = 2,
+                       .samplers = 1},
+};
+
+struct ComputeState {
+    const ComputeReplacement* replacement;
+    bool on;
+    std::unordered_map<VkPipelineLayout, vk::UniquePipeline> pipelines;
+    std::atomic<u64> runs{};
+    u32 refused{};
+};
+
+std::vector<ComputeState>& ComputeStates() {
+    static std::vector<ComputeState> states = [] {
+        std::vector<ComputeState> list(KnownCompute.size());
+        const char* env = std::getenv("INFAMOUS_HOST_PASSES");
+        for (size_t i = 0; i < KnownCompute.size(); ++i) {
+            list[i].replacement = &KnownCompute[i];
+            list[i].on = env && *env && InList(env, KnownCompute[i].name);
+            if (list[i].on) {
+                LOG_WARNING(Render_Vulkan, "Host pass '{}': cs {:#x} made natively",
+                            KnownCompute[i].name, KnownCompute[i].cs_hash);
+            }
+        }
+        return list;
+    }();
+    return states;
+}
+
+} // Anonymous namespace
+
+vk::Pipeline ComputePipeline(const Instance& instance, const Shader::Info& cs,
+                             vk::PipelineLayout layout, const std::array<u32, 3>& local_size) {
+    static const bool ab = Common::AbTest::Tests("host_passes");
+    if (ab && Common::AbTest::PhaseB()) {
+        return {};
+    }
+    for (auto& state : ComputeStates()) {
+        const ComputeReplacement& r = *state.replacement;
+        if (!state.on || r.cs_hash != cs.pgm_hash) {
+            continue;
+        }
+        if (local_size != r.local_size || cs.buffers.size() != r.buffers ||
+            cs.images.size() != r.images || cs.samplers.size() != r.samplers) {
+            if (++state.refused <= 4) {
+                LOG_WARNING(Render_Vulkan,
+                            "Host pass {}: left to the game, interface differs (threads {}x{}x{}, "
+                            "{} buffers, {} images, {} samplers)",
+                            r.name, local_size[0], local_size[1], local_size[2],
+                            cs.buffers.size(), cs.images.size(), cs.samplers.size());
+            }
+            return {};
+        }
+        auto& pipeline = state.pipelines[static_cast<VkPipelineLayout>(layout)];
+        if (!pipeline) {
+            const vk::Device device = instance.GetDevice();
+            const vk::ShaderModule module = CompileSPV(r.spirv, device);
+            ASSERT(module);
+            SetObjectName(device, module, r.name);
+            pipeline = Check<"create host compute pipeline">(device.createComputePipelineUnique(
+                {}, vk::ComputePipelineCreateInfo{
+                        .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                                  .module = module,
+                                  .pName = "main"},
+                        .layout = layout,
+                    }));
+            device.destroyShaderModule(module);
+            LOG_INFO(Render_Vulkan, "Host pass {}: compute pipeline made", r.name);
+        }
+        if (const u64 n = ++state.runs; n <= 2 || std::has_single_bit(n)) {
+            LOG_INFO(Render_Vulkan, "Host pass '{}' made {} times", r.name, n);
+        }
+        return *pipeline;
+    }
+    return {};
+}
+
+bool AnyEnabled() {
+    static const bool any = !Get().on.empty() || [] {
+        for (const auto& state : ComputeStates()) {
+            if (state.on) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    return any;
 }
 
 void NoteRun(const Replacement& replacement) {

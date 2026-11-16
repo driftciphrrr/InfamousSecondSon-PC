@@ -2885,8 +2885,18 @@ void Rasterizer::DispatchDirectNow() {
     RepeatTick(DsPush);
     DispatchTick(3);
 
+    vk::Pipeline handle = pipeline->Handle();
+    if (PassReplace::AnyEnabled()) [[unlikely]] {
+        // A native shader on the game's layout and resources (host_passes/pass_replace.h).
+        if (const vk::Pipeline native = PassReplace::ComputePipeline(
+                instance, cs, pipeline->GetLayout(),
+                {cs_program.num_thread_x.full, cs_program.num_thread_y.full,
+                 cs_program.num_thread_z.full})) {
+            handle = native;
+        }
+    }
     const auto cmdbuf = scheduler.Cmd();
-    scheduler.GetDynamicState().BindComputePipeline(cmdbuf, pipeline->Handle());
+    scheduler.GetDynamicState().BindComputePipeline(cmdbuf, handle);
     scheduler.ProfileWorkBegin();
     cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
     scheduler.ProfileWorkEnd(static_cast<u8>(CheckpointKind::Dispatch), cs.pgm_hash);
@@ -2956,8 +2966,18 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     scheduler.EndRendering();
     pipeline->BindResources(set_writes, push_data);
 
+    vk::Pipeline handle = pipeline->Handle();
+    if (PassReplace::AnyEnabled()) [[unlikely]] {
+        // A native shader on the game's layout and resources (host_passes/pass_replace.h).
+        if (const vk::Pipeline native = PassReplace::ComputePipeline(
+                instance, pipeline->GetStage(Shader::SwStage::Compute), pipeline->GetLayout(),
+                {cs_program.num_thread_x.full, cs_program.num_thread_y.full,
+                 cs_program.num_thread_z.full})) {
+            handle = native;
+        }
+    }
     const auto cmdbuf = scheduler.Cmd();
-    scheduler.GetDynamicState().BindComputePipeline(cmdbuf, pipeline->Handle());
+    scheduler.GetDynamicState().BindComputePipeline(cmdbuf, handle);
     scheduler.ProfileWorkBegin();
     cmdbuf.dispatchIndirect(buffer->Handle(), base);
     scheduler.ProfileWorkEnd(static_cast<u8>(CheckpointKind::DispatchIndirect),

@@ -3,10 +3,12 @@
 
 #pragma once
 
+#include <array>
 #include <string_view>
 
 #include "common/types.h"
 #include "render/amdgpu/cb_db_extent.h"
+#include "render/vulkan/vk_common.h"
 
 namespace AmdGpu {
 union Regs;
@@ -103,6 +105,14 @@ bool RunTonemap(Host& host, const Draw& draw);
 bool RunBloomBright(Host& host, const Draw& draw);
 bool RunBloomCombine(Host& host, const Draw& draw);
 bool RunDepthCopy(Host& host, const Draw& draw);
+
+/// Compute: the game's dispatch with a native shader written against the same interface
+/// (bindings and push block as the emulator translates the game's shader), so the game's
+/// pipeline layout and the resources the emulator binds for it are kept and only the code is
+/// ours. Null: none on (or the A/B test's phase B); the game's pipeline runs.
+/// `local_size`: the game's threads per group, which the native shader must have.
+vk::Pipeline ComputePipeline(const Instance& instance, const Shader::Info& cs,
+                             vk::PipelineLayout layout, const std::array<u32, 3>& local_size);
 
 /// Counts a replacement made, logged now and then.
 void NoteRun(const Replacement& replacement);

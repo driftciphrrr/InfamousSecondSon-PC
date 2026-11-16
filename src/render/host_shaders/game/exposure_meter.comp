@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+
+// The auto-exposure meter (game cs 0xa8b68717), made natively. Each thread looks at every 4th
+// pixel of the frame: its luminance (weighted sums of the bloom and of the frame), taken as a
+// log, weighted toward the middle of the screen by a Gaussian. Each 32x18 group sums its
+// threads and writes one value; the game averages them into its exposure afterwards.
+//
+// The interface (bindings, push block) is the emulator's for the game's shader, so the game's
+// pipeline layout and the resources the emulator binds for it are used as they are: only the
+// code is ours.
+
+layout(local_size_x = 32, local_size_y = 18, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Constants {
+    uint data[];
+} constants;
+layout(set = 0, binding = 1, std430) coherent buffer Output {
+    uint data[];
+} result;
+layout(set = 0, binding = 2, std430) readonly buffer UserData {
+    uint data[];
+} user_data;
+
+layout(push_constant, std430) uniform AuxData {
+    float xoffset;
+    float yoffset;
+    float xscale;
+    float yscale;
+    uvec4 buf_offsets0;
+    uvec4 buf_offsets1;
+    uvec2 buf_offsets2;
+    float jitter_x;
+    float jitter_y;
+} push_data;
+
+layout(set = 0, binding = 3) uniform texture2D bloom;
+layout(set = 0, binding = 4) uniform texture2D frame;
+layout(set = 0, binding = 5) uniform sampler linear_clamp;
+
+const uint Threads = 32u * 18u;
+shared float partial[Threads];
+
+// Constants, by dword:
+//   0..2 bloom luminance weights, 4..6 frame luminance weights, 8..9 frame size in pixels,
+//   10..11 pixel to UV, 12..13 pixel scale for the centre weight, 14 log scale,
+//   15 groups across (the output's row length).
+float C(uint i) {
+    const uint base = bitfieldExtract(push_data.buf_offsets0.x, 0, 8) >> 2u;
+    return uintBitsToFloat(constants.data[base + i]);
+}
+int I(uint i) {
+    const uint base = bitfieldExtract(push_data.buf_offsets0.x, 0, 8) >> 2u;
+    return int(constants.data[base + i]);
+}
+
+void main() {
+    const uint thread = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+    const ivec2 pixel = ivec2((gl_WorkGroupID.xy * uvec2(32u, 18u) + gl_LocalInvocationID.xy) * 4u + 1u);
+    const ivec2 size = ivec2(I(8), I(9));
+    float value = 0.0;
+    if (pixel.x < size.x && pixel.y < size.y) {
+        const vec2 uv = vec2(C(10) * float(pixel.x), C(11) * float(pixel.y));
+        const vec3 b = textureLodOffset(sampler2D(bloom, linear_clamp), uv, 0.0, ivec2(1)).rgb;
+        const vec3 f = textureLod(sampler2D(frame, linear_clamp), uv, 0.0).rgb;
+        const float luminance = dot(vec3(C(0), C(1), C(2)), b) + dot(vec3(C(4), C(5), C(6)), f);
+        const vec2 from_centre =
+            vec2(abs((size >> 1) - pixel)) * vec2(C(12), C(13));
+        const float weight = 1.0 / exp2(4.299566214172046e-08 * dot(from_centre, from_centre));
+        value = log(max(1e-4, luminance)) * C(14) * weight * 2.3466525246032654e-05;
+    }
+    partial[thread] = value;
+    barrier();
+    // A tree sum, in the game's order (halves down to 9, then 4, 2, 1, and the 9th last).
+    for (uint half_count = Threads / 2u; half_count >= 9u; half_count /= 2u) {
+        if (thread < half_count) {
+            partial[thread] += partial[thread + half_count];
+        }
+        barrier();
+        if (half_count == 9u) {
+            break;
+        }
+    }
+    for (uint half_count = 4u; half_count >= 1u; half_count /= 2u) {
+        if (thread < half_count) {
+            partial[thread] += partial[thread + half_count];
+        }
+        barrier();
+    }
+    if (thread == 0u) {
+        const uint group = gl_WorkGroupID.x + uint(I(15)) * gl_WorkGroupID.y;
+        if (user_data.data[26] > group) {
+            const uint out_base = bitfieldExtract(push_data.buf_offsets0.x, 8, 8) >> 2u;
+            result.data[group + out_base] = floatBitsToUint(partial[0] + partial[8]);
+        }
+    }
+}

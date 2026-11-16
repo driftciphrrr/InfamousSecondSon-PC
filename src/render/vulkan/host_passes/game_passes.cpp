@@ -1564,6 +1564,13 @@ bool RunSsrTrace(Host& host, const Draw& draw) {
     struct Push {
         float f[55];
     };
+    static u32 refused = 0, logged = 0;
+    // Checked before the pass is made: its layout needs them.
+    if (host.instance.MaxPushConstantsSize() < sizeof(Push)) {
+        LeftToGame(refused, "ssr_trace", "push constants {} bytes, {} needed",
+                   host.instance.MaxPushConstantsSize(), sizeof(Push));
+        return false;
+    }
     // The quarter frame point (0) and bilinear (2), the normals (texel loads), the history.
     static FullscreenPass& pass = *[&] {
         auto* p = new FullscreenPass;
@@ -1572,12 +1579,6 @@ bool RunSsrTrace(Host& host, const Draw& draw) {
                    vk::Filter::eNearest});
         return p;
     }();
-    static u32 refused = 0, logged = 0;
-    if (host.instance.MaxPushConstantsSize() < sizeof(Push)) {
-        LeftToGame(refused, "ssr_trace", "push constants {} bytes, {} needed",
-                   host.instance.MaxPushConstantsSize(), sizeof(Push));
-        return false;
-    }
     Render::Image* dst = Target(host, draw, "ssr_trace", refused);
     std::array<Input, 3> in{};
     if (!dst || !Inputs(host, dst, in, "ssr_trace", refused)) {

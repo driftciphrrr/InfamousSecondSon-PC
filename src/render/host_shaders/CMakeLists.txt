@@ -71,6 +71,7 @@ add_host_shader(game/ssr_quarter.frag ssr_quarter_frag)
 add_host_shader(game/ssr_fill.frag ssr_fill_frag)
 add_host_shader(game/ssr_blur.frag ssr_blur_frag)
 add_host_shader(game/ssr_trace.frag ssr_trace_frag)
+add_host_shader(game/sun_shafts.frag sun_shafts_frag)
 add_host_shader(game/exposure_meter.comp exposure_meter_comp)
 add_host_shader(game/tiled_lighting.comp tiled_lighting_comp)
 

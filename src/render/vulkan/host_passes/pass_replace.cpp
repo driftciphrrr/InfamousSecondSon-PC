@@ -74,6 +74,9 @@ constexpr std::array Known{
     Replacement{.name = "ssr_blur", .ps_hash = 0xd5da1f3b, .run = RunSsrBlur},
     // The reflections' trace with history (P446).
     Replacement{.name = "ssr_trace", .ps_hash = 0x204f45fe, .run = RunSsrTrace},
+    // The sun shafts' occlusion, marched through the depth toward the sun (P454).
+    // docs/native/sun_shafts.md.
+    Replacement{.name = "sun_shafts", .ps_hash = 0x4aa7c29f, .run = RunSunShafts},
 };
 
 struct Registry {

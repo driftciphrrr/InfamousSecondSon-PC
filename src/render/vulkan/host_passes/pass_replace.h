@@ -113,6 +113,7 @@ bool RunSsrQuarter(Host& host, const Draw& draw);
 bool RunSsrFill(Host& host, const Draw& draw);
 bool RunSsrBlur(Host& host, const Draw& draw);
 bool RunSsrTrace(Host& host, const Draw& draw);
+bool RunSunShafts(Host& host, const Draw& draw);
 
 /// Compute: the game's dispatch with a native shader written against the same interface
 /// (bindings and push block as the emulator translates the game's shader), so the game's

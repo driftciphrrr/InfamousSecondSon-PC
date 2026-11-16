@@ -37,6 +37,7 @@
 #include "render/host_shaders/ssr_fill_frag.h"
 #include "render/host_shaders/ssr_blur_frag.h"
 #include "render/host_shaders/ssr_trace_frag.h"
+#include "render/host_shaders/sun_shafts_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/host_shaders/post_blur7_frag.h"
@@ -1647,6 +1648,62 @@ bool RunSsrTrace(Host& host, const Draw& draw) {
                         c[12], c[13], c[14]));
     pass.Draw(host, std::array{in[0], in[1], in[0], in[2]}, *dst, view,
               pass.Get(host.instance.GetDevice(), view.format, SSR_TRACE_FRAG, "ssr_trace.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunSunShafts(Host& host, const Draw& draw) {
+    struct Push {
+        float f[11];
+    };
+    // Point or bilinear, as the game's sampler for the depth is.
+    static std::array<FullscreenPass*, 2>& passes = *[&] {
+        auto* p = new std::array<FullscreenPass*, 2>{new FullscreenPass, new FullscreenPass};
+        (*p)[0]->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eNearest});
+        (*p)[1]->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eLinear});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "sun_shafts", refused);
+    std::array<Input, 1> in{};
+    if (!dst || !Inputs(host, dst, in, "sun_shafts", refused)) {
+        return false;
+    }
+    if (!in[0].IsDepth()) {
+        LeftToGame(refused, "sun_shafts", "input not depth");
+        return false;
+    }
+    if (host.ps.samplers.empty()) {
+        LeftToGame(refused, "sun_shafts", "no sampler");
+        return false;
+    }
+    const AmdGpu::Sampler ssharp = host.ps.samplers[0].GetSharp(host.ps);
+    const bool bilinear = ssharp.xy_min_filter != AmdGpu::Filter::Point ||
+                          ssharp.xy_mag_filter != AmdGpu::Filter::Point;
+    if (ssharp.clamp_x != AmdGpu::ClampMode::ClampLastTexel ||
+        ssharp.clamp_y != AmdGpu::ClampMode::ClampLastTexel) {
+        LeftToGame(refused, "sun_shafts", "sampler not clamped to the edge");
+        return false;
+    }
+    std::array<float, 8> c{};
+    if (!ReadConstants(host.ps, 0, 0, c)) {
+        LeftToGame(refused, "sun_shafts", "constants not read");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    std::memcpy(&push.f[3], c.data(), sizeof(c));
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "sun_shafts", draw, *dst, map,
+            fmt::format(", depth {}x{} {}, sun {} {}, depth bias {} scale {}",
+                        in[0].image->info.size.width, in[0].image->info.size.height,
+                        bilinear ? "bilinear" : "point", c[2], c[3], c[0], c[1]));
+    FullscreenPass& pass = *passes[bilinear ? 1 : 0];
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, SUN_SHAFTS_FRAG, "sun_shafts.frag"),
               &push, sizeof(push));
     return true;
 }

@@ -615,39 +615,6 @@ std::vector<Page> MakePages(int refresh) {
               {"auto", "lowest", "low", "medium", "high", "custom"},
               {"Auto", "Lowest", "Low", "Medium", "High", "Custom"},
               "auto"},
-             {"Advanced", "dlss", "NVIDIA DLSS",
-              "The render resolution: DLAA draws every pixel, Quality two thirds of them per "
-              "side, Balanced 58%, Performance half, and DLSS rebuilds the rest. Page Up "
-              "switches it in game.",
-              Kind::Choice,
-              {"false", "dlaa", "quality", "balanced", "performance"},
-              {"Off", "DLAA", "Quality", "Balanced", "Performance"},
-              "quality"},
-             {"Advanced", "dlss_fg", "Frame generation",
-              "DLSS makes extra frames between the game's own: 2x doubles the frame rate. RTX "
-              "40 and 50 series; 3x and 4x on RTX 50. Also in PC settings while playing.",
-              Kind::Choice,
-              {"off", "2x", "3x", "4x"},
-              {"Off", "2x", "3x", "4x"},
-              "off"},
-             {"Advanced", "reflex", "NVIDIA Reflex",
-              "Keeps the frames queued to the GPU short: less input lag. Frame generation "
-              "turns it on.",
-              Kind::Choice,
-              {"off", "on", "boost"},
-              {"Off", "On", "On + Boost"},
-              "on"},
-             {"Advanced", "fsr3", "AMD FSR 3",
-              "Upscaling and anti-aliasing on any graphics card, in DLSS's place: Native draws "
-              "every pixel, Quality two thirds per side, Balanced 58%, Performance half.",
-              Kind::Choice,
-              {"off", "native", "quality", "balanced", "performance"},
-              {"Off", "Native", "Quality", "Balanced", "Performance"},
-              "off"},
-             {"Advanced", "fsr3_fg", "FSR frame generation",
-              "FSR 3 makes a frame between each two of the game's: about twice the frames shown, "
-              "on any graphics card. Best from 50 fps up.",
-              Kind::Bool, {}, {}, "false"},
              {"Advanced", "frames_in_flight", "Frames in flight",
               "The game builds the next frame while the last one is still being turned into "
               "GPU work, instead of each waiting for the other. May help on weak CPUs.",
@@ -687,6 +654,44 @@ std::vector<Page> MakePages(int refresh) {
               {"full", "reduced"},
               {"Full", "Reduced"},
               "full"},
+         }},
+        {"UPSCALING",
+         {
+             {"Advanced", "fsr3", "AMD FSR",
+              "Upscaling and anti-aliasing in DLSS's place: FSR 4 on Radeon RX 9000 with a current "
+              "driver, FSR 3.1 on any other card. Native draws every pixel, Quality two thirds "
+              "per side, Balanced 58%, Performance half.",
+              Kind::Choice,
+              {"off", "native", "quality", "balanced", "performance"},
+              {"Off", "Native", "Quality", "Balanced", "Performance"},
+              "off"},
+             {"Advanced", "fsr3_fg", "FSR frame generation",
+              "AMD FSR makes a frame between each two of the game's: about twice the frames "
+              "shown, on any graphics card. Best from 50 fps up. Also in PC settings while "
+              "playing.",
+              Kind::Bool, {}, {}, "false"},
+             {"Advanced", "dlss", "NVIDIA DLSS",
+              "The render resolution: DLAA draws every pixel, Quality two thirds of them per "
+              "side, Balanced 58%, Performance half, and DLSS rebuilds the rest. Page Up "
+              "switches it in game.",
+              Kind::Choice,
+              {"false", "dlaa", "quality", "balanced", "performance"},
+              {"Off", "DLAA", "Quality", "Balanced", "Performance"},
+              "quality"},
+             {"Advanced", "dlss_fg", "Frame generation",
+              "DLSS makes extra frames between the game's own: 2x doubles the frame rate. RTX "
+              "40 and 50 series; 3x and 4x on RTX 50. Also in PC settings while playing.",
+              Kind::Choice,
+              {"off", "2x", "3x", "4x"},
+              {"Off", "2x", "3x", "4x"},
+              "off"},
+             {"Advanced", "reflex", "NVIDIA Reflex",
+              "Keeps the frames queued to the GPU short: less input lag. Frame generation "
+              "turns it on.",
+              Kind::Choice,
+              {"off", "on", "boost"},
+              {"Off", "On", "On + Boost"},
+              "on"},
          }},
         {"CONTROLS",
          {
@@ -1098,7 +1103,7 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
 
     int page = 0; // 0 = Play, then the settings pages.
     if (const char* v = std::getenv("INFAMOUS_LAUNCHER_PAGE")) {
-        page = std::clamp(std::atoi(v), 0, 4);
+        page = std::clamp(std::atoi(v), 0, 5);
     }
     int shown_page = page;
     float page_t = 1.0f; // Since the page changed, 0..1.
@@ -1259,9 +1264,9 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
         // ---- Tabs: pills with a red bar sliding under the chosen one.
         ImGui::PushFont(fonts.bold, 15.0f * s);
         {
-            const std::array<const char*, 5> tabs{"PLAY", pages[0].name, pages[1].name,
-                                                  pages[2].name, pages[3].name};
-            std::array<ImRect, 5> rects{};
+            const std::array<const char*, 6> tabs{"PLAY",         pages[0].name, pages[1].name,
+                                                  pages[2].name, pages[3].name, pages[4].name};
+            std::array<ImRect, 6> rects{};
             for (int i = 0; i < static_cast<int>(tabs.size()); ++i) {
                 if (i != 0) {
                     ImGui::SameLine(0.0f, 8.0f * s);
@@ -1329,18 +1334,20 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
             ImGui::Dummy({0, 4.0f * s});
             // Cards: what this PC runs, at a glance.
             std::string fg_value =
-                fg_max == 0 ? std::string{"Not on this GPU"} : value_name(1, "dlss_fg");
+                fg_max == 0 ? std::string{"Not on this GPU"} : value_name(2, "dlss_fg");
             std::string fg_sub =
                 fg_max ? fmt::format("Up to {}x", fg_max) : std::string{"RTX 40 / 50"};
             std::string upscaling;
             std::string upscaling_sub = dlss_usable ? "NVIDIA DLSS" : "Render resolution";
             if (fsr3_running()) {
-                upscaling = "FSR 3 " + value_name(1, "fsr3");
-                upscaling_sub = "AMD FSR 3";
-                fg_value = value_name(1, "fsr3_fg") == "On" ? "2x" : "Off";
-                fg_sub = "AMD FSR 3";
+                // AMD's loader runs FSR 4 on RDNA 4 (Radeon RX 9000), FSR 3.1 on others.
+                const bool fsr4 = gpu.name.find("RX 9") != std::string::npos;
+                upscaling = (fsr4 ? "FSR 4 " : "FSR 3.1 ") + value_name(2, "fsr3");
+                upscaling_sub = "AMD FSR";
+                fg_value = value_name(2, "fsr3_fg") == "On" ? "2x" : "Off";
+                fg_sub = "AMD FSR";
             } else if (dlss_usable) {
-                upscaling = dlss_mode() == "false" ? "Off" : "DLSS " + value_name(1, "dlss");
+                upscaling = dlss_mode() == "false" ? "Off" : "DLSS " + value_name(2, "dlss");
             } else {
                 const Option* rr = find_option("render_resolution");
                 const std::string pct = rr ? get(*rr) : std::string{"100"};
@@ -1588,7 +1595,16 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
                 ImGui::Dummy({0.0f, 0.0f});
                 ImGui::PopID();
             }
-            if (page == 4) {
+            if (page == 3 && std::ranges::none_of(options, row_shown)) {
+                ImGui::PushFont(fonts.body, 13.5f * s);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(TextDim));
+                ImGui::TextWrapped("AMD FSR needs amd_fidelityfx_loader_vk.dll and its two effect "
+                                   "DLLs next to the exe; NVIDIA DLSS needs an RTX card and the "
+                                   "dlss folder. Keep the whole build folder together.");
+                ImGui::PopStyleColor();
+                ImGui::PopFont();
+            }
+            if (page == 5) {
                 ImGui::PushFont(fonts.body, 13.5f * s);
                 ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(TextDim));
                 ImGui::TextWrapped("Every option is also in %s.",
@@ -1648,7 +1664,7 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
                     quit = true;
                 }
             } else if (ImGui::IsKeyPressed(ImGuiKey_Tab)) {
-                page = (page + (io.KeyShift ? 4 : 1)) % 5;
+                page = (page + (io.KeyShift ? 5 : 1)) % 6;
             }
         }
 

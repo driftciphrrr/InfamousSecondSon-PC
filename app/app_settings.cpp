@@ -515,7 +515,10 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
           // On: between small dispatches only (vk_rasterizer IsUnorderedDispatch); 73-86 fps
           // with DLSS off on an RTX 5060, lighting intact (2026-10-25).
           std::tuple{"unordered_dispatch", "INFAMOUS_UNORDERED_DISPATCH", true},
-          std::tuple{"front_lookup", "INFAMOUS_FRONT_LOOKUP", false},
+          // On unless set false: custom quality skips the presets that turn it on, and without
+          // it the draw workers stay off (tester's RX 9060 PC, 11-16: city 60-90 fps with the
+          // draw recording thread 98% busy and the GPU 55%).
+          std::tuple{"front_lookup", "INFAMOUS_FRONT_LOOKUP", true},
           std::tuple{"early_idle", "INFAMOUS_EARLY_IDLE", false},
           std::tuple{"mouse_aim", "INFAMOUS_MOUSE_AIM", true},
           std::tuple{"key_icons", "INFAMOUS_TEX_REPLACE", true},

@@ -189,6 +189,13 @@ bool DlssRunning() {
     return Render::Vk::Dlss::Enabled() && Render::Vk::Dlss::g_ready.load(std::memory_order_relaxed);
 }
 
+/// The AMD upscaler running, as AMD's loader named it ("FSR 4.0.2", "FSR 3.1.5"): FSR 4 or the
+/// FSR 3.1 fallback. "AMD FSR" until its first upscale.
+std::string FsrName() {
+    std::string name = Render::Vk::Fsr3::ProviderName();
+    return name.empty() ? std::string{"AMD FSR"} : name;
+}
+
 /// AMD's FSR loader DLL is next to the exe (render/vulkan/vk_fsr3.h).
 bool Fsr3Files() {
     static const bool present = [] {
@@ -246,7 +253,7 @@ void BuildRows() {
          {"Off", "On"}, true},
         {TabGraphics, "Graphics", "render_resolution", "Render Resolution",
          "The share of 1920x1080 the game draws, scaled up to the window. Lower it on slower "
-         "graphics cards. DLSS and FSR 3 set it themselves.",
+         "graphics cards. DLSS and FSR set it themselves.",
          {"50", "67", "75", "85", "100"}, {"50%", "67%", "75%", "85%", "100%"}, true},
         {TabGraphics, "Graphics", "fsr", "AMD FSR 1 Upscaling",
          "AMD FidelityFX Super Resolution 1 scales the game's picture to the window.",
@@ -265,7 +272,7 @@ void BuildRows() {
         g_rows.push_back({TabDlss, "Advanced", "dlss", "NVIDIA DLSS",
                           "Upscaling and anti-aliasing on the RTX card's Tensor cores. DLAA "
                           "renders the whole screen; Quality 67%, Balanced 58%, Performance 50% "
-                          "per side. Not with FSR 3.",
+                          "per side. Not with FSR.",
                           {"false", "dlaa", "quality", "balanced", "performance"},
                           {"Off", "DLAA", "Quality", "Balanced", "Performance"}, true});
         g_rows.push_back({TabDlss, "Advanced", "dlss_preset", "DLSS Model",
@@ -295,13 +302,13 @@ void BuildRows() {
         if (Dlss::ReflexAvailable()) {
             g_rows.push_back({TabDlss, "Advanced", "reflex", "NVIDIA Reflex",
                               "Cuts input latency by keeping the CPU just ahead of the GPU. Boost "
-                              "also keeps the GPU clocks up. Not with FSR 3.",
+                              "also keeps the GPU clocks up. Not with FSR.",
                               {"off", "on", "boost"}, {"Off", "On", "Boost"}, true});
         }
     }
     if (has_fsr3) {
         g_rows.push_back({TabDlss, "Advanced", "fsr3", "AMD FSR",
-                          "AMD's upscaling and anti-aliasing: FSR 4 on Radeon RX 7000/9000 with a "
+                          "AMD's upscaling and anti-aliasing: FSR 4 on Radeon RX 9000 with a "
                           "current driver, FSR 3.1 on any other card. Native renders the whole "
                           "screen; Quality 67%, Balanced 58%, Performance 50% per side. Not with "
                           "DLSS.",
@@ -309,7 +316,7 @@ void BuildRows() {
                           {"Off", "Native", "Quality", "Balanced", "Performance"}, true});
         if (Fsr3::FrameGenAvailable()) {
             g_rows.push_back({TabDlss, "Advanced", "fsr3_fg", "FSR Frame Generation",
-                              "With FSR 3 on: a generated frame between each two of the game's, "
+                              "With AMD FSR on: a generated frame between each two of the game's, "
                               "about twice the frames shown. Best from 50 fps up.",
                               {"false", "true"}, {"Off", "On"}, true});
         }
@@ -557,7 +564,7 @@ const char* LockReason(std::string_view key) {
     const bool dlss = !value("dlss").empty() && value("dlss") != "false";
     const bool fsr3 = !value("fsr3").empty() && value("fsr3") != "off";
     if (key == "dlss") {
-        return fsr3 ? "Turn FSR 3 off first" : nullptr;
+        return fsr3 ? "Turn FSR off first" : nullptr;
     }
     if (key == "fsr3") {
         return dlss ? "Turn DLSS off first" : nullptr;
@@ -566,19 +573,19 @@ const char* LockReason(std::string_view key) {
         return dlss ? nullptr : "Needs DLSS";
     }
     if (key == "fsr3_fg") {
-        return fsr3 ? nullptr : "Needs FSR 3";
+        return fsr3 ? nullptr : "Needs FSR";
     }
     if (key == "reflex") {
-        return fsr3 ? "Not with FSR 3" : nullptr;
+        return fsr3 ? "Not with FSR" : nullptr;
     }
     if (key == "dlss_sharpness") {
-        return dlss || fsr3 ? nullptr : "Needs DLSS or FSR 3";
+        return dlss || fsr3 ? nullptr : "Needs DLSS or FSR";
     }
     if (key == "render_resolution") {
         return dlss || fsr3 ? "Set by the upscaler" : nullptr;
     }
     if (key == "fsr") {
-        return dlss || fsr3 ? "Not with DLSS or FSR 3" : nullptr;
+        return dlss || fsr3 ? "Not with DLSS or FSR" : nullptr;
     }
     if (key == "sharpening") {
         return value("fsr") == "true" ? nullptr : "Needs FSR 1";
@@ -1158,7 +1165,7 @@ void DrawPage(const ImGuiViewport* viewport) {
             const bool fsr3_runs = Render::Vk::Fsr3::Active();
             const Row* mode = FindRow(fsr3_runs ? "fsr3" : "dlss");
             render_line = fmt::format(
-                "{} {}  {}x{} > {}x{}", fsr3_runs ? "FSR 3" : "DLSS",
+                "{} {}  {}x{} > {}x{}", fsr3_runs ? FsrName() : std::string{"DLSS"},
                 mode ? mode->names[mode->index] : "",
                 Render::Vk::Dlss::g_render_width.load(std::memory_order_relaxed),
                 Render::Vk::Dlss::g_render_height.load(std::memory_order_relaxed), out >> 32,

@@ -44,7 +44,15 @@ void Swapchain::Create(u32 width_, u32 height_) {
     height = height_;
     needs_recreation = false;
 
-    Destroy();
+    // Staying with FSR 3 frame generation (V-Sync, HDR or size changed): FFX makes its swapchain
+    // again in place through its context, which needs that swapchain still there. Destroying it
+    // first (FFX's destroy is for after its context is gone) left FFX reading freed memory: the
+    // tester's crash.dmp of 11-16, V-Sync turned on in PC Settings.
+    const bool ffx_in_place = swapchain && owner == Dlss::SwapchainOwner::Fsr3 &&
+                              Dlss::WantedSwapchainOwner() == Dlss::SwapchainOwner::Fsr3;
+    vk::SwapchainKHR kept_ffx_swapchain = ffx_in_place ? swapchain : vk::SwapchainKHR{};
+    const auto kept_functions = functions;
+    Destroy(ffx_in_place);
     // A swapchain of another owner may have another number of images.
     frame_index = 0;
     image_index = 0;
@@ -102,6 +110,13 @@ void Swapchain::Create(u32 width_, u32 height_) {
             break;
         }
         Dlss::FrameGenFailed(owner, vk::to_string(swapchain_result));
+        // FFX couldn't make it again in place: let its old one go before another owner makes
+        // one for the same window.
+        if (kept_ffx_swapchain) {
+            kept_functions.destroy(static_cast<VkDevice>(instance.GetDevice()),
+                                   static_cast<VkSwapchainKHR>(kept_ffx_swapchain), nullptr);
+            kept_ffx_swapchain = vk::SwapchainKHR{};
+        }
     }
     ASSERT_MSG(swapchain_result == vk::Result::eSuccess, "Failed to create swapchain: {}",
                vk::to_string(swapchain_result));
@@ -325,7 +340,7 @@ void Swapchain::SetSurfaceProperties() {
     }
 }
 
-void Swapchain::Destroy() {
+void Swapchain::Destroy(bool keep_swapchain) {
     vk::Device device = instance.GetDevice();
     const auto wait_result = device.waitIdle();
     if (wait_result == vk::Result::eErrorDeviceLost) {
@@ -341,7 +356,7 @@ void Swapchain::Destroy() {
     }
     images_view.clear();
 
-    if (swapchain) {
+    if (swapchain && !keep_swapchain) {
         // By whoever made it, whatever is wanted now.
         if (functions.destroy) [[unlikely]] {
             functions.destroy(static_cast<VkDevice>(device),

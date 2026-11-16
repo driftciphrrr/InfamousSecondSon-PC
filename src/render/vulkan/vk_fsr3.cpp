@@ -396,6 +396,26 @@ void VKAPI_CALL DestroySwapchain(VkDevice device, VkSwapchainKHR swapchain,
     if (swapchain == g_ffx_swapchain) {
         g_ffx_swapchain = VK_NULL_HANDLE;
     }
+    // Given up for good (a remake keeps it: Swapchain::Create): the generation context that
+    // presented through it, then the swapchain context, as Shutdown does. Kept, the next
+    // CreateSwapchain remade the destroyed swapchain in place through the old context and FFX
+    // read freed memory (the V-Sync crash of 11-16; frame generation off and on again too).
+    // The device is idle here (Swapchain::Destroy waited).
+    if (g_fg) {
+        std::scoped_lock dispatch_lock{g_fg_dispatch_mutex};
+        g_ffx.DestroyContext(&g_fg, nullptr);
+        g_fg = nullptr;
+    }
+    if (g_swapchain_ctx) {
+        g_ffx.DestroyContext(&g_swapchain_ctx, nullptr);
+        g_swapchain_ctx = nullptr;
+    }
+    g_replacement = {};
+    g_prepared.clear();
+    g_fg_misses = 0;
+    g_fg_was_on = false;
+    g_swapchain_format = VK_FORMAT_UNDEFINED;
+    Dlss::g_frames_shown_per_frame.store(1, std::memory_order_relaxed);
 }
 
 VkResult VKAPI_CALL GetSwapchainImages(VkDevice device, VkSwapchainKHR swapchain, uint32_t* count,

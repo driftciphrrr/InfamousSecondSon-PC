@@ -107,8 +107,9 @@ private:
     /// Sets the surface properties according to device capabilities
     void SetSurfaceProperties();
 
-    /// Destroys current swapchain resources
-    void Destroy();
+    /// Destroys current swapchain resources (keep_swapchain: all but the swapchain itself, which
+    /// FFX then makes again in place)
+    void Destroy(bool keep_swapchain = false);
 
     /// Performs creation of image views and framebuffers from the swapchain images
     void SetupImages();

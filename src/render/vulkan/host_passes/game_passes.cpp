@@ -1424,10 +1424,22 @@ bool RunSsrHalf(Host& host, const Draw& draw) {
     if (!dst || !Inputs(host, dst, in, "ssr_half", refused)) {
         return false;
     }
-    // Depth, its stencil, the lit frame; each twice the target's size.
-    if (!in[0].IsDepth() || in[1].image != in[0].image || in[2].IsDepth() ||
-        !HalfOf(*in[0].image, *dst) || !HalfOf(*in[2].image, *dst)) {
-        LeftToGame(refused, "ssr_half", "inputs not depth, stencil, frame at twice the size");
+    // Depth, its stencil (as the game's draw binds it: the cache may keep it as its own image
+    // at the depth's address), the lit frame; each twice the target's size.
+    if (!in[0].IsDepth() ||
+        in[1].image->info.guest_address != in[0].image->info.guest_address ||
+        in[2].IsDepth() || !HalfOf(*in[0].image, *dst) || !HalfOf(*in[1].image, *dst) ||
+        !HalfOf(*in[2].image, *dst)) {
+        const auto describe = [](const Input& i) {
+            return fmt::format("{:#x} {}x{} {}{}", i.image->info.guest_address,
+                               i.image->info.size.width, i.image->info.size.height,
+                               vk::to_string(i.image->info.pixel_format),
+                               i.IsDepth() ? " depth" : "");
+        };
+        LeftToGame(refused, "ssr_half",
+                   "inputs not depth, stencil, frame at twice the size: {} / {} / {} for {}x{}",
+                   describe(in[0]), describe(in[1]), describe(in[2]), dst->info.size.width,
+                   dst->info.size.height);
         return false;
     }
     std::array<float, 2> c{};

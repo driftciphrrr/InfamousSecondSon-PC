@@ -1865,12 +1865,19 @@ bool RunQuarterFog(Host& host, const Draw& draw) {
         LeftToGame(refused, "quarter_fog", "input 2 not the target (one mip, one layer)");
         return false;
     }
+    // The sky cube as the shader takes it: a 2D array view of its 6 faces.
     const auto& cube_desc = host.ps.images[1];
+    const Render::ImageViewInfo cube_view{cube_desc.GetSharp(host.ps), cube_desc};
     if (!in[0].IsDepth() || !SameSize(*in[0].image, *dst) || in[1].IsDepth() ||
-        !cube_desc.is_array || in[1].image->info.resources.layers != 6 ||
-        Render::ImageViewInfo{cube_desc.GetSharp(host.ps), cube_desc}.type !=
-            AmdGpu::ImageType::Color2DArray) {
-        LeftToGame(refused, "quarter_fog", "inputs not depth at the target's size, 6-layer array");
+        cube_view.type != AmdGpu::ImageType::Color2DArray || cube_view.range.extent.layers < 6) {
+        LeftToGame(refused, "quarter_fog",
+                   "inputs: depth {} {}x{}, sky {}{} view {} of {} layers ({} in the image, "
+                   "array {}, cube {})",
+                   in[0].IsDepth(), in[0].image->info.size.width, in[0].image->info.size.height,
+                   vk::to_string(in[1].image->info.pixel_format), in[1].IsDepth() ? " depth" : "",
+                   u32(cube_view.type), cube_view.range.extent.layers,
+                   in[1].image->info.resources.layers, cube_desc.is_array,
+                   cube_desc.post_op == Shader::SharpFetchPostOp::ConvertCubeTo2DArray);
         return false;
     }
     if (host.ps.samplers.size() != 2) {

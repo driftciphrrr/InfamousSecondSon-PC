@@ -7,7 +7,7 @@ trace at 1280x720.
 
 | Pass | Game ps | Host pass | Writes | Reads |
 |------|---------|-----------|--------|-------|
-| P514 | `0xabc3c768`, `0x961c93ba` | `aa_edges`, (the game's) | the edges, then the weights, RGBA8 (two draws into the same surface) | the colour; then the edges with a 160x560 RG8 and a 64x16 R8 table |
+| P514 | `0xabc3c768`, `0x961c93ba` | `aa_edges`, `aa_weights` | the edges, then the weights, RGBA8 (two draws into the same surface) | the colour; then the edges with a 160x560 RG8 and a 64x16 R8 table |
 | P515 | `0x947b9a11` | `aa_blend` | colour RGBA8, the motion's length R16F | the weights (P514), the motion vectors R16G16F, the colour |
 | P516 | `0xa6d23116` | (the game's) | colour RGBA8 | the motion vectors, P515's two targets, last frame's colour and length |
 
@@ -30,6 +30,34 @@ out       = (edge left and 2 d(left) >= most, edge top and 2 d(top) >= most, 0, 
 
 Checked as P515 (export map applied): 20000 random pixels, about a tenth discarded, the same
 result and the same discards; the edges swapped and a factor of 1.9 for 2 were caught.
+
+## The weights (P514, second draw)
+
+The draw tests the stencil aa_edges marked and reads the edges from the surface it writes; the
+native pass reads them from a copy taken before it (the game's draw reads them as a feedback
+loop). One bilinear sampler for the edges and the two tables. Buffer 0, dwords 12-19: the table
+rows of the four lookups (column, row, the two diagonals; in sevenths), one texel across and
+down, the target's size. The vertex shader `0x309ba975` gives the searches' starts (a quarter
+texel out, an eighth across), their limits (32 texels on) and the pixel position; the host pass
+makes them from the pixel position.
+
+For a pixel with a top edge, two diagonal walks (up to 8 steps, while the bilinear edge reads
+stay above 0.9), each pair of ends looked up in the table at its row; if neither finds a
+diagonal, a walk left and right along the row, two texels a step, until the edge ends (below
+0.8281) or a crossing edge appears, the ends refined from the 64x16 table, the distances rounded
+to whole pixels, the corners checked against the edges a row below and two rows above (0.75 of
+the nearer end), and the table looked up by the two ends' kinds and the distances' square roots.
+For a pixel with a left edge (and no diagonal), the same up and down the column. Out: the row's
+two weights, then the column's.
+
+The translated shader carries the game's loops with wave-mask instructions (subgroup ballots);
+each only keeps a pixel's own value from the step its loop ended on, which the host shader takes
+directly.
+
+Checked: the decompiled game shader (its wave-mask instructions run as a one-pixel wave) and the
+host shader, both translated mechanically to Python, on 3000 random 32x32 edge grids (straight
+runs and staircases among them; 2645 with weights), the tables replaced by fixed functions: the
+same result. The wrong corner weight and the wrong table row for the column were caught.
 
 ## The blend with the neighbours (P515)
 

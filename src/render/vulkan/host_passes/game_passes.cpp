@@ -42,6 +42,7 @@
 #include "render/host_shaders/scene_fog_frag.h"
 #include "render/host_shaders/aa_blend_frag.h"
 #include "render/host_shaders/aa_edges_frag.h"
+#include "render/host_shaders/aa_weights_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/host_shaders/post_blur7_frag.h"
@@ -2293,23 +2294,19 @@ bool RunAaBlend(Host& host, const Draw& draw) {
     return true;
 }
 
-bool RunAaEdges(Host& host, const Draw& draw) {
-    struct Push {
-        float f[5];
-    };
-    static FullscreenPass& pass = *[&] {
-        auto* p = new FullscreenPass;
-        p->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eNearest});
-        return p;
-    }();
-    static u32 refused = 0, logged = 0;
-    const auto& regs = draw.regs;
-    // The game's draw marks the edge pixels in the stencil for the weights' draw to test; the
-    // native pass marks them the same way. Only the plain case: one state for both faces, no
-    // depth test, no stencil clear, and one reference for the test and the replace.
+/// The game's draw's stencil test and writes, for a native pass to bind its depth-stencil target
+/// and do the same: only the plain case (one state for both faces, no depth test, no stencil
+/// clear, one reference for the test and the replace); false (logged) for others. Nothing set
+/// when the draw doesn't use the stencil.
+struct GameStencil {
     std::optional<FullscreenPass::Stencil> stencil;
-    Render::Image* stencil_image = nullptr;
-    std::optional<Render::ImageViewInfo> stencil_view;
+    Render::Image* image = nullptr;
+    std::optional<Render::ImageViewInfo> view;
+};
+
+static bool TakeGameStencil(Host& host, const Draw& draw, std::string_view name, u32& refused,
+                            GameStencil& out) {
+    const auto& regs = draw.regs;
     if (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid()) {
         const auto& ref = regs.stencil_ref_front;
         const auto& sc = regs.stencil_control;
@@ -2325,7 +2322,7 @@ bool RunAaEdges(Host& host, const Draw& draw) {
             !regs.depth_render_control.stencil_clear_enable && !regs.depth_view.stencil_read_only &&
             !(op_val && test_val && ref.stencil_op_val != ref.stencil_test_val);
         if (!plain) {
-            LeftToGame(refused, "aa_edges",
+            LeftToGame(refused, name,
                        "stencil: func {} test {:#x} mask {:#x} write {:#x} op {:#x}, ops {}/{}/{}, "
                        "back {}, depth {}, clear {}",
                        u32(regs.depth_control.stencil_ref_func), ref.stencil_test_val,
@@ -2341,13 +2338,13 @@ bool RunAaEdges(Host& host, const Draw& draw) {
                                              regs.depth_control, htile, host.db_extent};
         const Render::ImageId id = host.texture_cache.FindImage(desc);
         if (!id) {
-            LeftToGame(refused, "aa_edges", "depth-stencil target not found");
+            LeftToGame(refused, name, "depth-stencil target not found");
             return false;
         }
-        stencil_image = &host.texture_cache.GetImage(id);
-        stencil_view.emplace(regs.depth_buffer, regs.depth_view, regs.depth_control);
-        stencil = FullscreenPass::Stencil{
-            .format = stencil_image->info.pixel_format,
+        out.image = &host.texture_cache.GetImage(id);
+        out.view.emplace(regs.depth_buffer, regs.depth_view, regs.depth_control);
+        out.stencil = FullscreenPass::Stencil{
+            .format = out.image->info.pixel_format,
             .face =
                 {
                     .failOp = LiverpoolToVK::StencilOp(sc.stencil_fail_front),
@@ -2360,6 +2357,29 @@ bool RunAaEdges(Host& host, const Draw& draw) {
                 },
         };
     }
+    return true;
+}
+
+bool RunAaEdges(Host& host, const Draw& draw) {
+    struct Push {
+        float f[5];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eNearest});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    const auto& regs = draw.regs;
+    // The game's draw marks the edge pixels in the stencil for the weights' draw to test; the
+    // native pass marks them the same way.
+    GameStencil game_stencil;
+    if (!TakeGameStencil(host, draw, "aa_edges", refused, game_stencil)) {
+        return false;
+    }
+    auto& stencil = game_stencil.stencil;
+    Render::Image* stencil_image = game_stencil.image;
+    auto& stencil_view = game_stencil.view;
     Render::Image* dst = Target(host, draw, "aa_edges", refused);
     std::array<Input, 1> in{};
     if (!dst || !Inputs(host, dst, in, "aa_edges", refused)) {
@@ -2416,6 +2436,94 @@ bool RunAaEdges(Host& host, const Draw& draw) {
                        nullptr, vk::Format::eUndefined, stencil ? &*stencil : nullptr),
               &push, sizeof(push), nullptr, nullptr, stencil_image,
               stencil_view ? &*stencil_view : nullptr);
+    return true;
+}
+
+bool RunAaWeights(Host& host, const Draw& draw) {
+    struct Push {
+        float f[11];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push),
+                  {vk::Filter::eLinear, vk::Filter::eLinear, vk::Filter::eLinear});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    // The game's draw writes only the pixels aa_edges marked in the stencil.
+    GameStencil game_stencil;
+    if (!TakeGameStencil(host, draw, "aa_weights", refused, game_stencil)) {
+        return false;
+    }
+    Render::Image* dst = Target(host, draw, "aa_weights", refused);
+    if (!dst || draw.regs.color_buffers[1]) {
+        return false;
+    }
+    // Input 0 is the target itself (the edges), read from a copy taken before the draw; 1 and 2
+    // are the 160x560 RG8 and 64x16 R8 tables.
+    vk::ImageView edges_view{};
+    std::array<Input, 2> tables{};
+    tables[0].image = SampledImage(host, 1, tables[0].view);
+    tables[1].image = SampledImage(host, 2, tables[1].view);
+    const auto size_is = [](const Render::Image* image, u32 w, u32 h) {
+        return image && image->info.size.width == w && image->info.size.height == h &&
+               !image->info.props.is_depth;
+    };
+    if (SampledImage(host, 0, edges_view) != dst || dst->info.resources.levels != 1 ||
+        dst->info.resources.layers != 1 || !size_is(tables[0].image, 160, 560) ||
+        !size_is(tables[1].image, 64, 16)) {
+        LeftToGame(refused, "aa_weights", "inputs not the target and the 160x560 and 64x16 tables");
+        return false;
+    }
+    const auto& edges_desc = host.ps.images[0];
+    const Render::ImageViewInfo edges_info{edges_desc.GetSharp(host.ps), edges_desc};
+    if (edges_info.format != dst->info.pixel_format) {
+        LeftToGame(refused, "aa_weights", "target read as {}", vk::to_string(edges_info.format));
+        return false;
+    }
+    if (host.ps.samplers.size() != 1) {
+        LeftToGame(refused, "aa_weights", "{} samplers", host.ps.samplers.size());
+        return false;
+    }
+    const AmdGpu::Sampler s = host.ps.samplers[0].GetSharp(host.ps);
+    if (s.xy_min_filter == AmdGpu::Filter::Point || s.xy_mag_filter == AmdGpu::Filter::Point ||
+        s.clamp_x != AmdGpu::ClampMode::ClampLastTexel ||
+        s.clamp_y != AmdGpu::ClampMode::ClampLastTexel) {
+        LeftToGame(refused, "aa_weights", "sampler not bilinear and clamped");
+        return false;
+    }
+    std::array<float, 8> c{};
+    if (!ReadConstants(host.ps, 0, 12, c)) {
+        LeftToGame(refused, "aa_weights", "constants not read");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    std::memcpy(&push.f[3], c.data(), sizeof(c));
+    const vk::ImageView copy_view = CopyTarget(host, *dst, edges_info.mapping);
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    const auto& stencil = game_stencil.stencil;
+    LogOnce(logged, "aa_weights", draw, *dst, map,
+            fmt::format(", constants {} {} {} {} {} {} {} {}{}", c[0], c[1], c[2], c[3], c[4],
+                        c[5], c[6], c[7],
+                        stencil ? fmt::format(", stencil compare {} ops {}/{}/{} ref {:#x} "
+                                              "mask {:#x} write {:#x}",
+                                              vk::to_string(stencil->face.compareOp),
+                                              vk::to_string(stencil->face.failOp),
+                                              vk::to_string(stencil->face.passOp),
+                                              vk::to_string(stencil->face.depthFailOp),
+                                              stencil->face.reference,
+                                              stencil->face.compareMask,
+                                              stencil->face.writeMask)
+                                : std::string{", no stencil"}));
+    pass.Draw(host, std::array{Input{nullptr, copy_view}, tables[0], tables[1]}, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, AA_WEIGHTS_FRAG, "aa_weights.frag",
+                       nullptr, vk::Format::eUndefined, stencil ? &*stencil : nullptr),
+              &push, sizeof(push), nullptr, nullptr, game_stencil.image,
+              game_stencil.view ? &*game_stencil.view : nullptr);
     return true;
 }
 

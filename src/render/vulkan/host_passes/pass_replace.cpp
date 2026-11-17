@@ -89,6 +89,9 @@ constexpr std::array Known{
     // The anti-aliasing's edge detection on the picture's colour (P514, first draw).
     // docs/native/anti_aliasing.md.
     Replacement{.name = "aa_edges", .ps_hash = 0xabc3c768, .run = RunAaEdges},
+    // The anti-aliasing's blend weights from walking the edges (P514, second draw).
+    // docs/native/anti_aliasing.md.
+    Replacement{.name = "aa_weights", .ps_hash = 0x961c93ba, .run = RunAaWeights},
 };
 
 struct Registry {

@@ -86,7 +86,8 @@ void main() {
     precise float qz1 = -2.0 * zl + qz0;
     precise float qxy = qy * qy + qx * qx;
     precise float qz = back * -ez + qz1;
-    const float dist = sqrt(qz * qz + qxy);
+    precise float dist2 = qz * qz + qxy;
+    const float dist = sqrt(dist2);
 
     precise float e0 = -A(3u) * max(0.0, dist - A(6u));
     precise float scale = (A(4u) - A(5u)) * exp2(1.44269502162933349609375 * e0) + A(5u);

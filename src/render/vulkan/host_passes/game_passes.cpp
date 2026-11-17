@@ -1849,6 +1849,11 @@ bool RunQuarterFog(Host& host, const Draw& draw) {
         }
         return p;
     }();
+    // The ray's layout is that vertex shader's.
+    if (host.vs.pgm_hash != 0xa743d220) {
+        LeftToGame(refused, "quarter_fog", "vertex shader {:#x}", host.vs.pgm_hash);
+        return false;
+    }
     Render::Image* dst = Target(host, draw, "quarter_fog", refused);
     std::array<Input, 2> in{};
     if (!dst || !Inputs(host, dst, in, "quarter_fog", refused)) {
@@ -1909,8 +1914,12 @@ bool RunQuarterFog(Host& host, const Draw& draw) {
         push.f[25 + i] = ray[(i / 3) * 4 + i % 3];
     }
     const auto& before_desc = host.ps.images[2];
-    const AmdGpu::CompMapping before_mapping =
-        Render::ImageViewInfo{before_desc.GetSharp(host.ps), before_desc}.mapping;
+    const Render::ImageViewInfo before_info{before_desc.GetSharp(host.ps), before_desc};
+    if (before_info.format != dst->info.pixel_format) {
+        LeftToGame(refused, "quarter_fog", "target read as {}", vk::to_string(before_info.format));
+        return false;
+    }
+    const AmdGpu::CompMapping before_mapping = before_info.mapping;
     const vk::ImageView copy_view = CopyTarget(host, *dst, before_mapping);
     const u32 variant = (linear(s0) ? 1u : 0u) | (linear(s1) ? 2u : 0u);
     const Render::ImageViewInfo view{draw.regs.color_buffers[0]};

@@ -44,3 +44,8 @@ precision, with no contraction, and run on 200000 random pixels, constant sets, 
 with sky, and cube and target functions. Every branch was covered: the sky discarded, the sky
 fogged, a surface with and without height fog, and a surface discarded. The two were bit-identical
 after the fp16 clamp. Changing a constant on the game's side is caught.
+Both were given the same texcoord and ray. On the GPU the host pass works them out from the
+pixel position instead of interpolating them, so there it matches to within a few ulps.
+
+The pass is used only with the game's vertex shader `0xa743d220`, since the ray's layout is
+that shader's. In the frame traced, all three of the game's P462 draws use it.

@@ -1865,11 +1865,14 @@ bool RunQuarterFog(Host& host, const Draw& draw) {
         LeftToGame(refused, "quarter_fog", "input 2 not the target (one mip, one layer)");
         return false;
     }
-    // The sky cube as the shader takes it: a 2D array view of its 6 faces.
+    // The sky cube as the shader takes it: a 2D array view of its 6 faces (a cube view is made
+    // as one, ConvertImageViewType).
     const auto& cube_desc = host.ps.images[1];
     const Render::ImageViewInfo cube_view{cube_desc.GetSharp(host.ps), cube_desc};
-    if (!in[0].IsDepth() || !SameSize(*in[0].image, *dst) || in[1].IsDepth() ||
-        cube_view.type != AmdGpu::ImageType::Color2DArray || cube_view.range.extent.layers < 6) {
+    const bool cube_array = cube_view.type == AmdGpu::ImageType::Color2DArray ||
+                            cube_view.type == AmdGpu::ImageType::Cube;
+    if (!in[0].IsDepth() || !SameSize(*in[0].image, *dst) || in[1].IsDepth() || !cube_array ||
+        cube_view.range.extent.layers < 6) {
         LeftToGame(refused, "quarter_fog",
                    "inputs: depth {} {}x{}, sky {}{} view {} of {} layers ({} in the image, "
                    "array {}, cube {})",

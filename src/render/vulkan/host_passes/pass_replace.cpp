@@ -92,6 +92,8 @@ constexpr std::array Known{
     // The anti-aliasing's blend weights from walking the edges (P514, second draw).
     // docs/native/anti_aliasing.md.
     Replacement{.name = "aa_weights", .ps_hash = 0x961c93ba, .run = RunAaWeights},
+    // The picture's bilinear scale to the output target (P525).
+    Replacement{.name = "final_copy", .ps_hash = 0x529286b5, .run = RunFinalCopy},
 };
 
 struct Registry {

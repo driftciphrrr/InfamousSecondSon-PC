@@ -43,6 +43,7 @@
 #include "render/host_shaders/aa_blend_frag.h"
 #include "render/host_shaders/aa_edges_frag.h"
 #include "render/host_shaders/aa_weights_frag.h"
+#include "render/host_shaders/final_copy_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/host_shaders/post_blur7_frag.h"
@@ -2524,6 +2525,48 @@ bool RunAaWeights(Host& host, const Draw& draw) {
                        nullptr, vk::Format::eUndefined, stencil ? &*stencil : nullptr),
               &push, sizeof(push), nullptr, nullptr, game_stencil.image,
               game_stencil.view ? &*game_stencil.view : nullptr);
+    return true;
+}
+
+bool RunFinalCopy(Host& host, const Draw& draw) {
+    struct Push {
+        float f[3];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eLinear});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "final_copy", refused);
+    std::array<Input, 1> in{};
+    if (!dst || !Inputs(host, dst, in, "final_copy", refused)) {
+        return false;
+    }
+    if (in[0].IsDepth() || draw.regs.color_buffers[1] || host.ps.samplers.size() != 1) {
+        LeftToGame(refused, "final_copy", "input, targets or samplers not as the game's");
+        return false;
+    }
+    const AmdGpu::Sampler s = host.ps.samplers[0].GetSharp(host.ps);
+    if (s.xy_min_filter == AmdGpu::Filter::Point || s.xy_mag_filter == AmdGpu::Filter::Point ||
+        s.clamp_x != AmdGpu::ClampMode::ClampLastTexel ||
+        s.clamp_y != AmdGpu::ClampMode::ClampLastTexel) {
+        LeftToGame(refused, "final_copy", "sampler not bilinear and clamped");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "final_copy", draw, *dst, map,
+            fmt::format(", from {}x{} {}", in[0].image->info.size.width,
+                        in[0].image->info.size.height,
+                        vk::to_string(in[0].image->info.pixel_format)));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, FINAL_COPY_FRAG, "final_copy.frag"),
+              &push, sizeof(push));
     return true;
 }
 

@@ -96,6 +96,8 @@ constexpr std::array Known{
     Replacement{.name = "final_copy", .ps_hash = 0x529286b5, .run = RunFinalCopy},
     // The camera's motion vectors from the depth (P478).
     Replacement{.name = "camera_motion", .ps_hash = 0x2bb2320e, .run = RunCameraMotion},
+    // The half-size scene weighted by distance, for the depth of field (P480).
+    Replacement{.name = "half_far", .ps_hash = 0x3bc5b0b1, .run = RunHalfFar},
 };
 
 struct Registry {

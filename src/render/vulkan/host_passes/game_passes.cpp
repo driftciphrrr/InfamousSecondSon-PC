@@ -45,6 +45,7 @@
 #include "render/host_shaders/aa_weights_frag.h"
 #include "render/host_shaders/final_copy_frag.h"
 #include "render/host_shaders/camera_motion_frag.h"
+#include "render/host_shaders/half_far_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/host_shaders/post_blur7_frag.h"
@@ -2614,6 +2615,53 @@ bool RunCameraMotion(Host& host, const Draw& draw) {
     pass.Draw(host, in, *dst, view,
               pass.Get(host.instance.GetDevice(), view.format, CAMERA_MOTION_FRAG,
                        "camera_motion.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunHalfFar(Host& host, const Draw& draw) {
+    struct Push {
+        float f[5];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push),
+                  {vk::Filter::eNearest, vk::Filter::eNearest});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "half_far", refused);
+    std::array<Input, 2> in{};
+    if (!dst || !Inputs(host, dst, in, "half_far", refused)) {
+        return false;
+    }
+    // The depth and the scene at twice the target's size.
+    const auto twice = [&](const Render::Image& image) {
+        return image.info.size.width == 2 * dst->info.size.width &&
+               image.info.size.height == 2 * dst->info.size.height;
+    };
+    if (!in[0].IsDepth() || in[1].IsDepth() || !twice(*in[0].image) || !twice(*in[1].image) ||
+        draw.regs.color_buffers[1]) {
+        LeftToGame(refused, "half_far", "inputs not depth and scene at twice the size");
+        return false;
+    }
+    std::array<float, 6> c{};
+    if (!ReadConstants(host.ps, 0, 0, c)) {
+        LeftToGame(refused, "half_far", "constants not read");
+        return false;
+    }
+    Push push{};
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[0], &map, 4);
+    push.f[1] = c[0];
+    push.f[2] = c[1];
+    push.f[3] = c[4];
+    push.f[4] = c[5];
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "half_far", draw, *dst, map,
+            fmt::format(", constants {} {} {} {}", c[0], c[1], c[4], c[5]));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, HALF_FAR_FRAG, "half_far.frag"),
               &push, sizeof(push));
     return true;
 }

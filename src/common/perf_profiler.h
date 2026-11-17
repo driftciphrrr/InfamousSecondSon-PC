@@ -38,6 +38,7 @@ enum class Stall : u32 {
     PipeDrain,       ///< GPU command thread waiting for the draw recording thread to run dry.
     FaultBuffers,    ///< Inside page faults: buffer tracking (copies back counted as readback wait too).
     FaultImages,     ///< Inside page faults: the texture cache, with the wait for its lock.
+    FaultAhead,      ///< Inside game write faults: opening the block or the pages ahead.
     Count,
 };
 

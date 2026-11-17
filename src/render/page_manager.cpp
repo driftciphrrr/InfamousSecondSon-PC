@@ -516,6 +516,7 @@ struct SignalImpl : public PageManager::Impl {
             }
             if (!is_gpu_thread) {
                 CountWriteFault(addr);
+                Common::Perf::ScopedStall ahead{Common::Perf::Stall::FaultAhead};
                 if (!InvalidateBlock(addr)) {
                     InvalidateAhead(addr);
                 }

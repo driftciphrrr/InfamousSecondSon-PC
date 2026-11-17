@@ -13,47 +13,48 @@ own texture-cache lookups and render-pass break. Taking over a short chain of on
 such as the sun shafts (P454-P457), would save a few microseconds a frame. That is not worth a
 section of its own.
 
-## A tester's gameplay log (11-11, `infamous logs-20261111T112309Z-1-001`)
+## What the logs say
 
-A typical 10 s period at about 52 fps had 4200 draws and 430 dispatches a frame:
+The stall totals in the `Perf:` lines are summed over all threads. To find the limit, read them
+together with the per-thread CPU line and the page-fault line.
 
-- The GPU thread (draw recorder) was 93-100% busy. Of its 10 s:
-  - page faults: 5.0 s (45668 of them)
-  - pipe drain: 4.5 s
-  - readback waits: 2.0 s
-  - buffer fault handling: 1.5 s
-  - page protection changes: 1.0 s
-- 10183 small CPU-written buffers were copied a frame as rewritten.
-- The host GPU was busy 13-16 ms a frame. It was the limit in some periods (busy 87%) and not in
-  others.
-- The game's main thread spent 32% of its time in page faults, half of that waiting for copies
-  back.
+**RX 9070, 11-16 (`Downloads/logs`), a 10 s stretch at 80 fps, 5600 draws a frame:**
+
+- DrawRecorder 98% of a core, CommandRecorder 93%. The GPU command thread was 12% busy and the
+  host GPU 54% busy, and the host GPU was not the limit. **The draw recording thread is.**
+- The game's main thread spent 68% of its time in page faults while using 33% of a core, so most
+  of that time it was blocked. There were 143 write faults a frame at about 74 us each, ~10 ms of a
+  12.5 ms frame. Buffer tracking accounts for only ~12 us of each fault. The rest was not timed
+  until the `fault ahead` stall was added (the 64 KB heap-block and read-ahead opens).
+- The hot fault blocks lie at `0x2edb10000`-`0x2edbe0000`, outside the heap that already opens by
+  block, and the heap blocks themselves fault about once a frame each.
+- 14700 small CPU-written buffers a frame were copied as rewritten.
+
+**A tester's machine, 11-10, older build, ~52 fps:** the DrawRecorder was at 94% too, and the
+host GPU (16 ms a frame) was the limit in some stretches.
 
 ## What follows from it
 
-The draw thread mostly pays for emulating shared memory: CPU-written pages tracked by
-protection, copies back for the CPU, and waits. It pays much less for translating draws.
-Replacing shaders does not touch that cost. It helps only the 13-16 ms on the GPU, and only for
-heavy passes.
+On a fast GPU the frame is limited by the CPU side of emulating the GPU: recording ~5000 draws
+and keeping CPU-written memory coherent. Shader work is not the limit. Native shaders help only
+where the GPU is the limit, and only for heavy passes.
 
 So the order is:
 
-1. **Own the data the game writes every frame.** Find the guest memory behind the faults and
-   rewritten buffers: per-frame constants, dynamic vertex data, particle buffers. Read it where
-   it is known to be fresh, without tracking its pages. This is the biggest cost on the draw
-   thread.
-2. **Remove the readbacks the CPU waits on.** The readback report names the compute shaders
-   writing the most-waited blocks. Where a native pass produces that data, it can also produce
-   the CPU's copy ahead, or the CPU's read can be served without a wait.
-3. **Native shaders for the heavy GPU passes.** Rank them with per-hash GPU timing
-   (`INFAMOUS_GPU_PROFILE`), not by their order in the frame.
-4. **Own high-draw stretches** (the scene P451 with 2845 draws, the transparents P459-P460, the
-   shadow atlas), once 1 and 2 have made the per-draw cost the largest one left.
+1. **Measure the draw recorder** (`INFAMOUS_REPEAT_TIMING=1`) and the fault handler (the new
+   `fault ahead` stall), so the next change goes after the largest part.
+2. **Own the data the game rewrites every frame.** Open the hot fault region the way the heap
+   is opened, or read it where it is known to be fresh, without tracking its pages. This also
+   ends the game thread's waits for the draw recorder's lock.
+3. **Cut the per-draw recording cost**, and own the high-draw stretches (the scene P451 with
+   2845 draws, the transparents P459-P460, the shadow atlas) once it is the largest cost left.
+4. **Native shaders for the heavy GPU passes**, for GPUs where the host GPU is the limit. Rank
+   them by per-hash GPU timing (`INFAMOUS_GPU_PROFILE`).
 
 ## Measuring
 
 - The periodic `Perf:` lines in the log: fps, how busy the GPU thread is and on what, and whether
   the host GPU is the limit.
 - `INFAMOUS_GPU_PROFILE`: GPU time per shader hash.
-- `INFAMOUS_REPEAT_TIMING`: the cost of the full draw path against repeat draws.
+- `INFAMOUS_REPEAT_TIMING=1`: the draw recorder's time by part ("Repeat timing per frame").
 - The `Readbacks:` lines: which memory the game waits for.

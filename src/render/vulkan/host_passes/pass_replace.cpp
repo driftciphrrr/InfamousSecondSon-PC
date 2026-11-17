@@ -94,6 +94,8 @@ constexpr std::array Known{
     Replacement{.name = "aa_weights", .ps_hash = 0x961c93ba, .run = RunAaWeights},
     // The picture's bilinear scale to the output target (P525).
     Replacement{.name = "final_copy", .ps_hash = 0x529286b5, .run = RunFinalCopy},
+    // The camera's motion vectors from the depth (P478).
+    Replacement{.name = "camera_motion", .ps_hash = 0x2bb2320e, .run = RunCameraMotion},
 };
 
 struct Registry {

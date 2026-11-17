@@ -120,6 +120,7 @@ bool RunAaBlend(Host& host, const Draw& draw);
 bool RunAaEdges(Host& host, const Draw& draw);
 bool RunAaWeights(Host& host, const Draw& draw);
 bool RunFinalCopy(Host& host, const Draw& draw);
+bool RunCameraMotion(Host& host, const Draw& draw);
 
 /// Compute: the game's dispatch with a native shader written against the same interface
 /// (bindings and push block as the emulator translates the game's shader), so the game's

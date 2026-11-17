@@ -44,6 +44,7 @@
 #include "render/host_shaders/aa_edges_frag.h"
 #include "render/host_shaders/aa_weights_frag.h"
 #include "render/host_shaders/final_copy_frag.h"
+#include "render/host_shaders/camera_motion_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/host_shaders/post_blur7_frag.h"
@@ -2566,6 +2567,53 @@ bool RunFinalCopy(Host& host, const Draw& draw) {
                         vk::to_string(in[0].image->info.pixel_format)));
     pass.Draw(host, in, *dst, view,
               pass.Get(host.instance.GetDevice(), view.format, FINAL_COPY_FRAG, "final_copy.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunCameraMotion(Host& host, const Draw& draw) {
+    struct Push {
+        float f[14];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eNearest});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "camera_motion", refused);
+    std::array<Input, 1> in{};
+    if (!dst || !Inputs(host, dst, in, "camera_motion", refused)) {
+        return false;
+    }
+    // Written as x, y: only with the target's export map in that order (the translated game
+    // shader the host one was checked against has the swizzle built in).
+    const u32 map = PackedExportMap(draw);
+    if (!in[0].IsDepth() || !SameSize(*in[0].image, *dst) || draw.regs.color_buffers[1] ||
+        (map & 0xffff) != 0x0100 || host.ps.samplers.size() != 1) {
+        LeftToGame(refused, "camera_motion", "depth {}, export map {:#010x}, {} samplers",
+                   in[0].IsDepth(), map, host.ps.samplers.size());
+        return false;
+    }
+    const AmdGpu::Sampler s = host.ps.samplers[0].GetSharp(host.ps);
+    if (s.xy_min_filter != AmdGpu::Filter::Point || s.xy_mag_filter != AmdGpu::Filter::Point) {
+        LeftToGame(refused, "camera_motion", "sampler not point");
+        return false;
+    }
+    std::array<float, 12> m{};
+    if (!ReadConstants(host.ps, 0, 0, m)) {
+        LeftToGame(refused, "camera_motion", "constants not read");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    std::memcpy(&push.f[2], m.data(), sizeof(m));
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "camera_motion", draw, *dst, map, "");
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, CAMERA_MOTION_FRAG,
+                       "camera_motion.frag"),
               &push, sizeof(push));
     return true;
 }

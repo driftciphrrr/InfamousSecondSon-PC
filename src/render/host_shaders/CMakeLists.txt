@@ -78,6 +78,7 @@ add_host_shader(game/aa_blend.frag aa_blend_frag)
 add_host_shader(game/aa_edges.frag aa_edges_frag)
 add_host_shader(game/aa_weights.frag aa_weights_frag)
 add_host_shader(game/final_copy.frag final_copy_frag)
+add_host_shader(game/camera_motion.frag camera_motion_frag)
 add_host_shader(game/exposure_meter.comp exposure_meter_comp)
 add_host_shader(game/tiled_lighting.comp tiled_lighting_comp)
 

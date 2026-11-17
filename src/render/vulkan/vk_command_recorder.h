@@ -136,6 +136,15 @@ public:
         u64 multi_draw_calls;
         /// Why runs ended, by RunStop.
         std::array<u64, 5> run_stops;
+        /// The commands that ended runs as RunStop::OtherCommand, the most frequent first: each
+        /// command's code as an offset in the executable (for the debugger or llvm-symbolizer),
+        /// with the runs it ended before their first draw and after one or more.
+        struct Breaker {
+            u64 rva;
+            u64 before_draw;
+            u64 after_draw;
+        };
+        std::array<Breaker, 8> breakers;
     };
     /// Counts since the last call.
     Stats TakeStats();
@@ -172,6 +181,8 @@ private:
     /// buffer and instances with one vkCmdDrawMultiIndexedEXT. Returns where it stopped, or
     /// `pos` if there was no run of two or more.
     u64 RecordDrawRun(u64 pos, u64 end);
+    void CountBreaker(RunFunc run, bool after_draw);
+    std::array<Stats::Breaker, 8> TakeBreakers();
 
     std::unique_ptr<u8[]> ring;
     RecordContext ctx;
@@ -194,6 +205,11 @@ private:
     std::atomic<u64> multi_draws{0};
     std::atomic<u64> multi_draw_calls{0};
     std::array<std::atomic<u64>, 5> run_stops{};
+    /// The commands ending runs, by their run function: keys set by the recording thread only.
+    static constexpr size_t NumBreakers = 32;
+    std::array<std::atomic<RunFunc>, NumBreakers> breaker_keys{};
+    std::array<std::atomic<u64>, NumBreakers> breaker_before{};
+    std::array<std::atomic<u64>, NumBreakers> breaker_after{};
     u32 multi_draw_max{};
     alignas(64) std::jthread thread;
 };

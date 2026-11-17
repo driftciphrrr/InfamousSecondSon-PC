@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <chrono>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <immintrin.h>
@@ -132,7 +134,31 @@ CommandRecorder::Stats CommandRecorder::TakeStats() {
                       run_stops[2].exchange(0, std::memory_order_relaxed),
                       run_stops[3].exchange(0, std::memory_order_relaxed),
                       run_stops[4].exchange(0, std::memory_order_relaxed)},
+        .breakers = TakeBreakers(),
     };
+}
+
+// The executable's base address (MSVC and lld-link define it).
+extern "C" char __ImageBase;
+
+std::array<CommandRecorder::Stats::Breaker, 8> CommandRecorder::TakeBreakers() {
+    std::array<Stats::Breaker, NumBreakers> all{};
+    for (size_t i = 0; i < NumBreakers; ++i) {
+        const RunFunc key = breaker_keys[i].load(std::memory_order_relaxed);
+        all[i] = {
+            .rva = key ? static_cast<u64>(reinterpret_cast<uintptr_t>(key) -
+                                          reinterpret_cast<uintptr_t>(&__ImageBase))
+                       : 0,
+            .before_draw = breaker_before[i].exchange(0, std::memory_order_relaxed),
+            .after_draw = breaker_after[i].exchange(0, std::memory_order_relaxed),
+        };
+    }
+    std::ranges::sort(all, std::greater{}, [](const Stats::Breaker& b) {
+        return b.before_draw + b.after_draw;
+    });
+    std::array<Stats::Breaker, 8> top{};
+    std::copy_n(all.begin(), top.size(), top.begin());
+    return top;
 }
 
 void CommandRecorder::Run(std::stop_token token) {
@@ -186,6 +212,21 @@ void CommandRecorder::Run(std::stop_token token) {
         }
         commands.fetch_add(count, std::memory_order_relaxed);
         busy_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
+    }
+}
+
+void CommandRecorder::CountBreaker(RunFunc run, bool after_draw) {
+    for (size_t i = 0; i < NumBreakers; ++i) {
+        RunFunc key = breaker_keys[i].load(std::memory_order_relaxed);
+        if (key == nullptr) {
+            breaker_keys[i].store(run, std::memory_order_relaxed);
+            key = run;
+        }
+        if (key == run) {
+            (after_draw ? breaker_after : breaker_before)[i].fetch_add(1,
+                                                                       std::memory_order_relaxed);
+            return;
+        }
     }
 }
 
@@ -247,6 +288,7 @@ u64 CommandRecorder::RecordDrawRun(u64 pos, u64 end) {
             run_commands = num_commands + 1;
         } else {
             stop = RunStop::OtherCommand;
+            CountBreaker(header->run, !draws.empty());
             break;
         }
         ++num_commands;

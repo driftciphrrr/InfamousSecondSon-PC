@@ -371,6 +371,20 @@ void Scheduler::CollectGpuTimes() {
                          : 0.0,
                      stats.run_stops[0], stats.run_stops[1], stats.run_stops[2],
                      stats.run_stops[3], stats.run_stops[4]);
+            std::string breakers;
+            for (const auto& b : stats.breakers) {
+                if (b.before_draw + b.after_draw != 0) {
+                    breakers += fmt::format("{}{:#x} {} before a draw {} after",
+                                            breakers.empty() ? "" : ", ", b.rva, b.before_draw,
+                                            b.after_draw);
+                }
+            }
+            if (!breakers.empty()) {
+                LOG_INFO(Render_Vulkan,
+                         "Commands ending multi-draw runs in 10 s (code offset in the executable, "
+                         "runs ended before their first draw and after one): {}",
+                         breakers);
+            }
         }
     }
     // Host GPU time per frame went from 12-17 ms to 25-125 ms in a mission with the same draws.

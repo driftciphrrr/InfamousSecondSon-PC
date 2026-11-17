@@ -1570,7 +1570,13 @@ bool Rasterizer::RebindRepeatAll(const GraphicsPipeline* pipeline, bool is_index
             }
             ++index;
         }
-        if (verify) {
+        // A stage bound again here that moved an image to another layout (the depth target,
+        // sampled through a view the stencil layout doesn't allow) leaves kept stages' writes
+        // of that image in the layout before; the barrier it needs sends the draw the full way
+        // (the check after the geometry), so those writes are never used. Comparing them with a
+        // full bind would only find that and turn partial rebinding off for the session (11-17
+        // log: 15 s in, every repeat binding all stages from then on).
+        if (verify && !needs_barrier) {
             std::vector<DescriptorEntry> kept;
             SnapshotDescriptors(kept);
             bound = BindResources(pipeline);

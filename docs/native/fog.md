@@ -1,4 +1,6 @@
-# Fog over the quarter-size transparents (P462)
+# Fog (P462, P468)
+
+## Over the quarter-size transparents (P462)
 
 After the quarter-size transparents (P459, P460: 480x270 at 1080p), P462 fogs them in place. It
 reads its own target, so the pass first copies the target to a host image and samples that.
@@ -49,3 +51,37 @@ pixel position instead of interpolating them, so there it matches to within a fe
 
 The pass is used only with the game's vertex shader `0xa743d220`, since the ray's layout is
 that shader's. In the frame traced, all three of the game's P462 draws use it.
+
+## Over the full-size scene (P468)
+
+After the scene's transparents (P465-P466), P468 fogs the full-size scene in place with the same
+model as P462, with two differences: the distance is straight along the ray, and light scattered
+toward the sun is added to the sky cube's colour, let through by the sun shafts' occlusion
+(P454-P457) near the camera. Like P462, it copies its target first and samples the copy.
+
+| Pass | Game ps | Host pass | Writes | Reads |
+|------|---------|-----------|--------|-------|
+| P468 | `0xf3ce73fa` | `scene_fog` | 1920x1080 RGBA16F (in place) | full-size depth (P466), the shafts (240x135 R8, P457), 32x32 sky cube (6-layer array), the target |
+
+Inputs: pixel shader buffer 0, dwords 0-24 (P462's 0-12 and 17-19, plus the sun's colour 13-15,
+the phase function's g 16, the direction toward the sun 20-22, and the shafts' start and slope 23,
+24); buffer 1, dwords 0 and 1 (the depth's bias and scale). The ray comes from the vertex shader
+`0x36d2821f`, laid out as `0xa743d220`'s but with z not negated.
+
+```
+e     = ray / |ray|,  dist = |ray| / (scale1 * depth + bias1)
+phase = (1 + g^2 + 2g dot(sun, e))^-1.5
+light = sun colour * phase,  surface only: * (s + f - f s),
+          s = shafts(uv), f = saturate(a24 * (dist - a23))
+col   = (sky[face(e)] + light) * ((a4 - a5) * exp(-a3 * max(0, dist - a6)) + a5)
+f, out, discard: as P462 (with e.z where P462 has -e.z)
+```
+
+The shafts are sampled at the unrounded texcoord, through sampler 1 with the cube; depth and the
+target through sampler 0.
+
+Checked as P462: the decompiled game shader and the host shader in C++, single precision, no
+contraction, 200000 random pixels over 4000 constant sets, with sky, sky discarded, surfaces with
+and without height fog, no in-scatter and no surface fog: bit-identical. Two deliberate slips (the
+shafts at the rounded texcoord; the distance off by 1e-4) were caught. Used only with the vertex
+shader `0x36d2821f`.

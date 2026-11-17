@@ -80,6 +80,15 @@ constexpr std::array Known{
     // The fog over the quarter-size transparents, toward the sky cube (P462).
     // docs/native/fog.md.
     Replacement{.name = "quarter_fog", .ps_hash = 0x2b2522ff, .run = RunQuarterFog},
+    // The fog over the full-size scene, with the light scattered toward the sun let through by
+    // the shafts (P468). docs/native/fog.md.
+    Replacement{.name = "scene_fog", .ps_hash = 0xf3ce73fa, .run = RunSceneFog},
+    // The anti-aliasing's blend with the neighbours by P514's edge weights, the motion
+    // vectors blended along (P515). docs/native/anti_aliasing.md.
+    Replacement{.name = "aa_blend", .ps_hash = 0x947b9a11, .run = RunAaBlend},
+    // The anti-aliasing's edge detection on the picture's colour (P514, first draw).
+    // docs/native/anti_aliasing.md.
+    Replacement{.name = "aa_edges", .ps_hash = 0xabc3c768, .run = RunAaEdges},
 };
 
 struct Registry {

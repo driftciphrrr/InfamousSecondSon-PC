@@ -39,6 +39,9 @@
 #include "render/host_shaders/ssr_trace_frag.h"
 #include "render/host_shaders/sun_shafts_frag.h"
 #include "render/host_shaders/quarter_fog_frag.h"
+#include "render/host_shaders/scene_fog_frag.h"
+#include "render/host_shaders/aa_blend_frag.h"
+#include "render/host_shaders/aa_edges_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/host_shaders/post_blur7_frag.h"
@@ -89,7 +92,8 @@ struct FullscreenPass {
     vk::UniquePipelineLayout layout;
     std::vector<vk::UniqueSampler> samplers;
     Blend blend_mode = Blend::Off;
-    std::unordered_map<vk::Format, vk::UniquePipeline> pipelines;
+    /// By the targets' formats: target 0's in the upper half, target 1's (or undefined) below.
+    std::unordered_map<u64, vk::UniquePipeline> pipelines;
 
     /// One sampler (filter) per input, clamped to the edge.
     void Create(vk::Device device, u32 push_size, std::initializer_list<vk::Filter> filters,
@@ -154,11 +158,37 @@ struct FullscreenPass {
         }));
     }
 
+    /// The game's stencil test and writes, for a pass drawn with its depth-stencil target bound
+    /// (the depth neither tested nor written).
+    struct Stencil {
+        vk::Format format;
+        vk::StencilOpState face;
+    };
+
+    /// `format1`: a second colour target's format, for passes that write two. `stencil`: the
+    /// stencil state, for passes that test or mark it as the game's draw does.
     vk::Pipeline Get(vk::Device device, vk::Format format, std::span<const u32> fragment_spv,
-                     const char* name, const vk::SpecializationInfo* specialization = nullptr) {
-        if (const auto it = pipelines.find(format); it != pipelines.end()) {
+                     const char* name, const vk::SpecializationInfo* specialization = nullptr,
+                     vk::Format format1 = vk::Format::eUndefined,
+                     const Stencil* stencil = nullptr) {
+        u64 key = u64{static_cast<u32>(format)} << 32 | static_cast<u32>(format1);
+        if (stencil) {
+            // Mixed in FNV-1a style: few enough states that a clash isn't a concern.
+            const auto mix = [&key](u32 v) { key = (key ^ v) * 0x100000001b3ULL; };
+            mix(static_cast<u32>(stencil->format));
+            mix(static_cast<u32>(stencil->face.failOp));
+            mix(static_cast<u32>(stencil->face.passOp));
+            mix(static_cast<u32>(stencil->face.depthFailOp));
+            mix(static_cast<u32>(stencil->face.compareOp));
+            mix(stencil->face.compareMask);
+            mix(stencil->face.writeMask);
+            mix(stencil->face.reference);
+        }
+        if (const auto it = pipelines.find(key); it != pipelines.end()) {
             return *it->second;
         }
+        const bool two_targets = format1 != vk::Format::eUndefined;
+        const std::array formats{format, format1};
         const vk::ShaderModule vs = CompileSPV(FS_TRI_VERT, device);
         const vk::ShaderModule fs = CompileSPV(fragment_spv, device);
         ASSERT(vs && fs);
@@ -172,14 +202,20 @@ struct FullscreenPass {
                                               .pSpecializationInfo = specialization},
         };
         const vk::PipelineRenderingCreateInfo rendering{
-            .colorAttachmentCount = depth_target ? 0u : 1u,
-            .pColorAttachmentFormats = depth_target ? nullptr : &format,
-            .depthAttachmentFormat = depth_target ? format : vk::Format::eUndefined,
+            .colorAttachmentCount = depth_target ? 0u : (two_targets ? 2u : 1u),
+            .pColorAttachmentFormats = depth_target ? nullptr : formats.data(),
+            .depthAttachmentFormat = depth_target ? format
+                                     : stencil   ? stencil->format
+                                                 : vk::Format::eUndefined,
+            .stencilAttachmentFormat = stencil ? stencil->format : vk::Format::eUndefined,
         };
         const vk::PipelineDepthStencilStateCreateInfo depth_state{
             .depthTestEnable = depth_target,
             .depthWriteEnable = depth_target,
             .depthCompareOp = vk::CompareOp::eAlways,
+            .stencilTestEnable = stencil != nullptr,
+            .front = stencil ? stencil->face : vk::StencilOpState{},
+            .back = stencil ? stencil->face : vk::StencilOpState{},
         };
         const vk::PipelineVertexInputStateCreateInfo vertex_input{};
         const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
@@ -216,9 +252,10 @@ struct FullscreenPass {
             .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
                               vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
         };
+        const std::array attachments{attachment, attachment};
         const vk::PipelineColorBlendStateCreateInfo blend{
-            .attachmentCount = depth_target ? 0u : 1u,
-            .pAttachments = &attachment,
+            .attachmentCount = depth_target ? 0u : (two_targets ? 2u : 1u),
+            .pAttachments = attachments.data(),
         };
         const std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
         const vk::PipelineDynamicStateCreateInfo dynamic{
@@ -242,15 +279,22 @@ struct FullscreenPass {
                 }));
         device.destroyShaderModule(vs);
         device.destroyShaderModule(fs);
-        LOG_INFO(Render_Vulkan, "Host pass pipeline {} for {}", name, vk::to_string(format));
-        return *pipelines.emplace(format, std::move(pipeline)).first->second;
+        LOG_INFO(Render_Vulkan, "Host pass pipeline {} for {}{}", name, vk::to_string(format),
+                 two_targets ? fmt::format(" and {}", vk::to_string(format1)) : std::string{});
+        return *pipelines.emplace(key, std::move(pipeline)).first->second;
     }
 
-    /// Draws it: `inputs` sampled at bindings 0.., into `dst`'s view as the game's target. All
-    /// are put in their layouts here; `dst` is marked written by the GPU.
+    /// Draws it: `inputs` sampled at bindings 0.., into `dst`'s view as the game's target (and
+    /// `dst1`'s as its target 1, for a pipeline made for two). All are put in their layouts
+    /// here; the targets are marked written by the GPU.
     void Draw(Host& host, std::span<const Input> inputs, Render::Image& dst,
               const Render::ImageViewInfo& dst_view_info, vk::Pipeline pipeline,
-              const void* push, u32 push_size) {
+              const void* push, u32 push_size, Render::Image* dst1 = nullptr,
+              const Render::ImageViewInfo* dst1_view_info = nullptr,
+              Render::Image* stencil = nullptr,
+              const Render::ImageViewInfo* stencil_view_info = nullptr) {
+        ASSERT(!dst1 || (dst1_view_info && !depth_target));
+        ASSERT(!stencil || (stencil_view_info && !depth_target));
         ASSERT(inputs.size() == samplers.size());
         host.scheduler.EndRendering();
         for (const Input& input : inputs) {
@@ -271,22 +315,48 @@ struct FullscreenPass {
                                  vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
                                      vk::AccessFlagBits2::eDepthStencilAttachmentRead);
         } else {
-            host.runtime.Transit(&dst, dst_layout,
-                                 vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                                 vk::AccessFlagBits2::eColorAttachmentWrite |
-                                     vk::AccessFlagBits2::eColorAttachmentRead);
+            if (stencil) {
+                host.runtime.Transit(stencil, vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                                     vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                         vk::PipelineStageFlagBits2::eLateFragmentTests,
+                                     vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+                                         vk::AccessFlagBits2::eDepthStencilAttachmentRead);
+            }
+            for (Render::Image* target : {&dst, dst1}) {
+                if (target) {
+                    host.runtime.Transit(target, dst_layout,
+                                         vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                         vk::AccessFlagBits2::eColorAttachmentWrite |
+                                             vk::AccessFlagBits2::eColorAttachmentRead);
+                }
+            }
         }
         host.runtime.FlushBarriers();
         const vk::ImageView dst_view = *dst.FindView(dst_view_info).image_view;
         const u32 width = dst.info.size.width;
         const u32 height = dst.info.size.height;
 
-        const vk::RenderingAttachmentInfo attachment{
+        std::array<vk::RenderingAttachmentInfo, 2> attachments{};
+        attachments[0] = {
             .imageView = dst_view,
             .imageLayout = dst_layout,
             .loadOp = vk::AttachmentLoadOp::eLoad,
             .storeOp = vk::AttachmentStoreOp::eStore,
         };
+        if (dst1) {
+            attachments[1] = attachments[0];
+            attachments[1].imageView = *dst1->FindView(*dst1_view_info).image_view;
+        }
+        const vk::RenderingAttachmentInfo& attachment = attachments[0];
+        vk::RenderingAttachmentInfo stencil_attachment{};
+        if (stencil) {
+            stencil_attachment = {
+                .imageView = *stencil->FindView(*stencil_view_info).image_view,
+                .imageLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                .loadOp = vk::AttachmentLoadOp::eLoad,
+                .storeOp = vk::AttachmentStoreOp::eStore,
+            };
+        }
         std::array<vk::DescriptorImageInfo, 8> image_infos{};
         std::array<vk::WriteDescriptorSet, 8> writes{};
         ASSERT(inputs.size() <= image_infos.size());
@@ -316,16 +386,23 @@ struct FullscreenPass {
         cmdbuf.beginRendering(vk::RenderingInfo{
             .renderArea = {.extent = {width, height}},
             .layerCount = 1,
-            .colorAttachmentCount = depth_target ? 0u : 1u,
-            .pColorAttachments = depth_target ? nullptr : &attachment,
-            .pDepthAttachment = depth_target ? &attachment : nullptr,
+            .colorAttachmentCount = depth_target ? 0u : (dst1 ? 2u : 1u),
+            .pColorAttachments = depth_target ? nullptr : attachments.data(),
+            .pDepthAttachment = depth_target ? &attachment
+                                : stencil    ? &stencil_attachment
+                                             : nullptr,
+            .pStencilAttachment = stencil ? &stencil_attachment : nullptr,
         });
         cmdbuf.draw(3, 1, 0, 0);
         cmdbuf.endRendering();
         // The game's draws bind their own state: nothing may be taken as still bound.
         host.scheduler.GetDynamicState().Invalidate();
-        dst.flags |= Render::ImageFlagBits::GpuModified;
-        dst.flags &= ~Render::ImageFlagBits::Dirty;
+        for (Render::Image* target : {&dst, dst1, stencil}) {
+            if (target) {
+                target->flags |= Render::ImageFlagBits::GpuModified;
+                target->flags &= ~Render::ImageFlagBits::Dirty;
+            }
+        }
     }
 };
 
@@ -1943,6 +2020,402 @@ bool RunQuarterFog(Host& host, const Draw& draw) {
     pass.Draw(host, std::array{in[0], in[1], Input{nullptr, copy_view}}, *dst, view,
               pass.Get(host.instance.GetDevice(), view.format, QUARTER_FOG_FRAG, "quarter_fog.frag"),
               &push, sizeof(push));
+    return true;
+}
+
+bool RunSceneFog(Host& host, const Draw& draw) {
+    struct Push {
+        float f[39];
+    };
+    static u32 refused = 0, logged = 0;
+    // Checked before the pass is made: its layout needs them.
+    if (host.instance.MaxPushConstantsSize() < sizeof(Push)) {
+        LeftToGame(refused, "scene_fog", "push constants {} bytes, {} needed",
+                   host.instance.MaxPushConstantsSize(), sizeof(Push));
+        return false;
+    }
+    // By the game's samplers: sampler 0 (depth, the target) and 1 (the shafts, the sky cube),
+    // each point or bilinear.
+    static std::array<FullscreenPass*, 4>& passes = *[&] {
+        auto* p = new std::array<FullscreenPass*, 4>{};
+        for (u32 i = 0; i < 4; ++i) {
+            const vk::Filter f0 = (i & 1) ? vk::Filter::eLinear : vk::Filter::eNearest;
+            const vk::Filter f1 = (i & 2) ? vk::Filter::eLinear : vk::Filter::eNearest;
+            (*p)[i] = new FullscreenPass;
+            (*p)[i]->Create(host.instance.GetDevice(), sizeof(Push), {f0, f1, f1, f0});
+        }
+        return p;
+    }();
+    // The ray's layout is that vertex shader's.
+    if (host.vs.pgm_hash != 0x36d2821f) {
+        LeftToGame(refused, "scene_fog", "vertex shader {:#x}", host.vs.pgm_hash);
+        return false;
+    }
+    Render::Image* dst = Target(host, draw, "scene_fog", refused);
+    std::array<Input, 3> in{};
+    if (!dst || !Inputs(host, dst, in, "scene_fog", refused)) {
+        return false;
+    }
+    vk::ImageView before_view{};
+    if (SampledImage(host, 3, before_view) != dst || dst->info.resources.levels != 1 ||
+        dst->info.resources.layers != 1 || dst->info.num_samples != 1 || dst->info.props.is_depth) {
+        LeftToGame(refused, "scene_fog", "input 3 not the target (one mip, one layer)");
+        return false;
+    }
+    // The sky cube as the shader takes it: a 2D array view of its 6 faces.
+    const auto& cube_desc = host.ps.images[2];
+    const Render::ImageViewInfo cube_view{cube_desc.GetSharp(host.ps), cube_desc};
+    const bool cube_array = cube_view.type == AmdGpu::ImageType::Color2DArray ||
+                            cube_view.type == AmdGpu::ImageType::Cube;
+    if (!in[0].IsDepth() || !SameSize(*in[0].image, *dst) || in[1].IsDepth() ||
+        in[2].IsDepth() || !cube_array || cube_view.range.extent.layers < 6) {
+        LeftToGame(refused, "scene_fog",
+                   "inputs: depth {} {}x{}, shafts {}, sky {} view {} of {} layers",
+                   in[0].IsDepth(), in[0].image->info.size.width, in[0].image->info.size.height,
+                   vk::to_string(in[1].image->info.pixel_format),
+                   vk::to_string(in[2].image->info.pixel_format), u32(cube_view.type),
+                   cube_view.range.extent.layers);
+        return false;
+    }
+    // The shafts' occlusion (P457) is an R8 image at an eighth of the target's size. In play
+    // (11-17) the image found at its address was 1x1: sampled as if it were the shafts, it let
+    // the light toward the sun through everywhere, near surfaces included, and the scene came
+    // out washed in the sky's colour (blue at night). Any other shape is left to the game.
+    const auto& shafts_info = in[1].image->info;
+    const auto eighth = [](u32 target, u32 shafts) {
+        return shafts * 8 + 8 > target && shafts * 8 < target + 8;
+    };
+    // The game's own P468 binds that same 1x1 RGBA8 texture in those frames (Ctrl+F12 trace,
+    // 11-17), so the inputs match; why the pass reads it otherwise is still open.
+    if (shafts_info.pixel_format != vk::Format::eR8Unorm ||
+        !eighth(dst->info.size.width, shafts_info.size.width) ||
+        !eighth(dst->info.size.height, shafts_info.size.height)) {
+        const auto shafts_sharp = host.ps.images[1].GetSharp(host.ps);
+        // A 1x1 RGBA8 texture shows up there in some frames (11-17), where the game's own draw
+        // (Ctrl+F12 trace, P468) is to be compared with what the pass resolved: each input as
+        // found, and the shafts image's state (written by the GPU, a target, to be rebound).
+        static u32 described = 0;
+        if (described < 4 && shafts_info.size.width == 1 && shafts_info.size.height == 1) {
+            ++described;
+            std::string inputs;
+            for (u32 i = 0; i < 3; ++i) {
+                const auto& info = in[i].image->info;
+                inputs += fmt::format("{}{} {:#x} {}x{} {}", i ? "; " : "", i, info.guest_address,
+                                      info.size.width, info.size.height,
+                                      vk::to_string(info.pixel_format));
+            }
+            const Render::Image& shafts_image = *in[1].image;
+            LOG_INFO(Render_Vulkan,
+                     "Host pass scene_fog: 1x1 shafts: inputs {}; 3 the target {:#x}; shafts "
+                     "GPU-written {}, dirty {}, render target {}, to rebind {}",
+                     inputs, dst->info.guest_address,
+                     True(shafts_image.flags & Render::ImageFlagBits::GpuModified),
+                     True(shafts_image.flags & Render::ImageFlagBits::Dirty),
+                     u32{shafts_image.usage.render_target}, u32{shafts_image.binding.needs_rebind});
+        }
+        LeftToGame(refused, "scene_fog", "shafts {}x{} {} at {:#x} (T# {}x{}), target {}x{}",
+                   shafts_info.size.width, shafts_info.size.height,
+                   vk::to_string(shafts_info.pixel_format), shafts_sharp.Address(),
+                   u32(shafts_sharp.width) + 1, u32(shafts_sharp.height) + 1, dst->info.size.width,
+                   dst->info.size.height);
+        return false;
+    }
+    if (host.ps.samplers.size() != 2) {
+        LeftToGame(refused, "scene_fog", "{} samplers", host.ps.samplers.size());
+        return false;
+    }
+    const AmdGpu::Sampler s0 = host.ps.samplers[0].GetSharp(host.ps);
+    const AmdGpu::Sampler s1 = host.ps.samplers[1].GetSharp(host.ps);
+    const auto clamped = [](const AmdGpu::Sampler& ss) {
+        return ss.clamp_x == AmdGpu::ClampMode::ClampLastTexel &&
+               ss.clamp_y == AmdGpu::ClampMode::ClampLastTexel;
+    };
+    const auto linear = [](const AmdGpu::Sampler& ss) {
+        return ss.xy_min_filter != AmdGpu::Filter::Point ||
+               ss.xy_mag_filter != AmdGpu::Filter::Point;
+    };
+    if (!clamped(s0) || !clamped(s1)) {
+        LeftToGame(refused, "scene_fog", "samplers not clamped to the edge");
+        return false;
+    }
+    const s32 ray_buffer = RayBuffer(host);
+    std::array<float, 25> c0{};
+    std::array<float, 2> c1{};
+    std::array<float, 11> ray{};
+    if (ray_buffer < 0 || !ReadConstants(host.ps, 0, 0, c0) || !ReadConstants(host.ps, 1, 0, c1) ||
+        !ReadConstants(host.vs, static_cast<u32>(ray_buffer), 32, ray)) {
+        LeftToGame(refused, "scene_fog", "constants not read (ray buffer {})", ray_buffer);
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    std::memcpy(&push.f[3], c0.data(), sizeof(c0));
+    std::memcpy(&push.f[28], c1.data(), sizeof(c1));
+    for (u32 i = 0; i < 9; ++i) {
+        push.f[30 + i] = ray[(i / 3) * 4 + i % 3];
+    }
+    const auto& before_desc = host.ps.images[3];
+    const Render::ImageViewInfo before_info{before_desc.GetSharp(host.ps), before_desc};
+    if (before_info.format != dst->info.pixel_format) {
+        LeftToGame(refused, "scene_fog", "target read as {}", vk::to_string(before_info.format));
+        return false;
+    }
+    const AmdGpu::CompMapping before_mapping = before_info.mapping;
+    const vk::ImageView copy_view = CopyTarget(host, *dst, before_mapping);
+    const u32 variant = (linear(s0) ? 1u : 0u) | (linear(s1) ? 2u : 0u);
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "scene_fog", draw, *dst, map,
+            fmt::format(", shafts {}x{}, sky {}x{}, samplers {} {}, target read as {}{}{}{}, "
+                        "ray buffer {}",
+                        in[1].image->info.size.width, in[1].image->info.size.height,
+                        in[2].image->info.size.width, in[2].image->info.size.height,
+                        linear(s0) ? "bilinear" : "point", linear(s1) ? "bilinear" : "point",
+                        u32(before_mapping.r), u32(before_mapping.g), u32(before_mapping.b),
+                        u32(before_mapping.a), ray_buffer));
+    FullscreenPass& pass = *passes[variant];
+    pass.Draw(host, std::array{in[0], in[1], in[2], Input{nullptr, copy_view}}, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, SCENE_FOG_FRAG, "scene_fog.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+bool RunAaBlend(Host& host, const Draw& draw) {
+    struct Push {
+        float f[6];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push),
+                  {vk::Filter::eLinear, vk::Filter::eNearest, vk::Filter::eLinear,
+                   vk::Filter::eNearest, vk::Filter::eLinear});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    Render::Image* dst = Target(host, draw, "aa_blend", refused);
+    std::array<Input, 3> in{};
+    if (!dst || !Inputs(host, dst, in, "aa_blend", refused)) {
+        return false;
+    }
+    // Target 1 takes the blended motion's length (R16F, the size of target 0).
+    Render::Image* dst1 = host.color_target(host, 1);
+    if (!dst1 || dst1 == dst || !SameSize(*dst1, *dst) ||
+        dst1->info.pixel_format != vk::Format::eR16Sfloat || host.regs.color_buffers[2]) {
+        LeftToGame(refused, "aa_blend", "target 1 {}",
+                   dst1 ? fmt::format("{}x{} {}", dst1->info.size.width, dst1->info.size.height,
+                                      vk::to_string(dst1->info.pixel_format))
+                        : std::string{"not found"});
+        return false;
+    }
+    // The weights (P514), the motion vectors and the colour, all the target's size.
+    const bool shapes = SameSize(*in[0].image, *dst) && SameSize(*in[1].image, *dst) &&
+                        SameSize(*in[2].image, *dst) && !in[0].IsDepth() && !in[1].IsDepth() &&
+                        !in[2].IsDepth() &&
+                        in[1].image->info.pixel_format == vk::Format::eR16G16Sfloat;
+    if (!shapes) {
+        LeftToGame(refused, "aa_blend", "inputs {}x{} {}, {}x{} {}, {}x{} {}",
+                   in[0].image->info.size.width, in[0].image->info.size.height,
+                   vk::to_string(in[0].image->info.pixel_format), in[1].image->info.size.width,
+                   in[1].image->info.size.height, vk::to_string(in[1].image->info.pixel_format),
+                   in[2].image->info.size.width, in[2].image->info.size.height,
+                   vk::to_string(in[2].image->info.pixel_format));
+        return false;
+    }
+    // The game's samplers: 0 bilinear, 1 point, 2 bilinear, all clamped to the edge.
+    if (host.ps.samplers.size() != 3) {
+        LeftToGame(refused, "aa_blend", "{} samplers", host.ps.samplers.size());
+        return false;
+    }
+    for (u32 i = 0; i < 3; ++i) {
+        const AmdGpu::Sampler s = host.ps.samplers[i].GetSharp(host.ps);
+        const bool linear =
+            s.xy_min_filter != AmdGpu::Filter::Point || s.xy_mag_filter != AmdGpu::Filter::Point;
+        const bool clamped = s.clamp_x == AmdGpu::ClampMode::ClampLastTexel &&
+                             s.clamp_y == AmdGpu::ClampMode::ClampLastTexel;
+        if (!clamped || linear != (i != 1)) {
+            LeftToGame(refused, "aa_blend", "sampler {} {}, {}", i,
+                       linear ? "bilinear" : "point", clamped ? "clamped" : "not clamped");
+            return false;
+        }
+    }
+    std::array<float, 2> step{};
+    if (!ReadConstants(host.ps, 0, 16, step)) {
+        LeftToGame(refused, "aa_blend", "constants not read");
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    const AmdGpu::CompMapping swizzle1 = draw.regs.color_buffers[1].Swizzle();
+    u32 map1 = 0;
+    for (u32 i = 0; i < 4; ++i) {
+        map1 |= swizzle1.Map(i) << (i * 8);
+    }
+    std::memcpy(&push.f[3], &map1, 4);
+    push.f[4] = step[0];
+    push.f[5] = step[1];
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    const Render::ImageViewInfo view1{draw.regs.color_buffers[1]};
+    if (logged < 2) {
+        // Each input's channel select and view, and the targets' formats and swizzles.
+        std::string inputs;
+        for (u32 i = 0; i < 3; ++i) {
+            const auto sharp = host.ps.images[i].GetSharp(host.ps);
+            const Render::ImageViewInfo info{sharp, host.ps.images[i]};
+            const AmdGpu::CompMapping sel = sharp.DstSelect();
+            inputs += fmt::format("{}{}: dst_sel {}{}{}{} view {}{}{}{} {} image {}", i ? "; " : "",
+                                  i, u32(sel.r), u32(sel.g), u32(sel.b), u32(sel.a),
+                                  u32(info.mapping.r), u32(info.mapping.g), u32(info.mapping.b),
+                                  u32(info.mapping.a), vk::to_string(info.format),
+                                  vk::to_string(in[i].image->info.pixel_format));
+        }
+        for (u32 cb = 0; cb < 2; ++cb) {
+            const auto& c = draw.regs.color_buffers[cb];
+            const AmdGpu::CompMapping sw = c.Swizzle();
+            inputs += fmt::format("; target {}: data {} number {} conversion {} swizzle {}{}{}{}",
+                                  cb, u32(c.GetDataFmt()), u32(c.GetNumberFmt()),
+                                  u32(c.GetNumberConversion()), u32(sw.r), u32(sw.g), u32(sw.b),
+                                  u32(sw.a));
+        }
+        LOG_INFO(Render_Vulkan, "Host pass aa_blend: {}", inputs);
+    }
+    LogOnce(logged, "aa_blend", draw, *dst, map,
+            fmt::format(", target 1 {} export map {:#010x}, step {} {}",
+                        vk::to_string(dst1->info.pixel_format), map1, step[0], step[1]));
+    pass.Draw(host, std::array{in[0], in[1], in[1], in[2], in[2]}, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, AA_BLEND_FRAG, "aa_blend.frag",
+                       nullptr, view1.format),
+              &push, sizeof(push), dst1, &view1);
+    return true;
+}
+
+bool RunAaEdges(Host& host, const Draw& draw) {
+    struct Push {
+        float f[5];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eNearest});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    const auto& regs = draw.regs;
+    // The game's draw marks the edge pixels in the stencil for the weights' draw to test; the
+    // native pass marks them the same way. Only the plain case: one state for both faces, no
+    // depth test, no stencil clear, and one reference for the test and the replace.
+    std::optional<FullscreenPass::Stencil> stencil;
+    Render::Image* stencil_image = nullptr;
+    std::optional<Render::ImageViewInfo> stencil_view;
+    if (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid()) {
+        const auto& ref = regs.stencil_ref_front;
+        const auto& sc = regs.stencil_control;
+        const auto uses = [&](AmdGpu::StencilFunc op) {
+            return sc.stencil_fail_front == op || sc.stencil_zpass_front == op ||
+                   sc.stencil_zfail_front == op;
+        };
+        const bool op_val = uses(AmdGpu::StencilFunc::ReplaceOp);
+        const bool test_val = uses(AmdGpu::StencilFunc::ReplaceTest) ||
+                              regs.depth_control.stencil_ref_func != AmdGpu::CompareFunc::Always;
+        const bool plain =
+            !regs.depth_control.backface_enable && !regs.depth_control.depth_enable &&
+            !regs.depth_render_control.stencil_clear_enable && !regs.depth_view.stencil_read_only &&
+            !(op_val && test_val && ref.stencil_op_val != ref.stencil_test_val);
+        if (!plain) {
+            LeftToGame(refused, "aa_edges",
+                       "stencil: func {} test {:#x} mask {:#x} write {:#x} op {:#x}, ops {}/{}/{}, "
+                       "back {}, depth {}, clear {}",
+                       u32(regs.depth_control.stencil_ref_func), ref.stencil_test_val,
+                       ref.stencil_mask, ref.stencil_write_mask, ref.stencil_op_val,
+                       u32(sc.stencil_fail_front), u32(sc.stencil_zpass_front),
+                       u32(sc.stencil_zfail_front), u32{regs.depth_control.backface_enable},
+                       u32{regs.depth_control.depth_enable},
+                       u32{regs.depth_render_control.stencil_clear_enable});
+            return false;
+        }
+        const auto htile = regs.depth_htile_data_base.GetAddress();
+        Render::TextureCache::ImageDesc desc{regs.depth_buffer, regs.depth_view,
+                                             regs.depth_control, htile, host.db_extent};
+        const Render::ImageId id = host.texture_cache.FindImage(desc);
+        if (!id) {
+            LeftToGame(refused, "aa_edges", "depth-stencil target not found");
+            return false;
+        }
+        stencil_image = &host.texture_cache.GetImage(id);
+        stencil_view.emplace(regs.depth_buffer, regs.depth_view, regs.depth_control);
+        stencil = FullscreenPass::Stencil{
+            .format = stencil_image->info.pixel_format,
+            .face =
+                {
+                    .failOp = LiverpoolToVK::StencilOp(sc.stencil_fail_front),
+                    .passOp = LiverpoolToVK::StencilOp(sc.stencil_zpass_front),
+                    .depthFailOp = LiverpoolToVK::StencilOp(sc.stencil_zfail_front),
+                    .compareOp = LiverpoolToVK::CompareOp(regs.depth_control.stencil_ref_func),
+                    .compareMask = ref.stencil_mask,
+                    .writeMask = ref.stencil_write_mask,
+                    .reference = op_val ? ref.stencil_op_val : ref.stencil_test_val,
+                },
+        };
+    }
+    Render::Image* dst = Target(host, draw, "aa_edges", refused);
+    std::array<Input, 1> in{};
+    if (!dst || !Inputs(host, dst, in, "aa_edges", refused)) {
+        return false;
+    }
+    if (!SameSize(*in[0].image, *dst) || in[0].IsDepth() || regs.color_buffers[1]) {
+        LeftToGame(refused, "aa_edges", "picture {}x{} {}, target {}x{}{}",
+                   in[0].image->info.size.width, in[0].image->info.size.height,
+                   vk::to_string(in[0].image->info.pixel_format), dst->info.size.width,
+                   dst->info.size.height, regs.color_buffers[1] ? ", a second target" : "");
+        return false;
+    }
+    if (host.ps.samplers.size() != 1) {
+        LeftToGame(refused, "aa_edges", "{} samplers", host.ps.samplers.size());
+        return false;
+    }
+    const AmdGpu::Sampler s = host.ps.samplers[0].GetSharp(host.ps);
+    if (s.xy_min_filter != AmdGpu::Filter::Point || s.xy_mag_filter != AmdGpu::Filter::Point ||
+        s.clamp_x != AmdGpu::ClampMode::ClampLastTexel ||
+        s.clamp_y != AmdGpu::ClampMode::ClampLastTexel) {
+        LeftToGame(refused, "aa_edges", "sampler not point and clamped");
+        return false;
+    }
+    // The texel step: the vertex shader's second buffer, dwords 16 and 17.
+    std::array<float, 2> step{};
+    if (host.vs.pgm_hash != 0xb9758f18 || !ReadConstants(host.vs, 1, 16, step)) {
+        LeftToGame(refused, "aa_edges", "vertex shader {:#x} or its step not read",
+                   host.vs.pgm_hash);
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    push.f[3] = step[0];
+    push.f[4] = step[1];
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "aa_edges", draw, *dst, map,
+            fmt::format(", step {} {}{}", step[0], step[1],
+                        stencil ? fmt::format(", stencil {} compare {} ops {}/{}/{} ref {:#x} "
+                                              "mask {:#x} write {:#x}",
+                                              vk::to_string(stencil->format),
+                                              vk::to_string(stencil->face.compareOp),
+                                              vk::to_string(stencil->face.failOp),
+                                              vk::to_string(stencil->face.passOp),
+                                              vk::to_string(stencil->face.depthFailOp),
+                                              stencil->face.reference,
+                                              stencil->face.compareMask,
+                                              stencil->face.writeMask)
+                                : std::string{}));
+    pass.Draw(host, in, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, AA_EDGES_FRAG, "aa_edges.frag",
+                       nullptr, vk::Format::eUndefined, stencil ? &*stencil : nullptr),
+              &push, sizeof(push), nullptr, nullptr, stencil_image,
+              stencil_view ? &*stencil_view : nullptr);
     return true;
 }
 

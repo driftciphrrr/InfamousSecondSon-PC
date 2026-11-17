@@ -51,6 +51,23 @@ So the order is:
 4. **Native shaders for the heavy GPU passes**, for GPUs where the host GPU is the limit. Rank
    them by per-hash GPU timing (`INFAMOUS_GPU_PROFILE`).
 
+## Why draws don't batch (RTX 5060, 11-17)
+
+At 90 fps and 8500 draws a frame, the draw recorder spends ~1.2-1.5 us on each of ~8000 repeat
+draws, about half of it rebinding resources. Multi-draw merged none of them:
+
+- Of 8151 repeat draws a frame, only 63 recorded no descriptors or push constants. Every other
+  draw brings its own constant buffers (the game's per-object user data), so no two in a row
+  differ only in their index range.
+- The commands that ended the GPU command thread's runs were descriptor-set writes and binds
+  (~58%) and push constants (~18%) before the draw, and vertex-buffer binds after one. Recording
+  the index bind later would let at most those 63 merge, so it wasn't kept.
+
+Batching therefore needs per-draw data the GPU can look up by draw index: the objects' constants
+in one buffer, read through the draw's index instead of bound per draw. That is the scene
+ownership step (3), and it can't be had by reordering the emulator's commands. Within the
+current path, the lever is the per-draw rebind cost.
+
 ## Measuring
 
 - The periodic `Perf:` lines in the log: fps, how busy the GPU thread is and on what, and whether

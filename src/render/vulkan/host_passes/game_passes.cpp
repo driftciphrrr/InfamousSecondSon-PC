@@ -46,6 +46,7 @@
 #include "render/host_shaders/final_copy_frag.h"
 #include "render/host_shaders/camera_motion_frag.h"
 #include "render/host_shaders/half_far_frag.h"
+#include "render/host_shaders/fill_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/host_shaders/post_blur7_frag.h"
@@ -384,8 +385,10 @@ struct FullscreenPass {
                                            .minDepth = 0.0f,
                                            .maxDepth = 1.0f});
         cmdbuf.setScissor(0, vk::Rect2D{.extent = {width, height}});
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *layout, 0,
-                                    std::span{writes.data(), inputs.size()});
+        if (!inputs.empty()) {
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *layout, 0,
+                                        std::span{writes.data(), inputs.size()});
+        }
         cmdbuf.pushConstants(*layout, vk::ShaderStageFlagBits::eFragment, 0, push_size, push);
         cmdbuf.beginRendering(vk::RenderingInfo{
             .renderArea = {.extent = {width, height}},
@@ -2663,6 +2666,61 @@ bool RunHalfFar(Host& host, const Draw& draw) {
     pass.Draw(host, in, *dst, view,
               pass.Get(host.instance.GetDevice(), view.format, HALF_FAR_FRAG, "half_far.frag"),
               &push, sizeof(push));
+    return true;
+}
+
+bool RunFill(Host& host, const Draw& draw) {
+    struct Push {
+        float f[5];
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push), {});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    const auto& regs = draw.regs;
+    // Colour only, every pixel and channel: fills that test or write the depth or stencil (a
+    // fill of the sky's pixels only turned the lit scene dark, 11-17), blend or mask channels
+    // are the game's.
+    const bool depth_used = regs.depth_buffer.DepthValid() &&
+                            (regs.depth_control.depth_enable ||
+                             regs.depth_control.depth_write_enable);
+    const bool stencil_used =
+        regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid();
+    if (draw.rt0 == 0 || regs.color_buffers[1] || depth_used || stencil_used ||
+        regs.blend_control[0].enable || regs.color_target_mask.GetMask(0) != 0xf) {
+        LeftToGame(refused, "fill", "not a colour-only fill");
+        return false;
+    }
+    Render::Image* dst = host.color_target(host, 0);
+    if (!dst || dst->info.size.width != draw.rt0_width ||
+        dst->info.size.height != draw.rt0_height) {
+        LeftToGame(refused, "fill", "target not found or not the draw's size");
+        return false;
+    }
+    // The full-screen triangle's positions, at the start of one of the vertex shader's buffers.
+    static constexpr std::array<float, 12> Triangle{3, -1, 0, 1, -1, 3, 0, 1, -1, -1, 0, 1};
+    bool covers = false;
+    for (u32 index = 0; index < host.vs.buffers.size() && !covers; ++index) {
+        std::array<float, 12> table{};
+        covers = ReadConstants(host.vs, index, 0, table) && table == Triangle;
+    }
+    std::array<float, 4> colour{};
+    if (!covers || !ReadConstants(host.ps, 0, 32, colour)) {
+        LeftToGame(refused, "fill", "not the full-screen triangle, or colour not read");
+        return false;
+    }
+    Push push{};
+    std::memcpy(&push.f[0], colour.data(), sizeof(colour));
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[4], &map, 4);
+    const Render::ImageViewInfo view{regs.color_buffers[0]};
+    LogOnce(logged, "fill", draw, *dst, map,
+            fmt::format(", colour {} {} {} {}", colour[0], colour[1], colour[2], colour[3]));
+    pass.Draw(host, std::span<const Input>{}, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, FILL_FRAG, "fill.frag"), &push,
+              sizeof(push));
     return true;
 }
 

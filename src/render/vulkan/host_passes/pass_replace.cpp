@@ -98,6 +98,8 @@ constexpr std::array Known{
     Replacement{.name = "camera_motion", .ps_hash = 0x2bb2320e, .run = RunCameraMotion},
     // The half-size scene weighted by distance, for the depth of field (P480).
     Replacement{.name = "half_far", .ps_hash = 0x3bc5b0b1, .run = RunHalfFar},
+    // Full-screen fills with one colour (the depth and stencil ones stay the game's).
+    Replacement{.name = "fill", .ps_hash = 0xfa2ea78e, .run = RunFill},
 };
 
 struct Registry {

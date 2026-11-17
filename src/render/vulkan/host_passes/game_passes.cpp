@@ -38,6 +38,7 @@
 #include "render/host_shaders/ssr_blur_frag.h"
 #include "render/host_shaders/ssr_trace_frag.h"
 #include "render/host_shaders/sun_shafts_frag.h"
+#include "render/host_shaders/quarter_fog_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/host_shaders/post_blur7_frag.h"
@@ -55,13 +56,14 @@ namespace Render::Vk::PassReplace {
 
 namespace {
 
-/// An image a full-screen pass samples, as the game's draw binds it.
+/// An image a full-screen pass samples, as the game's draw binds it. A null image: one of the
+/// pass's own, already in eShaderReadOnlyOptimal.
 struct Input {
     Render::Image* image;
     vk::ImageView view;
 
     bool IsDepth() const {
-        return static_cast<bool>(image->info.props.is_depth);
+        return image && static_cast<bool>(image->info.props.is_depth);
     }
     vk::ImageLayout Layout() const {
         return IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
@@ -252,6 +254,9 @@ struct FullscreenPass {
         ASSERT(inputs.size() == samplers.size());
         host.scheduler.EndRendering();
         for (const Input& input : inputs) {
+            if (!input.image) {
+                continue;
+            }
             host.runtime.Transit(input.image, input.Layout(),
                                  vk::PipelineStageFlagBits2::eFragmentShader,
                                  vk::AccessFlagBits2::eShaderRead);
@@ -1704,6 +1709,220 @@ bool RunSunShafts(Host& host, const Draw& draw) {
     FullscreenPass& pass = *passes[bilinear ? 1 : 0];
     pass.Draw(host, in, *dst, view,
               pass.Get(host.instance.GetDevice(), view.format, SUN_SHAFTS_FRAG, "sun_shafts.frag"),
+              &push, sizeof(push));
+    return true;
+}
+
+
+namespace {
+
+/// A host copy of a pass's target as it was before the pass, for a pass that reads its own
+/// target: one per size, format and view swizzle, kept for the run (frames in flight read it).
+struct TargetCopy {
+    u32 width, height;
+    vk::Format format;
+    AmdGpu::CompMapping mapping;
+    Render::UniqueImage image;
+    vk::UniqueImageView view;
+};
+
+/// Copies `dst` into its host copy, left in eShaderReadOnlyOptimal for the fragment shader.
+vk::ImageView CopyTarget(Host& host, Render::Image& dst, AmdGpu::CompMapping mapping) {
+    static std::vector<std::unique_ptr<TargetCopy>>& copies =
+        *new std::vector<std::unique_ptr<TargetCopy>>;
+    const u32 width = dst.info.size.width;
+    const u32 height = dst.info.size.height;
+    const vk::Format format = dst.info.pixel_format;
+    TargetCopy* copy = nullptr;
+    for (const auto& c : copies) {
+        if (c->width == width && c->height == height && c->format == format &&
+            c->mapping == mapping) {
+            copy = c.get();
+        }
+    }
+    const vk::Device device = host.instance.GetDevice();
+    if (!copy) {
+        auto c = std::make_unique<TargetCopy>(TargetCopy{
+            width, height, format, mapping,
+            Render::UniqueImage{device, host.instance.GetAllocator()}, {}});
+        c->image.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = format,
+            .extent = {width, height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        c->view = Check<"create host pass target copy view">(device.createImageViewUnique({
+            .image = c->image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = format,
+            .components = Render::Vk::LiverpoolToVK::ComponentMapping(mapping),
+            .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                                 .levelCount = 1,
+                                 .layerCount = 1},
+        }));
+        copy = copies.emplace_back(std::move(c)).get();
+    }
+    host.scheduler.EndRendering();
+    host.runtime.Transit(&dst, vk::ImageLayout::eTransferSrcOptimal,
+                         vk::PipelineStageFlagBits2::eTransfer,
+                         vk::AccessFlagBits2::eTransferRead);
+    host.runtime.FlushBarriers();
+    const auto cmdbuf = host.scheduler.CommandBuffer();
+    const vk::ImageSubresourceRange range{
+        .aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 1, .layerCount = 1};
+    // After the last frame's reads of it; its contents are replaced whole.
+    const vk::ImageMemoryBarrier2 to_write{
+        .srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .image = copy->image,
+        .subresourceRange = range,
+    };
+    cmdbuf.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1,
+                                               .pImageMemoryBarriers = &to_write});
+    const vk::ImageSubresourceLayers layers{
+        .aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1};
+    cmdbuf.copyImage(dst.GetImage(), vk::ImageLayout::eTransferSrcOptimal, copy->image,
+                     vk::ImageLayout::eTransferDstOptimal,
+                     vk::ImageCopy{.srcSubresource = layers,
+                                   .dstSubresource = layers,
+                                   .extent = {width, height, 1}});
+    const vk::ImageMemoryBarrier2 to_read{
+        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+        .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+        .image = copy->image,
+        .subresourceRange = range,
+    };
+    cmdbuf.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1,
+                                               .pImageMemoryBarriers = &to_read});
+    return *copy->view;
+}
+
+/// The game's vertex shader buffer holding the view ray from the clip position (dwords 32-42),
+/// the one buffer of 44 dwords or more; -1: none, or more than one.
+s32 RayBuffer(const Host& host) {
+    s32 found = -1;
+    for (u32 i = 0; i < host.vs.buffers.size(); ++i) {
+        const auto vsharp = host.vs.buffers[i].GetSharp(host.vs);
+        if (vsharp.base_address != 0 && vsharp.GetSize() >= 44 * 4) {
+            if (found >= 0) {
+                return -1;
+            }
+            found = static_cast<s32>(i);
+        }
+    }
+    return found;
+}
+
+} // Anonymous namespace
+
+bool RunQuarterFog(Host& host, const Draw& draw) {
+    struct Push {
+        float f[34];
+    };
+    static u32 refused = 0, logged = 0;
+    // Checked before the pass is made: its layout needs them.
+    if (host.instance.MaxPushConstantsSize() < sizeof(Push)) {
+        LeftToGame(refused, "quarter_fog", "push constants {} bytes, {} needed",
+                   host.instance.MaxPushConstantsSize(), sizeof(Push));
+        return false;
+    }
+    // By the game's samplers: sampler 0 (depth, the target) and 1 (the sky cube), each point or
+    // bilinear.
+    static std::array<FullscreenPass*, 4>& passes = *[&] {
+        auto* p = new std::array<FullscreenPass*, 4>{};
+        for (u32 i = 0; i < 4; ++i) {
+            const vk::Filter f0 = (i & 1) ? vk::Filter::eLinear : vk::Filter::eNearest;
+            const vk::Filter f1 = (i & 2) ? vk::Filter::eLinear : vk::Filter::eNearest;
+            (*p)[i] = new FullscreenPass;
+            (*p)[i]->Create(host.instance.GetDevice(), sizeof(Push), {f0, f1, f0});
+        }
+        return p;
+    }();
+    Render::Image* dst = Target(host, draw, "quarter_fog", refused);
+    std::array<Input, 2> in{};
+    if (!dst || !Inputs(host, dst, in, "quarter_fog", refused)) {
+        return false;
+    }
+    vk::ImageView before_view{};
+    if (SampledImage(host, 2, before_view) != dst || dst->info.resources.levels != 1 ||
+        dst->info.resources.layers != 1 || dst->info.num_samples != 1 || dst->info.props.is_depth) {
+        LeftToGame(refused, "quarter_fog", "input 2 not the target (one mip, one layer)");
+        return false;
+    }
+    const auto& cube_desc = host.ps.images[1];
+    if (!in[0].IsDepth() || !SameSize(*in[0].image, *dst) || in[1].IsDepth() ||
+        !cube_desc.is_array || in[1].image->info.resources.layers != 6 ||
+        Render::ImageViewInfo{cube_desc.GetSharp(host.ps), cube_desc}.type !=
+            AmdGpu::ImageType::Color2DArray) {
+        LeftToGame(refused, "quarter_fog", "inputs not depth at the target's size, 6-layer array");
+        return false;
+    }
+    if (host.ps.samplers.size() != 2) {
+        LeftToGame(refused, "quarter_fog", "{} samplers", host.ps.samplers.size());
+        return false;
+    }
+    const AmdGpu::Sampler s0 = host.ps.samplers[0].GetSharp(host.ps);
+    const AmdGpu::Sampler s1 = host.ps.samplers[1].GetSharp(host.ps);
+    const auto clamped = [](const AmdGpu::Sampler& ss) {
+        return ss.clamp_x == AmdGpu::ClampMode::ClampLastTexel &&
+               ss.clamp_y == AmdGpu::ClampMode::ClampLastTexel;
+    };
+    const auto linear = [](const AmdGpu::Sampler& ss) {
+        return ss.xy_min_filter != AmdGpu::Filter::Point ||
+               ss.xy_mag_filter != AmdGpu::Filter::Point;
+    };
+    if (!clamped(s0) || !clamped(s1)) {
+        LeftToGame(refused, "quarter_fog", "samplers not clamped to the edge");
+        return false;
+    }
+    const s32 ray_buffer = RayBuffer(host);
+    std::array<float, 20> c0{};
+    std::array<float, 8> c1{};
+    std::array<float, 11> ray{};
+    if (ray_buffer < 0 || !ReadConstants(host.ps, 0, 0, c0) || !ReadConstants(host.ps, 1, 0, c1) ||
+        !ReadConstants(host.vs, static_cast<u32>(ray_buffer), 32, ray)) {
+        LeftToGame(refused, "quarter_fog", "constants not read (ray buffer {})", ray_buffer);
+        return false;
+    }
+    Push push{};
+    push.f[0] = 1.0f / draw.rt0_width;
+    push.f[1] = 1.0f / draw.rt0_height;
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[2], &map, 4);
+    std::memcpy(&push.f[3], c0.data(), 13 * 4);
+    std::memcpy(&push.f[16], &c0[17], 3 * 4);
+    for (const u32 i : {0u, 1u, 4u, 5u, 6u, 7u}) {
+        push.f[19 + (i < 4 ? i : i - 2)] = c1[i];
+    }
+    for (u32 i = 0; i < 9; ++i) {
+        push.f[25 + i] = ray[(i / 3) * 4 + i % 3];
+    }
+    const auto& before_desc = host.ps.images[2];
+    const AmdGpu::CompMapping before_mapping =
+        Render::ImageViewInfo{before_desc.GetSharp(host.ps), before_desc}.mapping;
+    const vk::ImageView copy_view = CopyTarget(host, *dst, before_mapping);
+    const u32 variant = (linear(s0) ? 1u : 0u) | (linear(s1) ? 2u : 0u);
+    const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "quarter_fog", draw, *dst, map,
+            fmt::format(", sky {}x{}, samplers {} {}, target read as {}{}{}{}, ray buffer {}",
+                        in[1].image->info.size.width, in[1].image->info.size.height,
+                        linear(s0) ? "bilinear" : "point", linear(s1) ? "bilinear" : "point",
+                        u32(before_mapping.r), u32(before_mapping.g), u32(before_mapping.b),
+                        u32(before_mapping.a), ray_buffer));
+    FullscreenPass& pass = *passes[variant];
+    pass.Draw(host, std::array{in[0], in[1], Input{nullptr, copy_view}}, *dst, view,
+              pass.Get(host.instance.GetDevice(), view.format, QUARTER_FOG_FRAG, "quarter_fog.frag"),
               &push, sizeof(push));
     return true;
 }

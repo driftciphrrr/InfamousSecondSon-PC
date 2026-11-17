@@ -77,6 +77,9 @@ constexpr std::array Known{
     // The sun shafts' occlusion, marched through the depth toward the sun (P454).
     // docs/native/sun_shafts.md.
     Replacement{.name = "sun_shafts", .ps_hash = 0x4aa7c29f, .run = RunSunShafts},
+    // The fog over the quarter-size transparents, toward the sky cube (P462).
+    // docs/native/fog.md.
+    Replacement{.name = "quarter_fog", .ps_hash = 0x2b2522ff, .run = RunQuarterFog},
 };
 
 struct Registry {

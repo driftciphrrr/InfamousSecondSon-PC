@@ -25,6 +25,7 @@
 #include "core/libraries/sysmodule/sysmodule_internal.h"
 #include "core/linker.h"
 #include "core/cutscene_skip.h"
+#include "core/native_shadows.h"
 #include "core/memory.h"
 #include "core/game_ui.h"
 #include "core/game_waits.h"
@@ -200,6 +201,8 @@ void Linker::Execute(const std::vector<std::string>& args) {
         Core::GameUi::Install(module->GetBaseAddress(), module->aligned_base_size);
         // Cutscene skip: stops the playing movie through the game's movie manager.
         Core::CutsceneSkip::InstallMovieHook(module->GetBaseAddress(), module->aligned_base_size);
+        // Hybrid renderer: the sun shadow casters (INFAMOUS_AB=shadow_casters measures them).
+        Core::NativeShadows::Install(module->GetBaseAddress(), module->aligned_base_size);
         // The main thread's label waits: no 50 us steps, no core kept busy on few cores.
         Core::GameWaits::Install(module->GetBaseAddress(), module->aligned_base_size);
 

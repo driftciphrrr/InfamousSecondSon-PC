@@ -22,6 +22,7 @@
 #include "render/vulkan/vk_instance.h"
 #include "render/deferred_free.h"
 #include "render/vulkan/vk_scheduler.h"
+#include "render/texture_cache/image.h"
 
 namespace Render::Vk {
 
@@ -393,9 +394,12 @@ void Scheduler::CollectGpuTimes() {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_vram_report >= std::chrono::seconds{10}) {
             last_vram_report = now;
-            LOG_INFO(Render_Vulkan, "VRAM: {} MB used of a {} MB budget ({} MB at startup)",
+            LOG_INFO(Render_Vulkan,
+                     "VRAM: {} MB used of a {} MB budget ({} MB at startup); the game's "
+                     "images {} MB",
                      instance.GetDeviceMemoryUsage() >> 20, instance.GetLiveMemoryBudget() >> 20,
-                     instance.GetTotalMemoryBudget() >> 20);
+                     instance.GetTotalMemoryBudget() >> 20,
+                     Render::g_image_bytes.load(std::memory_order_relaxed) >> 20);
             // NVML's six driver queries: not on a thread the frame waits for.
             Common::Perf::RunInBackground([] {
                 if (const auto state = NvidiaGpuState(); !state.empty()) {

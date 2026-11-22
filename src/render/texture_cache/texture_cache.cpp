@@ -119,7 +119,8 @@ void TextureCache::ProcessDownloadImages() {
 
 void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     Image& image = slot_images[image_id];
-    if (False(image.flags & ImageFlagBits::GpuModified)) {
+    // A host-scaled image (the sun shadow atlas) has no layout in guest memory to write back.
+    if (False(image.flags & ImageFlagBits::GpuModified) || image.info.host_scale != 1.0f) {
         return;
     }
     const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
@@ -747,6 +748,13 @@ void TextureCache::RefreshImage(Image& image) {
         return;
     }
 
+    if (image.info.host_scale != 1.0f) {
+        // The sun shadow atlas at another size than the guest's: only the GPU fills it (each
+        // cascade's tile is cleared by a draw before its casters), so nothing to upload.
+        image.flags &= ~ImageFlagBits::Dirty;
+        return;
+    }
+
     RENDERER_TRACE;
     TRACE_HINT(fmt::format("{:x}:{:x}", image.info.guest_address, image.info.guest_size));
     Common::Perf::ScopedStall stall{Common::Perf::Stall::TextureUpload};
@@ -809,7 +817,7 @@ void TextureCache::RefreshImage(Image& image) {
 
     // Textures the game loads from memory can be dumped and replaced, by their data.
     std::optional<u64> data_hash;
-    if (!is_gpu_modified && replacer.Wants(image)) {
+    if (!is_gpu_modified && image.info.host_mip_drop == 0 && replacer.Wants(image)) {
         data_hash = TextureReplacer::Hash(image);
         if (replacer.TryReplace(image, *data_hash)) {
             return;
@@ -819,8 +827,13 @@ void TextureCache::RefreshImage(Image& image) {
     const auto [in_buffer, in_offset] =
         buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
     const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, image.info);
+    // Detiled levels are packed from the first one kept: with top levels left out
+    // (host_mip_drop) each starts that much earlier than in the guest's layout.
+    const u64 skipped = image.info.props.is_tiled && image.info.host_mip_drop != 0
+                            ? image.info.mips_layout[0].offset
+                            : 0;
     for (auto& copy : image_copies) {
-        copy.bufferOffset += offset;
+        copy.bufferOffset += offset - skipped;
     }
 
     runtime.UploadImage(&image, buffer, image_copies);

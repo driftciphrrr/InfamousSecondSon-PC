@@ -299,8 +299,16 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const Render::Buffer* in_
     }};
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pl_layout, 0, set_writes);
 
-    const auto dim_x = (info.guest_size / (info.num_bits / 8)) / 64;
-    cmdbuf.dispatch(dim_x, 1, 1);
+    // Only the levels the host image has (ImageInfo::host_mip_drop leaves the top ones out).
+    u64 detiled_size = info.guest_size;
+    if (info.host_mip_drop != 0) {
+        detiled_size = 0;
+        for (u32 mip = 0; mip < params.num_mips; ++mip) {
+            detiled_size += info.mips_layout[mip].size;
+        }
+    }
+    const auto dim_x = (detiled_size / (info.num_bits / 8)) / 64;
+    cmdbuf.dispatch(static_cast<u32>(dim_x), 1, 1);
 
     runtime.AccessBuffer(staging.buffer, staging.offset, info.guest_size,
                          vk::PipelineStageFlagBits2::eComputeShader,

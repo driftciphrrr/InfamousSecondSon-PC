@@ -68,10 +68,10 @@ GpuInfo LargestGpu() {
 
 namespace AutoQuality = Common::AutoQuality;
 
-constexpr QualityPreset LowestPreset{"lowest", "50", "lowest", "reduced", true, "low"};
-constexpr QualityPreset LowPreset{"low", "67", "low", "reduced", true};
-constexpr QualityPreset MediumPreset{"medium", "85", "reduced", "reduced", true};
-constexpr QualityPreset HighPreset{"high", "100", "reduced", "reduced", false};
+constexpr QualityPreset LowestPreset{"lowest", "50", "low", "reduced", true, "medium"};
+constexpr QualityPreset LowPreset{"low", "67", "medium", "reduced", true};
+constexpr QualityPreset MediumPreset{"medium", "85", "medium", "reduced", true};
+constexpr QualityPreset HighPreset{"high", "100", "high", "reduced", false};
 constexpr std::array<const QualityPreset*, 4> Levels{&LowestPreset, &LowPreset, &MediumPreset,
                                                      &HighPreset};
 
@@ -242,6 +242,30 @@ GpuSummary MainGpu() {
     return summary;
 }
 
+std::string ShadowDetailLevel(std::string_view value) {
+    const std::string level = Lower(Trim(value));
+    if (level == "full") {
+        return "high";
+    }
+    if (level == "reduced") {
+        return "medium";
+    }
+    if (level == "lowest") {
+        return "low";
+    }
+    return level == "low" || level == "medium" || level == "high" || level == "epic" ? level
+                                                                                      : "";
+}
+
+std::string TextureDetailLevel(std::string_view value) {
+    const std::string level = Lower(Trim(value));
+    if (level == "full") {
+        return "high";
+    }
+    return level == "low" || level == "medium" || level == "high" || level == "epic" ? level
+                                                                                      : "";
+}
+
 std::optional<QualityPreset> PresetFor(std::string_view quality) {
     const auto value = Lower(Trim(quality));
     for (const QualityPreset* preset : Levels) {
@@ -254,10 +278,10 @@ std::optional<QualityPreset> PresetFor(std::string_view quality) {
     }
     QualityPreset preset = *Levels[ChooseAutoLevel().record.level];
     // Up to 8 threads (4-core laptop chips) the GPU command thread is the limit: fewer far
-    // shadow draws.
+    // shadow draws (medium leaves out casters under 200 triangles).
     if (std::thread::hardware_concurrency() <= 8 &&
-        std::string_view{preset.shadow_detail} != "lowest") {
-        preset.shadow_detail = "low";
+        std::string_view{preset.shadow_detail} != "low") {
+        preset.shadow_detail = "medium";
     }
     return preset;
 }
@@ -428,10 +452,10 @@ void Settings::ApplyQualityPreset() {
     values["draw_thread"] = "true";
     values["front_lookup"] = "true";
     LOG_INFO(Config,
-             "Quality: {}{} (render resolution {}%, far shadows {}, reflections {}; {} CPU "
-             "threads)",
-             preset->name, is_auto ? " (auto)" : "",
-             preset->render_resolution, preset->shadow_detail, preset->reflection_detail,
+             "Quality: {}{} (render resolution {}%, shadows {}, textures {}, reflections {}; {} "
+             "CPU threads)",
+             preset->name, is_auto ? " (auto)" : "", preset->render_resolution,
+             preset->shadow_detail, preset->texture_detail, preset->reflection_detail,
              std::thread::hardware_concurrency());
 }
 
@@ -774,34 +798,51 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
                         it->second);
         }
     }
-    // shadow_detail = reduced | low leaves small opaque casters (under 100 | 200 triangles) out
-    // of the sun's far shadow cascade, the biggest share of draws in city views from up high;
-    // full (the default) draws them all; lowest (slower PCs) leaves casters under 400 triangles
-    // out.
+    // shadow_detail = low | medium | high | epic: the sun shadow map's resolution (1024, the
+    // game's 2048, 4096, 8192 on the host: Render::SunShadowScale) and the small opaque casters
+    // left out of its far cascade, the biggest share of draws in city views from up high (under
+    // 400 | 200 | 100 triangles; epic draws them all). Values of builds before 11-22 (full,
+    // reduced, lowest) are taken as the nearest level (ShadowDetailLevel).
     if (const auto it = values.find("shadow_detail"); it != values.end()) {
-        const char* triangles = it->second == "reduced"  ? "100"
-                                : it->second == "low"    ? "200"
-                                : it->second == "lowest" ? "400"
-                                                         : nullptr;
-        if (it->second != "full" && !triangles) {
-            LOG_WARNING(Config, "settings.ini: shadow_detail = {} isn't valid (full, reduced, "
-                                "low or lowest), left full",
+        const std::string level = ShadowDetailLevel(it->second);
+        const auto set = [](const char* resolution, const char* triangles) {
+            if (!std::getenv("INFAMOUS_SHADOW_RES")) {
+                _putenv_s("INFAMOUS_SHADOW_RES", resolution);
+            }
+            if (triangles && !std::getenv("INFAMOUS_SHADOW_CULL")) {
+                _putenv_s("INFAMOUS_SHADOW_CULL", triangles);
+            }
+        };
+        if (level == "low") {
+            set("1024", "400");
+        } else if (level == "medium") {
+            set("2048", "200");
+        } else if (level == "high") {
+            set("4096", "100");
+        } else if (level == "epic") {
+            set("8192", nullptr);
+        } else {
+            LOG_WARNING(Config, "settings.ini: shadow_detail = {} isn't valid (low, medium, "
+                                "high or epic), left as the game draws it",
                         it->second);
         }
-        if (triangles) {
-            _putenv_s("INFAMOUS_SHADOW_CULL", triangles);
+        if (!level.empty()) {
+            LOG_INFO(Config, "Shadows: {} (sun shadow map {})", level,
+                     std::getenv("INFAMOUS_SHADOW_RES"));
         }
     }
-    // texture_detail = low samples the game's large textures from their second mip level (half
-    // the size each side): less texture bandwidth on slower graphics cards, softer surfaces up
-    // close. full (the default) keeps them sharp.
+    // texture_detail = low | medium samples the game's large textures from two | one mip levels
+    // down (a quarter | half the size each side): less texture bandwidth on slower graphics
+    // cards, softer surfaces up close. high keeps them as the game draws them; epic adds 16x
+    // anisotropic filtering (Render::TextureQuality). Builds before 11-22 wrote full or low.
     if (const auto it = values.find("texture_detail"); it != values.end()) {
-        if (it->second == "low") {
-            _putenv_s("INFAMOUS_LOW_TEXTURES", "1");
-        } else if (it->second != "full") {
-            LOG_WARNING(Config, "settings.ini: texture_detail = {} isn't valid (full or low), "
-                                "left full",
+        const std::string level = TextureDetailLevel(it->second);
+        if (level.empty()) {
+            LOG_WARNING(Config, "settings.ini: texture_detail = {} isn't valid (low, medium, "
+                                "high or epic), left high",
                         it->second);
+        } else if (!std::getenv("INFAMOUS_TEXTURE_QUALITY")) {
+            _putenv_s("INFAMOUS_TEXTURE_QUALITY", level.c_str());
         }
     }
     // reflection_detail = reduced leaves objects under 200 triangles out of the low-resolution

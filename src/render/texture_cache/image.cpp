@@ -95,6 +95,7 @@ UniqueImage::~UniqueImage() {
     if (image) {
         DeferredFree::Instance().Image(allocator, image, allocation);
     }
+    g_image_bytes.fetch_sub(bytes, std::memory_order_relaxed);
 }
 
 void UniqueImage::Destroy() {
@@ -103,6 +104,7 @@ void UniqueImage::Destroy() {
         image = vk::Image{};
         allocation = {};
     }
+    g_image_bytes.fetch_sub(std::exchange(bytes, 0), std::memory_order_relaxed);
 }
 
 void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
@@ -126,6 +128,8 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
                vk::to_string(vk::Result{result}));
     image = vk::Image{unsafe_image};
     size_bytes = alloc_info.size;
+    bytes = static_cast<s64>(alloc_info.size);
+    g_image_bytes.fetch_add(bytes, std::memory_order_relaxed);
 }
 
 Image::Image(const Render::Vk::Instance& instance, Render::Vk::Runtime& runtime_,

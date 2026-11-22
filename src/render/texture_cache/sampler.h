@@ -16,6 +16,12 @@ class Instance;
 
 namespace Render {
 
+/// settings.ini texture_detail (INFAMOUS_TEXTURE_QUALITY): Low samples the game's large textures
+/// two mip levels down, Medium one (ImageViewInfo), High as the game does, Epic adds 16x
+/// anisotropic filtering (Sampler). Read once: samplers and views are cached.
+enum class TextureQualityLevel : u8 { Low, Medium, High, Epic };
+TextureQualityLevel TextureQuality();
+
 class Sampler : public Common::LRUNode<> {
 public:
     explicit Sampler(const Render::Vk::Instance& instance, const AmdGpu::Sampler& sampler,

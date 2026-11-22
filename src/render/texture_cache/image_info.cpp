@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+
 #include "common/assert.h"
+#include "common/memory_patcher.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/videoout/buffer.h"
 #include "shader_translator/resource.h"
@@ -9,6 +14,7 @@
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/texture_cache/host_compatibility.h"
 #include "render/texture_cache/image_info.h"
+#include "render/texture_cache/sampler.h"
 #include "render/texture_cache/tile.h"
 
 namespace Render {
@@ -16,6 +22,82 @@ namespace Render {
 using namespace Render::Vk;
 using Libraries::VideoOut::TilingMode;
 using VideoOutFormat = Libraries::VideoOut::PixelFormat;
+
+u32 TextureMipDrop(const AmdGpu::Image& image, const Shader::ImageResource& desc) {
+    static const u32 drop = [] {
+        switch (TextureQuality()) {
+        case TextureQualityLevel::Low:
+            return 2u;
+        case TextureQualityLevel::Medium:
+            return 1u;
+        default:
+            return 0u;
+        }
+    }();
+    if (drop == 0 || desc.is_written || desc.is_depth) {
+        return 0;
+    }
+    const auto type = image.GetType();
+    if (type != AmdGpu::ImageType::Color2D && type != AmdGpu::ImageType::Color2DArray) {
+        return 0;
+    }
+    const auto dfmt = image.GetDataFmt();
+    if (dfmt < AmdGpu::DataFormat::FormatBc1 || dfmt > AmdGpu::DataFormat::FormatBc7) {
+        return 0;
+    }
+    // HUD and menu art is under these sizes (button atlas 512x512 BC3).
+    const u32 size = std::max<u32>(image.width + 1, image.height + 1);
+    const bool normals_or_masks =
+        dfmt == AmdGpu::DataFormat::FormatBc4 || dfmt == AmdGpu::DataFormat::FormatBc5;
+    if (size < 1024 && !(normals_or_masks && size >= 512)) {
+        return 0;
+    }
+    const u32 levels = image.NumLevels();
+    return levels > 1 ? std::min(drop, levels - 1) : 0;
+}
+
+float SunShadowScale() {
+    static const float scale = [] {
+        const char* env = std::getenv("INFAMOUS_SHADOW_RES");
+        const int size = env ? std::atoi(env) : 2048;
+        return size == 1024 || size == 4096 || size == 8192 ? static_cast<float>(size) / 2048.0f
+                                                            : 1.0f;
+    }();
+    return scale;
+}
+
+namespace {
+/// The atlas's address once a depth target like it was made: its sampled views are scaled too.
+std::atomic<VAddr> g_sun_shadow_atlas{0};
+constexpr u32 SunShadowSize = 2048;
+} // Anonymous namespace
+
+/// The address in the T# of the sun shadow manager's first live cascade (eboot 0x7d45120: four
+/// cascades of 0x8e0 bytes, each's shadow map T# at +0x8ac; RESEARCH_NOTES "Sun shadow mask"),
+/// or 0 before the game set one.
+VAddr GameSunShadowAtlas() {
+    const uintptr_t base = MemoryPatcher::g_eboot_address;
+    if (base == 0) {
+        return 0;
+    }
+    for (u32 cascade = 0; cascade < 4; ++cascade) {
+        const auto* t = reinterpret_cast<const u32*>(base + 0x7d45120 + cascade * 0x8e0 + 0x8ac);
+        const VAddr address = ((u64{t[1] & 0x3f} << 32) | t[0]) << 8;
+        if (address != 0) {
+            return address;
+        }
+    }
+    return 0;
+}
+
+bool IsSunShadowAtlas(const AmdGpu::DepthBuffer& buffer, u32 num_slices) {
+    return buffer.z_info.format == AmdGpu::DepthBuffer::ZFormat::Z32Float &&
+           buffer.stencil_info.format == AmdGpu::DepthBuffer::StencilFormat::Invalid &&
+           buffer.Pitch() == SunShadowSize && buffer.Height() == SunShadowSize &&
+           num_slices == 1 && buffer.NumSamples() == 1 &&
+           // Exactly the game's: the spot lights' shadow maps are 2048x2048 D32 too.
+           buffer.DepthAddress() == GameSunShadowAtlas();
+}
 
 static vk::Format ConvertPixelFormat(const VideoOutFormat format) {
     switch (format) {
@@ -122,6 +204,13 @@ ImageInfo::ImageInfo(const AmdGpu::DepthBuffer& buffer, u32 num_slices, VAddr ht
         guest_size *= resources.layers;
         mips_layout[0] = MipInfo(guest_size, pitch, size.height, 0);
     }
+    // Whatever extent the draw hints: every binding of it must find the one host image.
+    if (SunShadowScale() != 1.0f && IsSunShadowAtlas(buffer, num_slices)) {
+        g_sun_shadow_atlas.store(guest_address, std::memory_order_relaxed);
+        host_scale = SunShadowScale();
+        size.width = static_cast<u32>(SunShadowSize * host_scale);
+        size.height = size.width;
+    }
 }
 
 ImageInfo::ImageInfo(const AmdGpu::Image& sharp, const Shader::ImageResource& desc) noexcept {
@@ -156,6 +245,26 @@ ImageInfo::ImageInfo(const AmdGpu::Image& sharp, const Shader::ImageResource& de
         alt_tile = Libraries::Kernel::sceKernelIsNeoMode();
     }
     UpdateSize();
+    if (const u32 drop = TextureMipDrop(sharp, desc); drop != 0) {
+        host_mip_drop = drop;
+        for (u32 m = 0; m + drop < resources.levels; ++m) {
+            mips_layout[m] = mips_layout[m + drop];
+        }
+        resources.levels -= drop;
+        micro_tiled_mips >>= drop;
+        size.width = std::max(size.width >> drop, 1u);
+        size.height = std::max(size.height >> drop, 1u);
+        pitch = mips_layout[0].pitch;
+    }
+    // The shadow atlas sampled (the resolve, water, particles): the same host size as drawn.
+    if (SunShadowScale() != 1.0f && guest_address != 0 &&
+        guest_address == g_sun_shadow_atlas.load(std::memory_order_relaxed) &&
+        size.width == SunShadowSize && size.height == SunShadowSize && size.depth == 1 &&
+        resources.levels == 1 && resources.layers == 1 && num_bits == 32) {
+        host_scale = SunShadowScale();
+        size.width = static_cast<u32>(SunShadowSize * host_scale);
+        size.height = size.width;
+    }
 }
 
 bool ImageInfo::IsCompatible(const ImageInfo& info) const {

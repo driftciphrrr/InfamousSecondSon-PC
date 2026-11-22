@@ -635,20 +635,22 @@ std::vector<Page> MakePages(int refresh) {
               {}, "false"},
              {"Graphics", "hdr", "HDR", "On displays that support it.", Kind::Bool, {}, {},
               "false"},
-             {"Graphics", "shadow_detail", "Far shadows",
-              "Small objects far away cast no sun shadow at reduced / low / lowest: fewer draws "
-              "from up high.",
+             {"Graphics", "shadow_detail", "Shadow quality",
+              "The sun's shadow map at 1024 (low), 2048 (medium, as on PS4), 4096 (high) or "
+              "8192 (epic). Below epic, small objects far away cast no shadow: fewer draws from "
+              "up high.",
               Kind::Choice,
-              {"full", "reduced", "low", "lowest"},
-              {"Full", "Reduced", "Low", "Lowest"},
-              "full"},
-             {"Graphics", "texture_detail", "Texture detail",
-              "Low draws large surface textures at half size each side: lighter on slower "
-              "graphics cards, softer up close.",
+              {"low", "medium", "high", "epic"},
+              {"Low", "Medium", "High", "Epic"},
+              "medium"},
+             {"Graphics", "texture_detail", "Texture quality",
+              "Low / medium draw large surface textures at a quarter / half size each side: "
+              "lighter on slower graphics cards. High is as on PS4; epic adds 16x anisotropic "
+              "filtering.",
               Kind::Choice,
-              {"full", "low"},
-              {"Full", "Low"},
-              "full"},
+              {"low", "medium", "high", "epic"},
+              {"Low", "Medium", "High", "Epic"},
+              "high"},
              {"Graphics", "reflection_detail", "Reflections",
               "Small objects left out of water and glass reflections at reduced.", Kind::Choice,
               {"full", "reduced"},
@@ -992,7 +994,17 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
     if (const auto v = ini.Get("show_launcher")) {
         show_launcher = ParseBoolText(*v);
     }
-    const auto get = [&](const Option& o) { return ini.Get(o.key).value_or(o.fallback); };
+    const auto get = [&](const Option& o) {
+        std::string value = ini.Get(o.key).value_or(o.fallback);
+        // Levels written by builds before 11-22 (full, reduced, lowest) shown as they apply.
+        const std::string_view key{o.key};
+        if (key == "shadow_detail" || key == "texture_detail") {
+            const std::string level =
+                key == "shadow_detail" ? ShadowDetailLevel(value) : TextureDetailLevel(value);
+            value = level.empty() ? std::string{o.fallback} : level;
+        }
+        return value;
+    };
     const auto find_option = [&](std::string_view key) -> const Option* {
         for (const auto& p : pages) {
             for (const auto& o : p.options) {

@@ -15,13 +15,22 @@ namespace App {
 struct QualityPreset {
     const char* name; ///< lowest, low, medium or high
     const char* render_resolution;
-    const char* shadow_detail;
+    const char* shadow_detail; ///< ShadowDetailLevel
     const char* reflection_detail;
     /// Turns FSR upscaling and its sharpening on (presets below native resolution); never off.
     bool fsr;
-    /// full or low (large textures from their second mip level).
-    const char* texture_detail = "full";
+    /// low, medium, high or epic (TextureDetailLevel).
+    const char* texture_detail = "high";
 };
+
+/// settings.ini shadow_detail as a level: low, medium, high or epic (the sun shadow map at 1024,
+/// 2048, 4096 or 8192, with fewer small far casters below epic). Builds before 11-22 wrote full,
+/// reduced, low or lowest, taken as high, medium, low and low. "" if it isn't one.
+std::string ShadowDetailLevel(std::string_view value);
+/// settings.ini texture_detail as a level: low, medium (large textures two / one mip levels
+/// down), high (the game's) or epic (with 16x anisotropic filtering); full of older builds is
+/// high. "" if it isn't one.
+std::string TextureDetailLevel(std::string_view value);
 
 /// What settings.ini quality = auto | lowest | low | medium | high means; auto starts from the
 /// graphics card's memory and the processor's threads, then steps by how busy the card was in

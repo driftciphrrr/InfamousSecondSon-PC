@@ -4844,8 +4844,21 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     dynamic_state.Commit(instance, scheduler.Cmd());
 }
 
+/// The bound depth target's host size over the guest's: the sun shadow atlas at shadow_detail's
+/// resolution (Render::SunShadowScale), else 1. From the registers, as the draw workers have their
+/// own; bound as PrepareRenderState binds it.
+static float DepthTargetScale(const AmdGpu::Regs& regs) {
+    const float scale = Render::SunShadowScale();
+    if (scale == 1.0f || !regs.depth_control.depth_enable || !regs.depth_buffer.DepthValid()) {
+        return 1.0f;
+    }
+    return Render::IsSunShadowAtlas(regs.depth_buffer, regs.depth_view.NumSlices()) ? scale
+                                                                                    : 1.0f;
+}
+
 void Rasterizer::UpdateViewportScissorState() const {
     const auto& regs = liverpool->ActiveRegs();
+    const float depth_target_scale = hud_redirect ? 1.0f : DepthTargetScale(regs);
 
     const auto combined_scissor_value_tl = [](s16 scr, s16 win, s16 gen, s16 win_offset) {
         return std::max({scr, s16(win + win_offset), s16(gen + win_offset)});
@@ -4933,6 +4946,15 @@ void Rasterizer::UpdateViewportScissorState() const {
             viewport.height = yscale * 2.0f;
         }
 
+        if (depth_target_scale != 1.0f) {
+            // Into the host-scaled sun shadow atlas: each cascade's tile at the same share of it.
+            const float s = depth_target_scale;
+            viewport.x *= s;
+            viewport.y *= s;
+            viewport.width = std::min(viewport.width * s, float(instance.GetMaxViewportWidth()));
+            viewport.height =
+                std::min(viewport.height * s, float(instance.GetMaxViewportHeight()));
+        }
         if (hud_redirect && !regs.IsClipDisabled()) {
             viewport.x *= hud_scale_x;
             viewport.y *= hud_scale_y;
@@ -4963,6 +4985,21 @@ void Rasterizer::UpdateViewportScissorState() const {
             scissors.push_back({
                 .offset = {x0, y0},
                 .extent = {static_cast<u32>(std::max(x1 - x0, 0)), static_cast<u32>(std::max(y1 - y0, 0))},
+            });
+            continue;
+        }
+        if (depth_target_scale != 1.0f) {
+            const float s = depth_target_scale;
+            const auto x0 = static_cast<s32>(std::floor(vp_scsr.top_left_x * s));
+            const auto y0 = static_cast<s32>(std::floor(vp_scsr.top_left_y * s));
+            const auto x1 = static_cast<s32>(
+                std::ceil((vp_scsr.top_left_x + static_cast<s32>(vp_scsr.GetWidth())) * s));
+            const auto y1 = static_cast<s32>(
+                std::ceil((vp_scsr.top_left_y + static_cast<s32>(vp_scsr.GetHeight())) * s));
+            scissors.push_back({
+                .offset = {x0, y0},
+                .extent = {static_cast<u32>(std::max(x1 - x0, 0)),
+                           static_cast<u32>(std::max(y1 - y0, 0))},
             });
             continue;
         }
@@ -5115,7 +5152,10 @@ void Rasterizer::UpdateDepthStencilState() const {
         dynamic_state.SetDepthBias(
             front ? regs.poly_offset.front_offset : regs.poly_offset.back_offset,
             regs.poly_offset.depth_bias,
-            (front ? regs.poly_offset.front_scale : regs.poly_offset.back_scale) / 16.f);
+            // The slope is per pixel: on a finer (coarser) atlas the same bias in depth takes a
+            // larger (smaller) factor, so shadows keep the game's offset from their casters.
+            (front ? regs.poly_offset.front_scale : regs.poly_offset.back_scale) / 16.f *
+                DepthTargetScale(regs));
     }
 
     const auto stencil_test_enabled =

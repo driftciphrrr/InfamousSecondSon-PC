@@ -84,6 +84,29 @@ struct ImageInfo {
     bool alt_tile{};
     VAddr stencil_addr{};
     u32 stencil_size{};
+    /// Host size over the guest's (the sun shadow atlas at shadow_detail's resolution, else 1).
+    /// guest_size, pitch and mips_layout stay the guest's: such an image is never uploaded from
+    /// or downloaded to memory, only drawn to and sampled.
+    float host_scale{1.0f};
+    /// Guest mip levels left out of the host image (texture_detail low | medium: TextureMipDrop).
+    /// size, pitch, resources.levels, mips_layout and micro_tiled_mips are then the first kept
+    /// level's on: the image is that much smaller in video memory and to upload. guest_size and
+    /// guest_address stay the whole texture's, for memory tracking.
+    u32 host_mip_drop{};
 };
+
+/// Mip levels texture_detail = low (2) or medium (1) leaves out of a large compressed texture
+/// (BC1-7 of 1024 or more a side, BC4/BC5 normal and mask maps of 512 or more), keeping one at
+/// least; 0 for any other texture or at high and epic. Images and their views both use it.
+u32 TextureMipDrop(const AmdGpu::Image& image, const Shader::ImageResource& desc);
+
+/// The sun's cascaded shadow map: one 2048x2048 D32 atlas the game draws every cascade's tile
+/// into (eboot 0x439ab0) and its resolve samples by normalised coordinates (RESEARCH_NOTES "Sun
+/// shadow mask"). settings.ini shadow_detail makes it 1024 (low), 2048 (medium, the game's own),
+/// 4096 (high) or 8192 (epic) on the host: INFAMOUS_SHADOW_RES. Viewports and scissors of draws
+/// into it are scaled the same way (Rasterizer::GetViewportScissorState). Told apart from the
+/// spot lights' 2048x2048 D32 maps by the address in the game's own cascade T#.
+float SunShadowScale();
+bool IsSunShadowAtlas(const AmdGpu::DepthBuffer& buffer, u32 num_slices);
 
 } // namespace Render

@@ -260,10 +260,16 @@ void BuildRows() {
          {"false", "true"}, {"Off", "On"}, true},
         {TabGraphics, "Graphics", "sharpening", "FSR 1 Sharpening",
          "FSR 1's contrast adaptive sharpening pass.", {"false", "true"}, {"Off", "On"}, true},
-        {TabGraphics, "Graphics", "shadow_detail", "Far Shadows",
-         "Small objects far away cast no sun shadow at Reduced, Low and Lowest: fewer draws from "
-         "up high, more frames.",
-         {"full", "reduced", "low", "lowest"}, {"Full", "Reduced", "Low", "Lowest"}, true},
+        {TabGraphics, "Graphics", "shadow_detail", "Shadow Quality",
+         "Sharpness of the sun's shadows: its shadow map at 1024 (Low), 2048 (Medium, as on "
+         "PS4), 4096 (High) or 8192 (Epic). Below Epic, small objects far away cast no shadow, "
+         "for fewer draws from up high. Epic needs a fast graphics card.",
+         {"low", "medium", "high", "epic"}, {"Low", "Medium", "High", "Epic"}, false},
+        {TabGraphics, "Graphics", "texture_detail", "Texture Quality",
+         "Low and Medium draw large surface textures at a quarter and half their size each side, "
+         "lighter on slower graphics cards. High is as on PS4. Epic adds 16x anisotropic "
+         "filtering: ground and walls stay sharp at a distance.",
+         {"low", "medium", "high", "epic"}, {"Low", "Medium", "High", "Epic"}, false},
         {TabGraphics, "Graphics", "reflection_detail", "Reflections",
          "Small objects left out of water and glass reflections at Reduced.",
          {"full", "reduced"}, {"Full", "Reduced"}, true},
@@ -360,7 +366,18 @@ void BuildRows() {
         {"reflex", lower(get("reflex", "on"))},
         {"fsr", bool_text(EmulatorSettings.IsFsrEnabled())},
         {"sharpening", bool_text(EmulatorSettings.IsRcasEnabled())},
-        {"shadow_detail", lower(get("shadow_detail", "full"))},
+        // As App::ShadowDetailLevel / TextureDetailLevel: values of builds before 11-22 too.
+        {"shadow_detail", [&] {
+             const std::string v = lower(get("shadow_detail", "medium"));
+             return v == "full"                     ? std::string{"high"}
+                    : v == "reduced"                ? std::string{"medium"}
+                    : v == "lowest"                 ? std::string{"low"}
+                                                    : v;
+         }()},
+        {"texture_detail", [&] {
+             const std::string v = lower(get("texture_detail", "high"));
+             return v == "full" ? std::string{"high"} : v;
+         }()},
         {"reflection_detail", lower(get("reflection_detail", "full"))},
         {"mouse_aim", bool_text(::Core::MouseAim::Enabled())},
         {"fsr3", [&] {
@@ -524,10 +541,6 @@ void ApplyLive(const Row& row) {
         Render::Vk::Dlss::g_present_mode_changed.store(true, std::memory_order_relaxed);
     } else if (key == "mouse_aim") {
         ::Core::MouseAim::SetEnabled(on);
-    } else if (key == "shadow_detail") {
-        constexpr std::array<u32, 4> Triangles{0, 100, 200, 400};
-        Render::Vk::g_shadow_cull.store(Triangles[std::clamp(row.index, 0, 3)],
-                                        std::memory_order_relaxed);
     } else if (key == "reflection_detail") {
         Render::Vk::g_reflection_cull.store(row.values[row.index] == "reduced" ? 200u : 0u,
                                             std::memory_order_relaxed);
@@ -630,7 +643,8 @@ void Change(Row& row, int step) {
         ForceRow("sharpening", 0);
     }
     // Picking a resolution or detail level by hand makes the preset custom, as in the launcher.
-    if (key == "render_resolution" || key == "shadow_detail" || key == "reflection_detail") {
+    if (key == "render_resolution" || key == "shadow_detail" || key == "texture_detail" ||
+        key == "reflection_detail") {
         WriteSetting("Graphics", "quality", "custom");
     }
 }

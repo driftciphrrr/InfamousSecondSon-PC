@@ -8,6 +8,7 @@
 #include "render/vulkan/vk_instance.h"
 #include "render/texture_cache/image.h"
 #include "render/texture_cache/image_view.h"
+#include "render/texture_cache/image_info.h"
 #include "vulkan/vulkan.hpp"
 
 #include <magic_enum/magic_enum.hpp>
@@ -67,25 +68,16 @@ ImageViewInfo::ImageViewInfo(const AmdGpu::Image& image, const Shader::ImageReso
     range.extent.layers = image.NumViewLayers(desc.is_array);
     type = image.GetViewType(desc.is_array);
     min_lod = static_cast<u32>(image.min_lod);
-    // settings.ini texture_detail = low (INFAMOUS_LOW_TEXTURES=1): the game's large compressed
-    // textures are sampled from their second mip level down, for slower graphics cards (less
-    // texture bandwidth; the same memory). Through the view's minimum LOD, so explicit-LOD reads
-    // stay in range and size queries are unchanged (a sampler LOD bias turned ground grey,
-    // 10-25). Render targets and lookup tables aren't compressed; HUD and menu art is under the
-    // sizes below (button atlas 512x512 BC3).
-    static const bool low_textures = [] {
-        const char* env = std::getenv("INFAMOUS_LOW_TEXTURES");
-        return env && env[0] == '1';
-    }();
-    if (low_textures && !is_storage && range.extent.levels > 1 && min_lod < 256) {
-        const u32 size = std::max<u32>(image.width + 1, image.height + 1);
-        const bool normals_or_masks =
-            dfmt == AmdGpu::DataFormat::FormatBc4 || dfmt == AmdGpu::DataFormat::FormatBc5;
-        const bool compressed = dfmt >= AmdGpu::DataFormat::FormatBc1 &&
-                                dfmt <= AmdGpu::DataFormat::FormatBc7;
-        if (compressed && (size >= 1024 || (normals_or_masks && size >= 512))) {
-            min_lod = 256;
-        }
+    // texture_detail = low | medium: the image leaves out its top mip levels (ImageInfo
+    // host_mip_drop), so the view's levels and minimum LOD count from the first one kept.
+    if (const u32 drop = Render::TextureMipDrop(image, desc); drop != 0) {
+        const u32 guest_end = range.base.level + range.extent.levels;
+        const u32 host_levels = image.NumLevels() - drop;
+        const u32 base = range.base.level > drop ? range.base.level - drop : 0;
+        const u32 end = std::min(guest_end > drop ? guest_end - drop : 1u, host_levels);
+        range.base.level = std::min<u32>(base, host_levels - 1);
+        range.extent.levels = std::max<u32>(end, range.base.level + 1) - range.base.level;
+        min_lod = min_lod > 256 * drop ? min_lod - 256 * drop : 0;
     }
     if (!is_storage) {
         mapping = image.DstSelect();

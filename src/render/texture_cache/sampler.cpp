@@ -2,21 +2,54 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/vulkan/vk_instance.h"
 #include "render/texture_cache/sampler.h"
 
 namespace Render {
 
+TextureQualityLevel TextureQuality() {
+    static const TextureQualityLevel level = [] {
+        const char* env = std::getenv("INFAMOUS_TEXTURE_QUALITY");
+        const std::string_view value = env ? env : "";
+        if (value == "low") {
+            return TextureQualityLevel::Low;
+        }
+        // INFAMOUS_LOW_TEXTURES=1: texture_detail = low as builds before 11-22 wrote it.
+        const char* old_low = std::getenv("INFAMOUS_LOW_TEXTURES");
+        if (value == "medium" || (value.empty() && old_low && old_low[0] == '1')) {
+            return TextureQualityLevel::Medium;
+        }
+        return value == "epic" ? TextureQualityLevel::Epic : TextureQualityLevel::High;
+    }();
+    return level;
+}
+
 Sampler::Sampler(const Render::Vk::Instance& instance, const AmdGpu::Sampler& sampler,
                  const AmdGpu::BorderColorBuffer border_color_base, const bool is_depth) {
     using namespace Render::Vk;
+    // settings.ini texture_detail = epic: 16x anisotropic filtering on every filtered, mipmapped
+    // texture (surfaces at grazing angles stay sharp), over the game's own 1x-4x. Not on compare
+    // samplers (shadows), point or min/max samplers, or samplers with mip filtering off (most
+    // render target and UI reads). A sampler can't see its image's mips: single-mip images read
+    // through mipmapped samplers get it too, which changes nothing at one level.
+    const bool epic_filtering = TextureQuality() == TextureQualityLevel::Epic && !is_depth &&
+                                sampler.filter_mode == AmdGpu::FilterMode::Blend &&
+                                sampler.mip_filter != AmdGpu::MipFilter::None &&
+                                (sampler.xy_min_filter == AmdGpu::Filter::Bilinear ||
+                                 sampler.xy_min_filter == AmdGpu::Filter::AnisoLinear) &&
+                                sampler.xy_mag_filter != AmdGpu::Filter::Point &&
+                                sampler.xy_mag_filter != AmdGpu::Filter::AnisoPoint;
     const bool anisotropy_enable = instance.IsAnisotropicFilteringSupported() &&
-                                   (AmdGpu::IsAnisoFilter(sampler.xy_mag_filter) ||
+                                   (epic_filtering ||
+                                    AmdGpu::IsAnisoFilter(sampler.xy_mag_filter) ||
                                     AmdGpu::IsAnisoFilter(sampler.xy_min_filter));
     const float max_anisotropy =
-        anisotropy_enable ? std::clamp(sampler.MaxAniso(), 1.0f, instance.MaxSamplerAnisotropy())
-                          : 1.0f;
+        !anisotropy_enable ? 1.0f
+        : epic_filtering   ? std::min(16.0f, instance.MaxSamplerAnisotropy())
+                           : std::clamp(sampler.MaxAniso(), 1.0f, instance.MaxSamplerAnisotropy());
     auto border_color = LiverpoolToVK::BorderColor(sampler.border_color_type);
     if (border_color == vk::BorderColor::eFloatCustomEXT &&
         !instance.IsCustomBorderColorSupported()) {

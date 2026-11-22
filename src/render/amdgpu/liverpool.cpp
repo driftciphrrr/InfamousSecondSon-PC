@@ -266,6 +266,7 @@ void Liverpool::ProcessCommands(bool top_level) {
 }
 
 void Liverpool::NotePendingWrite(VAddr addr, u32 value, bool known, PendingKind kind) {
+    Core::GameWaits::TraceDecoded(addr);
     std::erase_if(pending_writes, [&](const PendingWrite& write) {
         return write.addr == addr || rasterizer->DrawPipeReached(write.position);
     });
@@ -696,6 +697,7 @@ void WriteFence(Render::Vk::Rasterizer& rasterizer, void* address, u64 data, u32
     auto* memory = Core::Memory::Instance();
     ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
     rasterizer.OnBackingWritten(reinterpret_cast<VAddr>(address), num_bytes);
+    Core::GameWaits::TraceWritten(reinterpret_cast<VAddr>(address));
     Core::GameWaits::NotifyLabelWritten();
 }
 
@@ -742,6 +744,7 @@ void RunReleaseMem(Render::Vk::Rasterizer& rasterizer, const u8* data, u32 pipe_
         [&](VAddr dst, u16 gds_index, u16 num_dwords) {
             rasterizer.CopyBuffer(dst, gds_index, num_dwords * sizeof(u32), false, true);
         });
+    Core::GameWaits::TraceWritten(release_mem->Address<VAddr>());
 }
 
 void RunWriteData(Render::Vk::Rasterizer& rasterizer, const u8* data, u32) {
@@ -751,6 +754,7 @@ void RunWriteData(Render::Vk::Rasterizer& rasterizer, const u8* data, u32) {
     rasterizer.OnFence();
     std::memcpy(write_data->Address<void*>(), write_data->data,
                 (header->type3.count.Value() - 2) * sizeof(u32));
+    Core::GameWaits::TraceWritten(reinterpret_cast<VAddr>(write_data->Address<void*>()));
 }
 
 void RunDmaData(Render::Vk::Rasterizer& rasterizer, const u8* data, u32) {

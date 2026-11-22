@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include "common/types.h"
 
@@ -24,6 +25,33 @@ inline std::atomic<u32> g_label_epoch{};
 inline std::atomic<u32> g_sleepers{};
 void WakeSleepers();
 } // namespace Detail
+
+/// Label timing (logged with the waits): when the GPU command thread decoded a label write and
+/// when the draw recording thread made it, by address, for the waits to tell which part of
+/// their time went where.
+namespace Detail {
+struct LabelTrace {
+    std::atomic<VAddr> addr{};
+    std::atomic<s64> decoded{};
+    std::atomic<s64> written{};
+};
+inline std::array<LabelTrace, 64> g_label_traces{};
+s64 TraceNow();
+inline LabelTrace& TraceSlot(VAddr addr) {
+    return g_label_traces[(addr >> 3) & 63];
+}
+} // namespace Detail
+inline void TraceDecoded(VAddr addr) {
+    auto& slot = Detail::TraceSlot(addr);
+    slot.addr.store(addr, std::memory_order_relaxed);
+    slot.decoded.store(Detail::TraceNow(), std::memory_order_release);
+}
+inline void TraceWritten(VAddr addr) {
+    auto& slot = Detail::TraceSlot(addr);
+    if (slot.addr.load(std::memory_order_relaxed) == addr) {
+        slot.written.store(Detail::TraceNow(), std::memory_order_release);
+    }
+}
 
 /// A fence or label was written to the game's memory.
 inline void NotifyLabelWritten() {

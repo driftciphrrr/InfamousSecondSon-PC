@@ -55,6 +55,19 @@ struct SiteStats {
     std::atomic<u64> sleeps{};
 };
 std::array<SiteStats, 2> g_stats; ///< particle compute, frame
+
+/// Particle compute waits by where their time went (Detail::LabelTrace): before the GPU command
+/// thread decoded the label write, between that and the draw recording thread making it, and
+/// after it until the wait saw it.
+struct GapStats {
+    std::atomic<u64> traced{};
+    std::atomic<u64> decoded_only{}; ///< the write was decoded but not seen made
+    std::atomic<u64> untraced{};     ///< no write to the label was decoded
+    std::atomic<u64> decode_ns{};
+    std::atomic<u64> pipe_ns{};
+    std::atomic<u64> notice_ns{};
+};
+GapStats g_gaps;
 std::atomic<s64> g_last_report_ns{};
 
 s64 NowNs() {
@@ -80,6 +93,25 @@ void Report(s64 now) {
                            static_cast<double>(sleeps) / seconds);
     };
     const std::string particles = line(g_stats[0]);
+    {
+        const u64 traced = g_gaps.traced.exchange(0, std::memory_order_relaxed);
+        const auto ms = [&](std::atomic<u64>& ns) {
+            return traced ? static_cast<double>(ns.exchange(0, std::memory_order_relaxed)) / 1e6 /
+                                static_cast<double>(traced)
+                          : 0.0;
+        };
+        const double decode = ms(g_gaps.decode_ns);
+        const double pipe = ms(g_gaps.pipe_ns);
+        const double notice = ms(g_gaps.notice_ns);
+        LOG_INFO(Core,
+                 "Game waits: particle compute waits traced {}: on average {:.3f} ms before the "
+                 "GPU command thread decoded the label write, {:.3f} ms until the draw recording "
+                 "thread made it, {:.3f} ms until the wait saw it ({} decoded only, {} not "
+                 "decoded)",
+                 traced, decode, pipe, notice,
+                 g_gaps.decoded_only.exchange(0, std::memory_order_relaxed),
+                 g_gaps.untraced.exchange(0, std::memory_order_relaxed));
+    }
     const std::string frame = line(g_stats[1]);
     LOG_INFO(Core,
              "Game waits: the game's main thread waited for particle compute labels {}; for the "
@@ -115,6 +147,12 @@ bool PS4_SYSV_ABI LabelWait(u64 return_address, u64 rbx, u64 r12, u64 r14) {
 
     SiteStats& stats = g_stats[frame ? 1 : 0];
     const s64 start = NowNs();
+    VAddr label_addr = 0;
+    if (!frame) {
+        const volatile u64* const labels = *static_cast<const u64* const volatile*>(table);
+        const s32 index = *reinterpret_cast<const volatile s32*>(rbx + ContextLabelIndex);
+        label_addr = reinterpret_cast<VAddr>(&labels[index]);
+    }
     u64 sleeps = 0;
     while (!there()) {
         const u32 seen = Detail::g_label_epoch.load(std::memory_order_seq_cst);
@@ -154,6 +192,26 @@ bool PS4_SYSV_ABI LabelWait(u64 return_address, u64 rbx, u64 r12, u64 r14) {
         }
     }
     const s64 end = NowNs();
+    if (label_addr != 0 && end > start) {
+        auto& slot = Detail::TraceSlot(label_addr);
+        const s64 decoded = slot.decoded.load(std::memory_order_acquire);
+        const s64 written = slot.written.load(std::memory_order_acquire);
+        if (slot.addr.load(std::memory_order_relaxed) != label_addr) {
+            g_gaps.untraced.fetch_add(1, std::memory_order_relaxed);
+        } else if (written < decoded) {
+            g_gaps.decoded_only.fetch_add(1, std::memory_order_relaxed);
+        } else if (written >= decoded &&
+            written >= start - 1'000'000 && written <= end) {
+            const s64 from = std::max(decoded, start);
+            g_gaps.traced.fetch_add(1, std::memory_order_relaxed);
+            g_gaps.decode_ns.fetch_add(static_cast<u64>(std::max<s64>(decoded - start, 0)),
+                                       std::memory_order_relaxed);
+            g_gaps.pipe_ns.fetch_add(static_cast<u64>(std::max<s64>(written - from, 0)),
+                                     std::memory_order_relaxed);
+            g_gaps.notice_ns.fetch_add(static_cast<u64>(std::max<s64>(end - std::max(written, start), 0)),
+                                       std::memory_order_relaxed);
+        }
+    }
     stats.waits.fetch_add(1, std::memory_order_relaxed);
     stats.ns.fetch_add(static_cast<u64>(end - start), std::memory_order_relaxed);
     stats.sleeps.fetch_add(sleeps, std::memory_order_relaxed);
@@ -190,6 +248,10 @@ public:
 };
 
 } // Anonymous namespace
+
+s64 Detail::TraceNow() {
+    return NowNs();
+}
 
 void Detail::WakeSleepers() {
     WakeByAddressAll(&g_label_epoch);

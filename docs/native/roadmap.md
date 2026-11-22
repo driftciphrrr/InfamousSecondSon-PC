@@ -75,3 +75,23 @@ current path, the lever is the per-draw rebind cost.
 - `INFAMOUS_GPU_PROFILE`: GPU time per shader hash.
 - `INFAMOUS_REPEAT_TIMING=1`: the draw recorder's time by part ("Repeat timing per frame").
 - The `Readbacks:` lines: which memory the game waits for.
+
+## Ceilings of native passes (RTX 5060, 11-22)
+
+Before taking a pass over, its draws were removed in every other 10 s window of an unattended
+run (the game reaches play on its own), to see the most a native version could save:
+
+- **Sun shadow casters** (`INFAMOUS_AB=shadow_casters`, `src/core/native_shadows.cpp`). In
+  CUSA00223 the cascades go through 0x442ba0, which draws its casters with the general list
+  draw 0x198670 (return address 0x442d3e); the 0x43c490 / 0x198bc0 path in RESEARCH_NOTES
+  doesn't run. Skipped at the game's call: ~1000 fewer draws a frame, 101.1 fps with them vs
+  102.2 without (8/9 windows).
+- **Scene pass P451** (ps 0x6353e48b, dropped on the GPU command thread before the draw pipe;
+  a throwaway change, not kept): ~200 draws a frame in that scene, 94.0 fps with them vs 91.1
+  without (8/9 windows).
+
+Neither moved the frame rate beyond noise, and the draw recording thread stayed ~92-95% busy
+either way, with the game's main thread at 80-88%. So fps is not set by how many draws are
+recorded right now: taking passes over natively for speed alone doesn't pay until the cause of
+that fixed load is found (what the recording thread is busy with when it has fewer draws, and
+the game main thread's waits: 19% on particle compute labels, 15% on the frame before).

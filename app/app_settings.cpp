@@ -68,10 +68,17 @@ GpuInfo LargestGpu() {
 
 namespace AutoQuality = Common::AutoQuality;
 
-constexpr QualityPreset LowestPreset{"lowest", "50", "low", "reduced", true, "medium"};
-constexpr QualityPreset LowPreset{"low", "67", "medium", "reduced", true};
+constexpr QualityPreset LowestPreset{"lowest", "50", "low", "reduced", true, "medium", "low"};
+constexpr QualityPreset LowPreset{"low", "67", "medium", "reduced", true, "high", "medium"};
 constexpr QualityPreset MediumPreset{"medium", "85", "medium", "reduced", true};
 constexpr QualityPreset HighPreset{"high", "100", "high", "reduced", false};
+/// Exactly as on PS4: the game's shadow map, textures, distances and reflections at full size.
+constexpr QualityPreset OriginalPreset{"original", "100", "medium", "full", false, "high", "high",
+                                       "medium", "original", "off"};
+/// Everything past PS4: 8192 sun shadows with every caster, full textures with 16x filtering,
+/// twice the detail distance, the finest reflections. For fast PCs.
+constexpr QualityPreset EpicPreset{"epic",   "100",  "epic",  "full",  false,
+                                   "epic",   "epic", "epic",  "vivid", "medium"};
 constexpr std::array<const QualityPreset*, 4> Levels{&LowestPreset, &LowPreset, &MediumPreset,
                                                      &HighPreset};
 
@@ -257,6 +264,12 @@ std::string ShadowDetailLevel(std::string_view value) {
                                                                                       : "";
 }
 
+std::string LodDetailLevel(std::string_view value) {
+    const std::string level = Lower(Trim(value));
+    return level == "low" || level == "medium" || level == "high" || level == "epic" ? level
+                                                                                      : "";
+}
+
 std::string TextureDetailLevel(std::string_view value) {
     const std::string level = Lower(Trim(value));
     if (level == "full") {
@@ -269,6 +282,11 @@ std::string TextureDetailLevel(std::string_view value) {
 std::optional<QualityPreset> PresetFor(std::string_view quality) {
     const auto value = Lower(Trim(quality));
     for (const QualityPreset* preset : Levels) {
+        if (value == preset->name) {
+            return *preset;
+        }
+    }
+    for (const QualityPreset* preset : {&OriginalPreset, &EpicPreset}) {
         if (value == preset->name) {
             return *preset;
         }
@@ -435,6 +453,13 @@ void Settings::ApplyQualityPreset() {
     values["shadow_detail"] = preset->shadow_detail;
     values["reflection_detail"] = preset->reflection_detail;
     values["texture_detail"] = preset->texture_detail;
+    values["lod_detail"] = preset->lod_detail;
+    values["ssr_quality"] = preset->ssr_quality;
+    // Only the presets standing for a look set it; the others leave the player's choice.
+    if (std::string_view{preset->name} == "original" || std::string_view{preset->name} == "epic") {
+        values["color_grading"] = preset->color_grading;
+        values["image_sharpening"] = preset->image_sharpening;
+    }
     // Below native the game's frame is softer: FSR upscales it to the window and sharpens it.
     if (preset->fsr) {
         values["fsr"] = "true";
@@ -452,10 +477,11 @@ void Settings::ApplyQualityPreset() {
     values["draw_thread"] = "true";
     values["front_lookup"] = "true";
     LOG_INFO(Config,
-             "Quality: {}{} (render resolution {}%, shadows {}, textures {}, reflections {}; {} "
-             "CPU threads)",
+             "Quality: {}{} (render resolution {}%, shadows {}, textures {}, detail {}, reflections {}; "
+             "{} CPU threads)",
              preset->name, is_auto ? " (auto)" : "", preset->render_resolution,
-             preset->shadow_detail, preset->texture_detail, preset->reflection_detail,
+             preset->shadow_detail, preset->texture_detail, preset->lod_detail,
+             preset->reflection_detail,
              std::thread::hardware_concurrency());
 }
 
@@ -494,6 +520,33 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     }
     // host_passes = post_blur,... (or all) makes those game passes natively; host_pass_probe =
     // <ps hash>[@<rt0 address>] fills that pass's target with magenta (pass_replace.h).
+    // color_grading = original | vivid | cinematic and image_sharpening = off | low | medium |
+    // high: the look of the displayed frame (HostPasses::PostProcessingPass).
+    for (const auto& [key, env] : {std::pair{"color_grading", "INFAMOUS_COLOR_GRADING"},
+                                   std::pair{"image_sharpening", "INFAMOUS_SHARPENING"}}) {
+        if (const auto it = values.find(key); it != values.end() && !std::getenv(env)) {
+            _putenv_s(env, Lower(Trim(it->second)).c_str());
+        }
+    }
+    // ssr_quality = off | low | medium | high | epic: the reflections' trace, made natively
+    // (PassReplace RunSsrTrace, the same as the game's at medium), so its quality can change.
+    // The native trace is added to host_passes for that.
+    {
+        const auto it = values.find("ssr_quality");
+        const std::string level = it != values.end() ? Lower(Trim(it->second)) : "medium";
+        if (level != "off" && level != "low" && level != "medium" && level != "high" &&
+            level != "epic") {
+            LOG_WARNING(Config, "settings.ini: ssr_quality = {} isn't valid (off, low, medium, "
+                                "high or epic), left medium",
+                        level);
+        } else if (!std::getenv("INFAMOUS_SSR_QUALITY")) {
+            _putenv_s("INFAMOUS_SSR_QUALITY", level.c_str());
+        }
+        auto& passes = values["host_passes"];
+        if (passes != "all" && ("," + passes + ",").find(",ssr_trace,") == std::string::npos) {
+            passes = passes.empty() ? "ssr_trace" : passes + ",ssr_trace";
+        }
+    }
     for (const auto& [key, env] : {std::pair{"host_passes", "INFAMOUS_HOST_PASSES"},
                                    std::pair{"host_pass_probe", "INFAMOUS_HOST_PASS_PROBE"}}) {
         if (const auto it = values.find(key);
@@ -799,37 +852,77 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         }
     }
     // shadow_detail = low | medium | high | epic: the sun shadow map's resolution (1024, the
-    // game's 2048, 4096, 8192 on the host: Render::SunShadowScale) and the small opaque casters
-    // left out of its far cascade, the biggest share of draws in city views from up high (under
-    // 400 | 200 | 100 triangles; epic draws them all). Values of builds before 11-22 (full,
+    // game's 2048, 4096, 8192 on the host: Render::SunShadowScale), the spot lights' map (four
+    // layers: 1024, 2048, 2048, 4096: Render::SpotShadowScale) and the small opaque casters left
+    // out of the sun's far cascade, the biggest share of draws in city views from up high (under
+    // 200 | 200 | 50 triangles; epic draws them all). Values of builds before 11-22 (full,
     // reduced, lowest) are taken as the nearest level (ShadowDetailLevel).
     if (const auto it = values.find("shadow_detail"); it != values.end()) {
         const std::string level = ShadowDetailLevel(it->second);
-        const auto set = [](const char* resolution, const char* triangles) {
+        const auto set = [&](const char* resolution, const char* spot, const char* triangles) {
             if (!std::getenv("INFAMOUS_SHADOW_RES")) {
                 _putenv_s("INFAMOUS_SHADOW_RES", resolution);
+            }
+            if (spot && !std::getenv("INFAMOUS_SPOT_SHADOW_RES")) {
+                _putenv_s("INFAMOUS_SPOT_SHADOW_RES", spot);
             }
             if (triangles && !std::getenv("INFAMOUS_SHADOW_CULL")) {
                 _putenv_s("INFAMOUS_SHADOW_CULL", triangles);
             }
         };
         if (level == "low") {
-            set("1024", "400");
+            // 200 as medium: at 800, buildings' shadows popped in and out as they moved between
+            // detail levels across the count (11-22). Low saves through the smaller maps instead.
+            // The sun's map stays the game's 2048: the game moves it in steps of one of its 2048
+            // texels, half a texel at 1024, so every step shifted the shadow edges (11-22).
+            set("2048", "1024", "200"); // as PC settings' live change (pc_settings_layer.cpp)
         } else if (level == "medium") {
-            set("2048", "200");
+            set("2048", nullptr, "200");
         } else if (level == "high") {
-            set("4096", "100");
+            set("4096", nullptr, "50");
         } else if (level == "epic") {
-            set("8192", nullptr);
+            // 8192 sun (256 MB) and 4096 spot lights (256 MB): for 8 GB graphics cards and up.
+            set("8192", "4096", nullptr);
         } else {
             LOG_WARNING(Config, "settings.ini: shadow_detail = {} isn't valid (low, medium, "
                                 "high or epic), left as the game draws it",
                         it->second);
         }
         if (!level.empty()) {
-            LOG_INFO(Config, "Shadows: {} (sun shadow map {})", level,
-                     std::getenv("INFAMOUS_SHADOW_RES"));
+            const char* spot = std::getenv("INFAMOUS_SPOT_SHADOW_RES");
+            LOG_INFO(Config, "Shadows: {} (sun shadow map {}, spot lights {}, far casters under "
+                             "{} triangles left out)",
+                     level, std::getenv("INFAMOUS_SHADOW_RES"), spot ? spot : "2048",
+                     std::getenv("INFAMOUS_SHADOW_CULL") ? std::getenv("INFAMOUS_SHADOW_CULL")
+                                                         : "0");
         }
+    }
+    // lod_detail = low | medium | high | epic: how far away the game keeps its detailed models,
+    // lights and small objects before switching to simpler ones or fading them out (x0.8, x0.9,
+    // the game's own, x2.0: MemoryPatcher LodScale). Higher means less pop-in but more draws.
+    if (const auto it = values.find("lod_detail"); it != values.end()) {
+        const std::string level = LodDetailLevel(it->second);
+        // Low and medium only a little nearer: x0.5 looked far too bare (11-22).
+        const char* scale = level == "low"      ? "0.8"
+                            : level == "medium" ? "0.9"
+                            : level == "high"   ? "1.0"
+                            : level == "epic"   ? "2.0"
+                                                : nullptr;
+        if (!scale) {
+            LOG_WARNING(Config, "settings.ini: lod_detail = {} isn't valid (low, medium, high "
+                                "or epic), left high",
+                        it->second);
+        } else if (!std::getenv("INFAMOUS_LOD_SCALE")) {
+            _putenv_s("INFAMOUS_LOD_SCALE", scale);
+        }
+    }
+    // feedback_layout = off goes back to switching targets the game samples while drawing to
+    // them between layouts, on GPUs without per-draw feedback loops (AMD): on (the default)
+    // builds every pipeline for feedback loops instead. For comparing on a Radeon.
+    if (const auto it = values.find("feedback_layout");
+        it != values.end() && Lower(it->second) == "off" &&
+        !std::getenv("INFAMOUS_FEEDBACK_LAYOUT_ALONE")) {
+        _putenv_s("INFAMOUS_FEEDBACK_LAYOUT_ALONE", "0");
     }
     // texture_detail = low | medium samples the game's large textures from two | one mip levels
     // down (a quarter | half the size each side): less texture bandwidth on slower graphics

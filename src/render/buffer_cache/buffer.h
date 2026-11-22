@@ -59,7 +59,9 @@ struct UniqueBuffer {
         : device{other.device}, buffer{std::exchange(other.buffer, VK_NULL_HANDLE)},
           bda_addr{std::exchange(other.bda_addr, 0)}, bda_size{std::exchange(other.bda_size, 0)},
           allocator{std::exchange(other.allocator, VK_NULL_HANDLE)},
-          allocation{std::exchange(other.allocation, VK_NULL_HANDLE)} {}
+          allocation{std::exchange(other.allocation, VK_NULL_HANDLE)},
+          tally{std::exchange(other.tally, -1)}, tally_bytes{std::exchange(other.tally_bytes, 0)} {
+    }
 
     UniqueBuffer& operator=(UniqueBuffer&& other) noexcept {
         if (this != &other) {
@@ -70,6 +72,8 @@ struct UniqueBuffer {
             bda_size = std::exchange(other.bda_size, 0);
             allocator = std::exchange(other.allocator, VK_NULL_HANDLE);
             allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
+            tally = std::exchange(other.tally, -1);
+            tally_bytes = std::exchange(other.tally_bytes, 0);
         }
         return *this;
     }
@@ -85,7 +89,13 @@ struct UniqueBuffer {
     u64 bda_size{};
     VmaAllocator allocator;
     VmaAllocation allocation{};
+    /// Its entry in the video memory tally by name (DescribeBufferVram), -1 for none.
+    int tally = -1;
+    u64 tally_bytes = 0;
 };
+
+/// Video memory held by buffers, by name (largest first), for the VRAM log line.
+std::string DescribeBufferVram();
 
 struct Buffer {
     explicit Buffer(const Render::Vk::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,

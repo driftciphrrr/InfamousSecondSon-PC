@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <memory>
 #include <vector>
@@ -31,6 +32,10 @@ struct StagingBufferRef {
         buffer->Invalidate(offset, size);
     }
 };
+
+/// Bytes the staging pool holds by MemoryType (DeviceLocal, HostUncached, HostCached), for the
+/// VRAM log line. Updated each frame.
+extern std::array<std::atomic<u64>, 3> g_staging_bytes;
 
 class StagingBufferPool {
 public:
@@ -75,8 +80,9 @@ private:
     StagingBufferRef RequestLarge(u64 size, Render::MemoryType type, bool deferred,
                                   bool unsynchronized);
 
-    void TrimRing(Ring& ring);
-    void TrimLarge(std::vector<LargeBuffer>& cache);
+    /// vram: the type's memory is video memory (DeviceLocal), given back sooner.
+    void TrimRing(Ring& ring, bool vram);
+    void TrimLarge(std::vector<LargeBuffer>& cache, bool vram);
 
     void PublishStats() const;
 

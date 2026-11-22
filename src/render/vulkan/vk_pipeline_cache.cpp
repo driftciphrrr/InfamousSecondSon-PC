@@ -24,6 +24,7 @@
 #include "shader_translator/info.h"
 #include "shader_translator/recompiler.h"
 #include "shader_translator/runtime_info.h"
+#include "common/ab_test.h" // DIAG
 #include "render/amdgpu/liverpool.h"
 #include "render/buffer_cache/buffer.h"
 #include "render/host_shaders/debris_light_walk_vert.h"
@@ -1955,8 +1956,12 @@ void PipelineCache::BindPatchScratch(std::vector<u32>& code) {
             if (counters) {
                 std::thread([data = scratch->mapped_data.data() + 8_MB] {
                     auto* c = reinterpret_cast<std::atomic<u32>*>(data);
+                    c[9] = 1; // DIAG: counting on
                     for (;;) {
-                        std::this_thread::sleep_for(std::chrono::seconds(10));
+                        for (int t = 0; t < 100; ++t) { // DIAG: walk cap in A/B phase B
+                            c[8] = Common::AbTest::Tests("walk") && Common::AbTest::PhaseB() ? 2 : 0;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        }
                         u32 v[8];
                         for (int k = 0; k < 8; ++k) {
                             v[k] = c[k].exchange(0);
@@ -1999,7 +2004,7 @@ std::optional<std::vector<u32>> PipelineCache::GetGameShader(u64 hash, Shader::H
         GameShader{0x3ab1ca58, Shader::HwStage::Vertex, 0xd4013609a3c0d17full,
                    std::span<const u32>{DEBRIS_LIGHT_WALK_V100_VERT}},
     };
-    if (!enabled) {
+    if (!enabled || !instance.SupportsVertexPatchScratch()) {
         return std::nullopt;
     }
     // A shader may have several entries, one for each translation it was written from.
@@ -2016,6 +2021,15 @@ std::optional<std::vector<u32>> PipelineCache::GetGameShader(u64 hash, Shader::H
         }
         if (*fnv != shader.translated_fnv) {
             continue;
+        }
+        // Compare the smoke lighting in a fixed scene without changing debris, DLSS or readbacks.
+        if (hash == 0xbbd2d927) {
+            const char* value = std::getenv("INFAMOUS_PARTICLE_LIGHT_WALK");
+            if (value && value[0] == '0') {
+                LOG_INFO(Render_Vulkan, "Smoke lighting: original translated vertex shader");
+                return std::nullopt;
+            }
+            LOG_INFO(Render_Vulkan, "Smoke lighting: native vertex shader with validated probe hints");
         }
         std::vector<u32> code{shader.code.begin(), shader.code.end()};
         BindPatchScratch(code);

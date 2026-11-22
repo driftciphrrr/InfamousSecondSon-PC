@@ -353,6 +353,22 @@ bool InEngineScene() {
     return ReadHolds().hands_off > 0;
 }
 
+bool InChoiceScene() {
+    const Holds holds = ReadHolds();
+    // Logged when it changes at a click: the first karma choice (the tribe or Delsin) showed
+    // left click for R2 and didn't take it, with hands-off not set (tester, 11-21).
+    static s32 last_hands_off = -1, last_hide_ui = -1;
+    if (holds.hands_off != last_hands_off || holds.hide_ui != last_hide_ui) {
+        last_hands_off = holds.hands_off;
+        last_hide_ui = holds.hide_ui;
+        LOG_INFO(Kernel_Fs, "Left click in gameplay: hands-off {}, hide-UI {}", holds.hands_off,
+                 holds.hide_ui);
+    }
+    // hide-UI alone isn't taken yet: if it is also set in play, every melee click would fire
+    // R2 as well. The log line above tells whether the choice sets it. R is R2 meanwhile.
+    return holds.hands_off > 0;
+}
+
 void NoteChoiceInput() {
     g_choice_input.store(true, std::memory_order_relaxed);
 }

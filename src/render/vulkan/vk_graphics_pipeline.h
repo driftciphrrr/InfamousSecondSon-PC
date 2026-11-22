@@ -93,6 +93,10 @@ public:
                      bool preloading, PipelineCompiler* compiler);
     ~GraphicsPipeline();
 
+    bool HasHostPassCandidate() const noexcept {
+        return host_pass_candidate;
+    }
+
     const Shader::Gcn::FetchShaderData& GetFetchShader() const noexcept {
         return fetch_shader;
     }
@@ -127,6 +131,7 @@ private:
 
 private:
     GraphicsPipelineKey key;
+    bool host_pass_candidate{};
     Shader::Gcn::FetchShaderData fetch_shader{};
 };
 

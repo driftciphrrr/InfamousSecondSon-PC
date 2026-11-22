@@ -612,8 +612,8 @@ std::vector<Page> MakePages(int refresh) {
               "Auto picks from your graphics card and processor, then steps up or down by how "
               "the last session ran.",
               Kind::Choice,
-              {"auto", "lowest", "low", "medium", "high", "custom"},
-              {"Auto", "Lowest", "Low", "Medium", "High", "Custom"},
+              {"auto", "lowest", "low", "medium", "high", "original", "epic", "custom"},
+              {"Auto", "Lowest", "Low", "Medium", "High", "Original (PS4)", "Epic", "Custom"},
               "auto"},
              {"Advanced", "frames_in_flight", "Frames in flight",
               "The game builds the next frame while the last one is still being turned into "
@@ -636,21 +636,50 @@ std::vector<Page> MakePages(int refresh) {
              {"Graphics", "hdr", "HDR", "On displays that support it.", Kind::Bool, {}, {},
               "false"},
              {"Graphics", "shadow_detail", "Shadow quality",
-              "The sun's shadow map at 1024 (low), 2048 (medium, as on PS4), 4096 (high) or "
-              "8192 (epic). Below epic, small objects far away cast no shadow: fewer draws from "
-              "up high.",
+              "Low: 1024 lamp shadows, small far objects cast none. Medium: as "
+              "on PS4 (2048). High: 4096 sun, crisp. Epic: 8192 sun and 4096 lamps, every "
+              "object casts a shadow (8 GB graphics card).",
               Kind::Choice,
               {"low", "medium", "high", "epic"},
               {"Low", "Medium", "High", "Epic"},
               "medium"},
              {"Graphics", "texture_detail", "Texture quality",
-              "Low / medium draw large surface textures at a quarter / half size each side: "
-              "lighter on slower graphics cards. High is as on PS4; epic adds 16x anisotropic "
-              "filtering.",
+              "Low: the largest textures at 256, others at 512, 2x filtering. Medium: only the largest at half "
+              "size, 4x. High: as on PS4. Epic: full size with 16x anisotropic and trilinear "
+              "filtering everywhere.",
               Kind::Choice,
               {"low", "medium", "high", "epic"},
               {"Low", "Medium", "High", "Epic"},
               "high"},
+             {"Graphics", "lod_detail", "Level of detail",
+              "How far buildings, props and lights keep their detailed models: a little nearer "
+              "(low, medium), as on PS4 (high) or twice as far (epic: least pop-in, most CPU "
+              "work).",
+              Kind::Choice,
+              {"low", "medium", "high", "epic"},
+              {"Low", "Medium", "High", "Epic"},
+              "high"},
+             {"Graphics", "ssr_quality", "Reflection quality",
+              "Screen-space reflections on wet streets, water and glass: off, low, medium (as "
+              "on PS4), high (finer, further) or epic (finest, furthest).",
+              Kind::Choice,
+              {"off", "low", "medium", "high", "epic"},
+              {"Off", "Low", "Medium", "High", "Epic"},
+              "medium"},
+             {"Graphics", "color_grading", "Colour grading",
+              "Original: the game's colours. Vivid: richer colour and a little more contrast. "
+              "Cinematic: deeper contrast, cool shadows and warm highlights.",
+              Kind::Choice,
+              {"original", "vivid", "cinematic"},
+              {"Original", "Vivid", "Cinematic"},
+              "original"},
+             {"Graphics", "image_sharpening", "Image sharpening",
+              "Sharpens fine detail in the final picture: textures and edges look crisper. Higher "
+              "is stronger.",
+              Kind::Choice,
+              {"off", "low", "medium", "high"},
+              {"Off", "Low", "Medium", "High"},
+              "off"},
              {"Graphics", "reflection_detail", "Reflections",
               "Small objects left out of water and glass reflections at reduced.", Kind::Choice,
               {"full", "reduced"},
@@ -998,9 +1027,10 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
         std::string value = ini.Get(o.key).value_or(o.fallback);
         // Levels written by builds before 11-22 (full, reduced, lowest) shown as they apply.
         const std::string_view key{o.key};
-        if (key == "shadow_detail" || key == "texture_detail") {
-            const std::string level =
-                key == "shadow_detail" ? ShadowDetailLevel(value) : TextureDetailLevel(value);
+        if (key == "shadow_detail" || key == "texture_detail" || key == "lod_detail") {
+            const std::string level = key == "shadow_detail"    ? ShadowDetailLevel(value)
+                                      : key == "texture_detail" ? TextureDetailLevel(value)
+                                                                : LodDetailLevel(value);
             value = level.empty() ? std::string{o.fallback} : level;
         }
         return value;
@@ -1052,7 +1082,11 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
              {std::pair{"render_resolution", preset.render_resolution},
               std::pair{"shadow_detail", preset.shadow_detail},
               std::pair{"reflection_detail", preset.reflection_detail},
-              std::pair{"texture_detail", preset.texture_detail}}) {
+              std::pair{"texture_detail", preset.texture_detail},
+              std::pair{"lod_detail", preset.lod_detail},
+              std::pair{"ssr_quality", preset.ssr_quality},
+              std::pair{"color_grading", preset.color_grading},
+              std::pair{"image_sharpening", preset.image_sharpening}}) {
             if (const Option* o = find_option(key)) {
                 ini.Set(o->section, o->key, value, o->help);
             }
@@ -1073,8 +1107,9 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
                 write_preset(*preset);
             }
         } else if (key == "render_resolution" || key == "shadow_detail" ||
-                   key == "reflection_detail" ||
-                   key == "texture_detail") {
+                   key == "reflection_detail" || key == "texture_detail" ||
+                   key == "lod_detail" || key == "ssr_quality" || key == "color_grading" ||
+                   key == "image_sharpening") {
             if (const Option* q = find_option("quality")) {
                 ini.Set(q->section, q->key, "custom", q->help);
             }

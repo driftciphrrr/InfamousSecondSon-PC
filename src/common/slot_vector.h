@@ -98,6 +98,11 @@ public:
         return capacity - free_list.size();
     }
 
+    /// Ids 0 up to this may be allocated (IsAllocated tells).
+    u32 Capacity() const noexcept {
+        return capacity;
+    }
+
 private:
     void SetStorageBit(u32 index) noexcept {
         stored_bitset[index / 64] |= u64(1) << (index % 64);

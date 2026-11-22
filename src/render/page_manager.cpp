@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -12,12 +14,14 @@
 #include <immintrin.h>
 #include <utility>
 #include <boost/container/small_vector.hpp>
+#include "common/ab_test.h"
 #include "common/adaptive_mutex.h"
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/div_ceil.h"
 #include "common/error.h"
 #include "common/logging/log.h"
+#include "common/memory_patcher.h"
 #include "common/multi_level_page_table.h"
 #include "common/perf_profiler.h"
 #include "common/signal_context.h"
@@ -484,6 +488,95 @@ struct SignalImpl : public PageManager::Impl {
             Common::Perf::Count(count);
             Common::Perf::Count(bytes, size);
         }
+        if (gpu_thread && ProtectTallyOn()) [[unlikely]] {
+            const auto start = std::chrono::steady_clock::now();
+            ProtectNow(address, size, perms);
+            TallyProtect(perms, size, std::chrono::steady_clock::now() - start);
+            return;
+        }
+        ProtectNow(address, size, perms);
+    }
+
+    /// INFAMOUS_PROTECT_TALLY=1: the GPU-side thread's protection changes by what it was doing
+    /// (ProtectSource) and kind, logged every 600 frames.
+    static bool ProtectTallyOn() {
+        static const bool on = [] {
+            const char* env = std::getenv("INFAMOUS_PROTECT_TALLY");
+            return env && env[0] == '1';
+        }();
+        return on;
+    }
+
+    static void TallyProtect(Core::MemoryPermission perms, size_t size,
+                             std::chrono::steady_clock::duration took) {
+        struct Cell {
+            u64 calls = 0;
+            u64 bytes = 0;
+            u64 ns = 0;
+        };
+        static constexpr u32 Kinds = 3; // write protect, read protect, unprotect
+        static std::array<std::array<Cell, Kinds>, static_cast<size_t>(ProtectSource::Count)> cells{};
+        static u64 last_frame = 0;
+        const bool can_read = True(perms & Core::MemoryPermission::Read);
+        const bool can_write = True(perms & Core::MemoryPermission::Write);
+        const u32 kind = can_write ? 2 : can_read ? 0 : 1;
+        auto& cell = cells[static_cast<size_t>(t_protect_source)][kind];
+        // Where the "other" ones come from: their call stacks as module offsets, the commonest
+        // logged with the tally (llvm-symbolizer --obj=InfamousSecondSon.exe 0x<offset>).
+        static std::map<std::array<u64, 6>, u64> stacks;
+        if (t_protect_source == ProtectSource::Other && kind == 0) {
+            void* frames[10]{};
+            const u16 got = RtlCaptureStackBackTrace(2, 10, frames, nullptr);
+            static const u64 base = reinterpret_cast<u64>(GetModuleHandleW(nullptr));
+            std::array<u64, 6> key{};
+            for (u16 i = 0, n = 0; i < got && n < key.size(); ++i) {
+                key[n++] = reinterpret_cast<u64>(frames[i]) - base;
+            }
+            ++stacks[key];
+        }
+        ++cell.calls;
+        cell.bytes += size;
+        cell.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(took).count();
+        const u64 frame = Common::Perf::FrameNumber();
+        if (last_frame == 0) {
+            last_frame = frame;
+            return;
+        }
+        if (frame < last_frame + 600) {
+            return;
+        }
+        const double frames = static_cast<double>(frame - last_frame);
+        last_frame = frame;
+        static constexpr const char* Sources[] = {"other",          "draw read",
+                                                  "draw written",   "draw window",
+                                                  "dispatch read",  "dispatch written",
+                                                  "dispatch window"};
+        static constexpr const char* KindNames[] = {"write prot", "read prot", "unprot"};
+        std::string text;
+        for (size_t s = 0; s < cells.size(); ++s) {
+            for (u32 k = 0; k < Kinds; ++k) {
+                auto& c = cells[s][k];
+                if (c.calls == 0) {
+                    continue;
+                }
+                text += fmt::format("{}{} {}: {:.1f} calls {:.2f} MB {:.3f} ms", text.empty() ? "" : "; ",
+                                    Sources[s], KindNames[k], c.calls / frames,
+                                    c.bytes / frames / 1048576.0, c.ns / frames / 1e6);
+                c = {};
+            }
+        }
+        LOG_INFO(Render, "Protect tally per frame: {}", text);
+        std::vector<std::pair<std::array<u64, 6>, u64>> top(stacks.begin(), stacks.end());
+        stacks.clear();
+        std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second > b.second; });
+        for (size_t i = 0; i < std::min<size_t>(top.size(), 6); ++i) {
+            const auto& s = top[i].first;
+            LOG_INFO(Render, "Protect tally stack {:.1f}/frame: {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}",
+                     top[i].second / frames, s[0], s[1], s[2], s[3], s[4], s[5]);
+        }
+    }
+
+    static void ProtectNow(VAddr address, size_t size, Core::MemoryPermission perms) {
         auto* memory = Core::Memory::Instance();
         auto& impl = memory->GetAddressSpace();
         if (perms == Core::MemoryPermission::Write) [[unlikely]] {
@@ -511,8 +604,17 @@ struct SignalImpl : public PageManager::Impl {
             rasterizer->DrainDrawPipe();
         }
         if (Common::IsWriteError(context)) {
+            const VAddr arena_lo = Render::g_particle_arena_lo.load(std::memory_order_relaxed);
+            const VAddr arena_hi = Render::g_particle_arena_hi.load(std::memory_order_relaxed);
+            const bool in_arena = !is_gpu_thread && addr >= arena_lo && addr < arena_hi;
+            const bool dead = in_arena && Render::InParticleDeadHalf(addr, size);
+            const auto started = std::chrono::steady_clock::now();
             if (!rasterizer->InvalidateMemory(addr, size, is_gpu_thread)) {
                 return false;
+            }
+            if (in_arena) {
+                CountArenaWriteFault(context, addr, arena_lo, dead,
+                                     std::chrono::steady_clock::now() - started);
             }
             if (!is_gpu_thread) {
                 CountWriteFault(addr);
@@ -555,6 +657,101 @@ struct SignalImpl : public PageManager::Impl {
         }
         recent[page % NumEntries].store(page << 16 | frame, std::memory_order_relaxed);
         CountFaultBlock(addr);
+    }
+
+    /// The game's write faults in the particle arena, by where in a half they land, which half,
+    /// and the game code making them, the costliest named every 600 frames. On a GPU-limited
+    /// machine (11-17) one 64 KB block at the same place in both halves took about half the main
+    /// thread's waits for copies back: this says whether those writes are the refill of the dead
+    /// half (whose GPU data needn't be waited for) or writes to GPU output the game still uses.
+    static void CountArenaWriteFault(void* context, VAddr addr, VAddr arena_lo, bool dead,
+                                     std::chrono::steady_clock::duration took) {
+        static constexpr u64 ReportFrames = 600;
+        static constexpr u64 Half = 0x1E00000ULL;
+        struct Key {
+            u64 block;   // 64 KB block offset within its half
+            u64 code;    // eboot offset of the faulting code, or of the nearest caller in it
+            u8 half;     // 0 the half being refilled, 1 the other, 2 unknown
+            u8 dead;     // the refilled half was still marked dead at the fault
+            u8 direct;   // the faulting instruction itself is in the eboot
+            auto operator<=>(const Key&) const = default;
+        };
+        struct Entry {
+            u64 faults = 0;
+            u64 ns = 0;
+        };
+        static std::mutex mutex;
+        static std::map<Key, Entry> entries;
+        static u64 last_report = 0;
+
+        const uintptr_t eboot = MemoryPatcher::g_eboot_address;
+        const u64 eboot_size = MemoryPatcher::g_eboot_image_size;
+        const auto in_eboot = [&](u64 value) {
+            return eboot != 0 && value >= eboot && value < eboot + eboot_size;
+        };
+        Key key{};
+        const u64 offset = addr - arena_lo;
+        key.block = (offset % Half) & ~u64{0xFFFF};
+        const VAddr refill = Render::g_particle_refill_half.load(std::memory_order_relaxed);
+        key.half = refill == 0 ? 2 : (addr >= refill && addr < refill + Half ? 0 : 1);
+        key.dead = dead;
+        const u64 rip = reinterpret_cast<u64>(Common::GetRip(context));
+        if (in_eboot(rip)) {
+            key.code = rip - eboot;
+            key.direct = 1;
+        } else {
+            // A library copy (memcpy): the first return address on the stack into the eboot.
+            const auto* stack = reinterpret_cast<const u64*>(
+                static_cast<EXCEPTION_POINTERS*>(context)->ContextRecord->Rsp);
+            for (int i = 0; stack && i < 32; ++i) {
+                if (in_eboot(stack[i])) {
+                    key.code = stack[i] - eboot;
+                    break;
+                }
+            }
+        }
+
+        const u64 frame = Common::Perf::FrameNumber();
+        std::scoped_lock lock{mutex};
+        auto& entry = entries[key];
+        ++entry.faults;
+        entry.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(took).count();
+        if (last_report == 0) {
+            last_report = frame;
+            return;
+        }
+        if (frame < last_report + ReportFrames) {
+            return;
+        }
+        const double frames = static_cast<double>(frame - last_report);
+        last_report = frame;
+        std::vector<std::pair<Key, Entry>> top(entries.begin(), entries.end());
+        entries.clear();
+        u64 total_ns = 0;
+        u64 total_faults = 0;
+        for (const auto& [k, e] : top) {
+            total_ns += e.ns;
+            total_faults += e.faults;
+        }
+        const size_t shown = std::min<size_t>(top.size(), 8);
+        std::partial_sort(top.begin(), top.begin() + shown, top.end(),
+                          [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+        static constexpr const char* HalfNames[] = {"refilled", "other", "unknown"};
+        std::string text;
+        for (size_t i = 0; i < shown; ++i) {
+            const auto& [k, e] = top[i];
+            text += fmt::format("{}+{:#x} {} half{}, eboot+{:#x}{}: {:.2f} a frame, {:.2f} ms "
+                                "a frame",
+                                i ? "; " : "", k.block, HalfNames[k.half],
+                                k.dead ? " (dead)" : "", k.code, k.direct ? "" : " (caller)",
+                                static_cast<double>(e.faults) / frames,
+                                static_cast<double>(e.ns) / frames / 1e6);
+        }
+        LOG_INFO(Render,
+                 "Particle arena write faults: {:.1f} a frame, {:.2f} ms a frame; by place in "
+                 "a half, half, code: {}",
+                 static_cast<double>(total_faults) / frames,
+                 static_cast<double>(total_ns) / frames / 1e6, text);
     }
 
     /// Game write faults by 64 KB block, the busiest named every 600 frames: says which memory
@@ -641,7 +838,10 @@ struct SignalImpl : public PageManager::Impl {
         const u32 frame = static_cast<u32>(Common::Perf::FrameNumber());
         auto& seen = faulted_in[(addr / Block) % faulted_in.size()];
         const u32 last = seen.exchange(frame, std::memory_order_relaxed);
-        const u64 open = grow && in_heap && last != 0 && frame - last <= 2 ? GrownBlock : Block;
+        const u64 open = grow && AB_TEST_ON("heap_block_grow") && in_heap && last != 0 &&
+                                 frame - last <= 2
+                             ? GrownBlock
+                             : Block;
         const VAddr block = Common::AlignDown(addr, open);
         rasterizer->InvalidateBuffersAhead(block, open);
         if (open != Block) {

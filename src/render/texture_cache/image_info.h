@@ -108,5 +108,19 @@ u32 TextureMipDrop(const AmdGpu::Image& image, const Shader::ImageResource& desc
 /// spot lights' 2048x2048 D32 maps by the address in the game's own cascade T#.
 float SunShadowScale();
 bool IsSunShadowAtlas(const AmdGpu::DepthBuffer& buffer, u32 num_slices);
+/// The spot lights' shadow map (2048x2048 D32, 4 layers) on the host: 1024 with shadow_detail =
+/// low (0.5), 4096 with epic (2), else the game's 2048 (INFAMOUS_SPOT_SHADOW_RES).
+float SpotShadowScale();
+/// A depth target's host size over the guest's: the sun's or the spot lights' shadow map at
+/// shadow_detail's size, else 1. Both the image and the viewports of draws into it use it.
+float ShadowTargetScale(const AmdGpu::DepthBuffer& buffer, u32 num_slices);
+/// PC settings while playing: the sun's and spot lights' shadow map sizes (1024-8192), taken by
+/// the texture cache between submissions (TakeShadowScaleChange), which then drops both maps so
+/// they are made again at the new size.
+void RequestShadowSizes(u32 sun, u32 spot);
+bool TakeShadowScaleChange();
+/// The shadow maps' guest addresses once seen, else 0.
+VAddr SunShadowAtlasAddress();
+VAddr SpotShadowAtlasAddress();
 
 } // namespace Render

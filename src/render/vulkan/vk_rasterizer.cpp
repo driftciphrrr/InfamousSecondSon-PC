@@ -12,8 +12,10 @@
 
 #include "core/memory.h"
 #include "shader_translator/runtime_info.h"
+#include "common/scope_exit.h"
 #include "render/amdgpu/liverpool.h"
 #include "render/buffer_cache/buffer.h"
+#include "render/page_manager.h"
 #include "render/buffer_cache/buffer_cache.h"
 #include "render/buffer_cache/region_manager.h"
 #include "render/game_menu.h"
@@ -971,6 +973,12 @@ static std::pair<u32, u32> GetDrawOffsets(const AmdGpu::Regs& regs, const Shader
                                           const Shader::Gcn::FetchShaderData& fetch_shader);
 static u64 DrawProfileHash(const GraphicsPipeline* pipeline);
 
+u32 Rasterizer::DrawVertexOffset(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline) {
+    return GetDrawOffsets(regs, pipeline->GetStage(Shader::SwStage::Vertex),
+                          pipeline->GetFetchShader())
+        .first;
+}
+
 bool Rasterizer::TryRepeatDraw(const AmdGpu::Regs& regs, bool is_indexed, u32 index_offset,
                                std::optional<int>& early_cull,
                                const GraphicsPipeline*& looked_up) {
@@ -1298,14 +1306,10 @@ void Rasterizer::RememberRepeatDraw(const GraphicsPipeline* pipeline, bool is_in
             repeat_draw_off = true;
         }
     }
-    if (PassReplace::AnyEnabled()) [[unlikely]] {
-        // A replaced pass's draws, made the game's way in the A/B test's phase B, mustn't come
-        // back as repeat draws, which go past the replacement.
-        const auto* fs = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
-        if (fs && PassReplace::Covers(fs->pgm_hash)) {
-            last.valid = false;
-            return;
-        }
+    // Phase B draws must still reach replacement dispatch when phase A resumes.
+    if (pipeline->HasHostPassCandidate()) [[unlikely]] {
+        last.valid = false;
+        return;
     }
     bool written = false;
     for (const auto* stage : pipeline->GetStages()) {
@@ -2119,13 +2123,13 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
             const u64 now = __rdtsc();
             rasterizer->b_ticks[slot] += now - mark;
             ++rasterizer->b_counts[slot];
+            auto& total = Core::GameWaits::Detail::g_stage_b_ticks[slot];
+            total.store(total.load(std::memory_order_relaxed) + (now - mark),
+                        std::memory_order_relaxed);
             mark = now;
         }
     };
 
-            auto& total = Core::GameWaits::Detail::g_stage_b_ticks[slot];
-            total.store(total.load(std::memory_order_relaxed) + (now - mark),
-                        std::memory_order_relaxed);
     PipePacket packet;
     std::memcpy(&packet, data, sizeof(packet));
     const auto kind = static_cast<PipeKind>(packet.kind);
@@ -2499,8 +2503,9 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
         TraceSkip("D", "vertex shader in skip_vertex_shaders");
         return;
     }
-    if (PassReplace::AnyEnabled() &&
-        RunHostPass(pipeline, regs, &liverpool->ActiveCbExtent(0), liverpool->ActiveDbExtent()))
+    if (pipeline->HasHostPassCandidate() &&
+        RunHostPass(pipeline, regs, &liverpool->ActiveCbExtent(0), liverpool->ActiveDbExtent(),
+                    is_indexed, index_offset))
         [[unlikely]] {
         repeat_draw.valid = false;
         return;
@@ -2732,9 +2737,14 @@ void Rasterizer::DrawIndirectNow(bool is_indexed, const IndirectDraw& indirect) 
         const char* env = std::getenv("INFAMOUS_DIAG_DISCARD_VS");
         return env ? std::strtoull(env, nullptr, 16) : 0ull;
     }();
+    // With INFAMOUS_AB=vs_only as well, only in the A/B test's phase B: the GPU time a frame of
+    // the windows with and without rasterizing compared in one session.
     if (diag_discard_vs != 0 &&
-        pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash == diag_discard_vs) {
+        pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash == diag_discard_vs &&
+        (!Common::AbTest::Tests("vs_only") || !AB_TEST_ON("vs_only"))) {
         scheduler.GetDynamicState().SetRasterizerDiscardEnabled(true);
+        // The next draw sets it from its registers again, not from the memo.
+        dynamic_state_memo_valid = false;
     }
     scheduler.BeginRendering(state);
     RememberRenderState(pipeline, state);
@@ -2893,7 +2903,7 @@ void Rasterizer::DispatchDirectNow() {
     DispatchTick(3);
 
     vk::Pipeline handle = pipeline->Handle();
-    if (PassReplace::AnyEnabled()) [[unlikely]] {
+    if (PassReplace::ComputeEnabled()) [[unlikely]] {
         // A native shader on the game's layout and resources (host_passes/pass_replace.h).
         if (const vk::Pipeline native = PassReplace::ComputePipeline(
                 instance, cs, pipeline->GetLayout(),
@@ -2906,6 +2916,28 @@ void Rasterizer::DispatchDirectNow() {
     scheduler.GetDynamicState().BindComputePipeline(cmdbuf, handle);
     scheduler.ProfileWorkBegin();
     cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+    // Diagnosis for the smoke flicker: INFAMOUS_FULL_BARRIERS=1 makes everything after a
+    // dispatch wait for all of its memory writes, whatever the trackers say is needed.
+    static const bool full_barriers = [] {
+        const char* env = std::getenv("INFAMOUS_FULL_BARRIERS");
+        const bool on = env && env[0] == '1';
+        if (on) {
+            LOG_WARNING(Render_Vulkan, "Full barrier after every dispatch (INFAMOUS_FULL_BARRIERS)");
+        }
+        return on;
+    }();
+    if (full_barriers) {
+        const vk::MemoryBarrier2 barrier = {
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &barrier,
+        });
+    }
     scheduler.ProfileWorkEnd(static_cast<u8>(CheckpointKind::Dispatch), cs.pgm_hash);
     scheduler.Checkpoint(static_cast<u8>(CheckpointKind::Dispatch), cs.pgm_hash);
     DebugState.IncDispatch();
@@ -2974,7 +3006,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     pipeline->BindResources(set_writes, push_data);
 
     vk::Pipeline handle = pipeline->Handle();
-    if (PassReplace::AnyEnabled()) [[unlikely]] {
+    if (PassReplace::ComputeEnabled()) [[unlikely]] {
         // A native shader on the game's layout and resources (host_passes/pass_replace.h).
         if (const vk::Pipeline native = PassReplace::ComputePipeline(
                 instance, pipeline->GetStage(Shader::SwStage::Compute), pipeline->GetLayout(),
@@ -4051,9 +4083,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                         : image.info.props.has_stencil
                             ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                             : vk::ImageLayout::eDepthReadOnlyOptimal;
+                    // The view's range: an image leaving its top mip levels out (texture_detail
+                    // low | medium) has fewer than the guest's view names (Image::HostView).
                     needs_barrier |= runtime.Transit(
                         &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
-                        vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
+                        vk::AccessFlagBits2::eShaderRead, image_view.info.range);
                 }
             }
             image.usage.storage |= is_storage;
@@ -4844,19 +4878,18 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     dynamic_state.Commit(instance, scheduler.Cmd());
 }
 
-/// The bound depth target's host size over the guest's: the sun shadow atlas at shadow_detail's
-/// resolution (Render::SunShadowScale), else 1. From the registers, as the draw workers have their
-/// own; bound as PrepareRenderState binds it.
+/// The bound depth target's host size over the guest's: the sun's or the spot lights' shadow map
+/// at shadow_detail's resolution (Render::ShadowTargetScale), else 1. From the registers, as the
+/// draw workers have their own; bound as PrepareRenderState binds it.
 static float DepthTargetScale(const AmdGpu::Regs& regs) {
-    const float scale = Render::SunShadowScale();
-    if (scale == 1.0f || !regs.depth_control.depth_enable || !regs.depth_buffer.DepthValid()) {
+    if ((Render::SunShadowScale() == 1.0f && Render::SpotShadowScale() == 1.0f) ||
+        !regs.depth_control.depth_enable || !regs.depth_buffer.DepthValid()) {
         return 1.0f;
     }
-    return Render::IsSunShadowAtlas(regs.depth_buffer, regs.depth_view.NumSlices()) ? scale
-                                                                                    : 1.0f;
+    return Render::ShadowTargetScale(regs.depth_buffer, regs.depth_view.NumSlices());
 }
 
-void Rasterizer::UpdateViewportScissorState() const {
+void Rasterizer::GetViewportScissorState(Viewports& viewports, Scissors& scissors) const {
     const auto& regs = liverpool->ActiveRegs();
     const float depth_target_scale = hud_redirect ? 1.0f : DepthTargetScale(regs);
 
@@ -4885,9 +4918,6 @@ void Rasterizer::UpdateViewportScissorState() const {
         regs.screen_scissor.bottom_right_y, regs.window_scissor.bottom_right_y,
         regs.generic_scissor.bottom_right_y,
         enable_offset ? regs.window_offset.window_y_offset : 0);
-
-    boost::container::static_vector<vk::Viewport, AmdGpu::NUM_VIEWPORTS> viewports;
-    boost::container::static_vector<vk::Rect2D, AmdGpu::NUM_VIEWPORTS> scissors;
 
     if (regs.polygon_control.enable_window_offset &&
         (regs.window_offset.window_x_offset != 0 || regs.window_offset.window_y_offset != 0)) {
@@ -5026,7 +5056,22 @@ void Rasterizer::UpdateViewportScissorState() const {
         viewports.push_back(empty_viewport);
         scissors.push_back(empty_scissor);
     }
+}
 
+std::optional<Rasterizer::HostDrawArea> Rasterizer::GetHostFillArea() const {
+    if (hud_redirect || g_occlusion_begun || liverpool->ActiveRegs().viewports[0].xscale == 0) {
+        return std::nullopt;
+    }
+    Viewports viewports;
+    Scissors scissors;
+    GetViewportScissorState(viewports, scissors);
+    return HostDrawArea{viewports.front(), scissors.front()};
+}
+
+void Rasterizer::UpdateViewportScissorState() const {
+    Viewports viewports;
+    Scissors scissors;
+    GetViewportScissorState(viewports, scissors);
     auto& dynamic_state = scheduler.GetDynamicState();
     dynamic_state.SetViewports(viewports);
     dynamic_state.SetScissors(scissors);
@@ -7040,10 +7085,10 @@ bool Rasterizer::WorkerResolveTextures(DrawWorker& w, const Shader::Info& stage,
             WORKER_STOP(StopTextureLookup);
         }
         auto [image_id, desc] = *peeked;
-        auto* image = &texture_cache.GetImage(image_id);
+        auto* image = &texture_cache.PeekImage(image_id);
         if (const auto depth_id = texture_cache.GetAssociatedDepth(*image)) {
             image_id = depth_id;
-            image = &texture_cache.GetImage(image_id);
+            image = &texture_cache.PeekImage(image_id);
         }
         if (desc.type != Render::TextureCache::BindingType::Texture ||
             image->binding.needs_rebind || image->binding.is_target ||
@@ -7121,7 +7166,7 @@ bool Rasterizer::WorkerBindTextures(DrawWorker& w, const Shader::Info& stage,
                 if (!image_id) {
                     continue;
                 }
-                const auto& image = texture_cache.GetImage(image_id);
+                const auto& image = texture_cache.PeekImage(image_id);
                 usable = !image.binding.needs_rebind && !image.binding.is_target &&
                          !image.binding.force_general &&
                          !True(image.flags & Render::ImageFlagBits::Dirty) &&

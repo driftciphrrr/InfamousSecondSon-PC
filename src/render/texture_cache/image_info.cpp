@@ -24,16 +24,15 @@ using Libraries::VideoOut::TilingMode;
 using VideoOutFormat = Libraries::VideoOut::PixelFormat;
 
 u32 TextureMipDrop(const AmdGpu::Image& image, const Shader::ImageResource& desc) {
-    static const u32 drop = [] {
-        switch (TextureQuality()) {
-        case TextureQualityLevel::Low:
-            return 2u;
-        case TextureQualityLevel::Medium:
-            return 1u;
-        default:
-            return 0u;
-        }
-    }();
+    // Low: the largest textures (2048 and more a side) down to 256, three levels; 1024 ones to
+    // 512, one level; normal and mask maps of 512 stay. Medium: one level down on the largest
+    // only (2048 and more a side, normal and mask maps 1024). High and Epic keep them all.
+    // One level on all looked hardly different from Epic, everything down to 256 far too bad,
+    // and a 512 floor not low enough for 4 GB cards (11-22): this is between.
+    const TextureQualityLevel quality = TextureQuality();
+    u32 drop = quality == TextureQualityLevel::Low      ? 3u
+               : quality == TextureQualityLevel::Medium ? 1u
+                                                        : 0u;
     if (drop == 0 || desc.is_written || desc.is_depth) {
         return 0;
     }
@@ -52,25 +51,95 @@ u32 TextureMipDrop(const AmdGpu::Image& image, const Shader::ImageResource& desc
     if (size < 1024 && !(normals_or_masks && size >= 512)) {
         return 0;
     }
+    if (quality == TextureQualityLevel::Medium && size < 2048 &&
+        !(normals_or_masks && size >= 1024)) {
+        return 0;
+    }
+    // Under 1024 untouched, 1024 to 512; only 2048 and more go lower.
+    if (size < 1024) {
+        drop = 0;
+    } else if (size < 2048) {
+        drop = std::min(drop, 1u);
+    }
     const u32 levels = image.NumLevels();
     return levels > 1 ? std::min(drop, levels - 1) : 0;
 }
 
-float SunShadowScale() {
-    static const float scale = [] {
-        const char* env = std::getenv("INFAMOUS_SHADOW_RES");
-        const int size = env ? std::atoi(env) : 2048;
-        return size == 1024 || size == 4096 || size == 8192 ? static_cast<float>(size) / 2048.0f
-                                                            : 1.0f;
-    }();
-    return scale;
+namespace {
+float SizeScale(const char* env_name, bool allow_8192) {
+    const char* env = std::getenv(env_name);
+    const int size = env ? std::atoi(env) : 2048;
+    return size == 1024 || size == 4096 || (allow_8192 && size == 8192)
+               ? static_cast<float>(size) / 2048.0f
+               : 1.0f;
 }
 
-namespace {
+/// The shadow maps' host scales in use (0 = not read yet: from the environment) and the ones
+/// PC settings asked for, taken between submissions (TakeShadowScaleChange).
+std::atomic<float> g_sun_scale{0.0f};
+std::atomic<float> g_spot_scale{0.0f};
+std::atomic<float> g_sun_scale_wanted{0.0f};
+std::atomic<float> g_spot_scale_wanted{0.0f};
+
 /// The atlas's address once a depth target like it was made: its sampled views are scaled too.
 std::atomic<VAddr> g_sun_shadow_atlas{0};
+/// The spot lights' shadow map: four 2048x2048 D32 layers, drawn one layer at a time through
+/// the depth view's slice (seen at night, 11-22) and read as one 4-layer array.
+std::atomic<VAddr> g_spot_shadow_atlas{0};
 constexpr u32 SunShadowSize = 2048;
+constexpr u32 SpotShadowLayers = 4;
 } // Anonymous namespace
+
+float SunShadowScale() {
+    const float scale = g_sun_scale.load(std::memory_order_relaxed);
+    if (scale != 0.0f) [[likely]] {
+        return scale;
+    }
+    float expected = 0.0f;
+    g_sun_scale.compare_exchange_strong(expected, SizeScale("INFAMOUS_SHADOW_RES", true),
+                                        std::memory_order_relaxed);
+    return g_sun_scale.load(std::memory_order_relaxed);
+}
+
+float SpotShadowScale() {
+    const float scale = g_spot_scale.load(std::memory_order_relaxed);
+    if (scale != 0.0f) [[likely]] {
+        return scale;
+    }
+    float expected = 0.0f;
+    g_spot_scale.compare_exchange_strong(expected, SizeScale("INFAMOUS_SPOT_SHADOW_RES", false),
+                                         std::memory_order_relaxed);
+    return g_spot_scale.load(std::memory_order_relaxed);
+}
+
+void RequestShadowSizes(u32 sun, u32 spot) {
+    g_sun_scale_wanted.store(static_cast<float>(sun) / 2048.0f, std::memory_order_relaxed);
+    g_spot_scale_wanted.store(static_cast<float>(spot) / 2048.0f, std::memory_order_relaxed);
+}
+
+bool TakeShadowScaleChange() {
+    const float sun = g_sun_scale_wanted.load(std::memory_order_relaxed);
+    const float spot = g_spot_scale_wanted.load(std::memory_order_relaxed);
+    if (sun == 0.0f || (sun == SunShadowScale() && spot == SpotShadowScale())) {
+        return false;
+    }
+    g_sun_scale.store(sun, std::memory_order_relaxed);
+    g_spot_scale.store(spot, std::memory_order_relaxed);
+    return true;
+}
+
+VAddr GameSunShadowAtlas();
+
+VAddr SunShadowAtlasAddress() {
+    // The game's own T# first: the atlas is often made before the game set it, so the address
+    // noted when it was made can be missing.
+    const VAddr game = GameSunShadowAtlas();
+    return game != 0 ? game : g_sun_shadow_atlas.load(std::memory_order_relaxed);
+}
+
+VAddr SpotShadowAtlasAddress() {
+    return g_spot_shadow_atlas.load(std::memory_order_relaxed);
+}
 
 /// The address in the T# of the sun shadow manager's first live cascade (eboot 0x7d45120: four
 /// cascades of 0x8e0 bytes, each's shadow map T# at +0x8ac; RESEARCH_NOTES "Sun shadow mask"),
@@ -97,6 +166,33 @@ bool IsSunShadowAtlas(const AmdGpu::DepthBuffer& buffer, u32 num_slices) {
            num_slices == 1 && buffer.NumSamples() == 1 &&
            // Exactly the game's: the spot lights' shadow maps are 2048x2048 D32 too.
            buffer.DepthAddress() == GameSunShadowAtlas();
+}
+
+float ShadowTargetScale(const AmdGpu::DepthBuffer& buffer, u32 num_slices) {
+    // The addresses are noted at any size, so a size picked while playing finds them.
+    if (IsSunShadowAtlas(buffer, num_slices)) {
+        g_sun_shadow_atlas.store(buffer.DepthAddress(), std::memory_order_relaxed);
+        return SunShadowScale();
+    }
+    if (buffer.z_info.format != AmdGpu::DepthBuffer::ZFormat::Z32Float ||
+        buffer.stencil_info.format != AmdGpu::DepthBuffer::StencilFormat::Invalid ||
+        buffer.Pitch() != SunShadowSize || buffer.Height() != SunShadowSize ||
+        num_slices > SpotShadowLayers || buffer.NumSamples() != 1) {
+        return 1.0f;
+    }
+    // Any other 2048x2048 D32 target is the spot lights' map, once the sun's address is known
+    // (before it, the sun's own first draw could be taken for it).
+    const VAddr address = buffer.DepthAddress();
+    const VAddr sun = GameSunShadowAtlas();
+    if (sun == 0 || address == sun) {
+        return 1.0f;
+    }
+    VAddr spot = 0;
+    if (!g_spot_shadow_atlas.compare_exchange_strong(spot, address, std::memory_order_relaxed) &&
+        spot != address) {
+        return 1.0f;
+    }
+    return SpotShadowScale();
 }
 
 static vk::Format ConvertPixelFormat(const VideoOutFormat format) {
@@ -205,9 +301,11 @@ ImageInfo::ImageInfo(const AmdGpu::DepthBuffer& buffer, u32 num_slices, VAddr ht
         mips_layout[0] = MipInfo(guest_size, pitch, size.height, 0);
     }
     // Whatever extent the draw hints: every binding of it must find the one host image.
-    if (SunShadowScale() != 1.0f && IsSunShadowAtlas(buffer, num_slices)) {
-        g_sun_shadow_atlas.store(guest_address, std::memory_order_relaxed);
-        host_scale = SunShadowScale();
+    if (const float scale = ShadowTargetScale(buffer, num_slices); scale != 1.0f) {
+        if (IsSunShadowAtlas(buffer, num_slices)) {
+            g_sun_shadow_atlas.store(guest_address, std::memory_order_relaxed);
+        }
+        host_scale = scale;
         size.width = static_cast<u32>(SunShadowSize * host_scale);
         size.height = size.width;
     }
@@ -258,12 +356,31 @@ ImageInfo::ImageInfo(const AmdGpu::Image& sharp, const Shader::ImageResource& de
     }
     // The shadow atlas sampled (the resolve, water, particles): the same host size as drawn.
     if (SunShadowScale() != 1.0f && guest_address != 0 &&
-        guest_address == g_sun_shadow_atlas.load(std::memory_order_relaxed) &&
+        guest_address == SunShadowAtlasAddress() &&
         size.width == SunShadowSize && size.height == SunShadowSize && size.depth == 1 &&
         resources.levels == 1 && resources.layers == 1 && num_bits == 32) {
         host_scale = SunShadowScale();
         size.width = static_cast<u32>(SunShadowSize * host_scale);
         size.height = size.width;
+    }
+    // The spot lights' map read as its 4-layer array (every material binds it), or a layer of it.
+    // Seen sampled before it's ever drawn, so the address is taken from here as well.
+    if (SpotShadowScale() != 1.0f && is_depth && guest_address != 0 &&
+        size.width == SunShadowSize && size.height == SunShadowSize && size.depth == 1 &&
+        resources.levels == 1 && resources.layers <= SpotShadowLayers && num_bits == 32 &&
+        guest_address != GameSunShadowAtlas()) {
+        VAddr spot = 0;
+        const bool is_spot =
+            resources.layers == SpotShadowLayers
+                ? g_spot_shadow_atlas.compare_exchange_strong(spot, guest_address,
+                                                              std::memory_order_relaxed) ||
+                      spot == guest_address
+                : g_spot_shadow_atlas.load(std::memory_order_relaxed) == guest_address;
+        if (is_spot) {
+            host_scale = SpotShadowScale();
+            size.width = static_cast<u32>(SunShadowSize * host_scale);
+            size.height = size.width;
+        }
     }
 }
 

@@ -77,6 +77,14 @@ void SetSprayAim(GameController* controller, bool on) {
     }
 }
 
+std::atomic<float> pad_can_x{0.0f};
+std::atomic<float> pad_can_y{0.0f};
+
+void SetPadCanAim(float x, float y) {
+    pad_can_x.store(x, std::memory_order_relaxed);
+    pad_can_y.store(y, std::memory_order_relaxed);
+}
+
 void SetMouseToJoystick(int joystick) {
     mouse_joystick_binding = joystick;
 }
@@ -212,11 +220,30 @@ void EmulateTouchpad(GameController* controller, u32 interval) {
         // 0.004 swung the nozzle across the board in a short flick (tester, 11-13).
         const float radians_per_pixel = 0.0015f * sensitivity;
         const float sample_seconds = std::max(interval, 1u) / 1000.0f;
-        const float world_rate[3] = {-delta_y * radians_per_pixel / sample_seconds,
-                                     -delta_x * radians_per_pixel / sample_seconds, 0.0f};
+        // A pad's right stick turns the can at up to 1.4 rad/s, finer near the middle
+        // (pads without motion sensors: sdl_window.cpp's HandlePadCanMode).
+        const auto stick = [](float v) {
+            constexpr float Dead = 0.15f;
+            const float a = std::abs(v);
+            if (a < Dead) {
+                return 0.0f;
+            }
+            const float t = (a - Dead) / (1.0f - Dead);
+            return std::copysign(t * t * 1.4f, v);
+        };
+        const float pad_x = stick(pad_can_x.load(std::memory_order_relaxed));
+        const float pad_y = stick(pad_can_y.load(std::memory_order_relaxed));
+        const float world_rate[3] = {-delta_y * radians_per_pixel / sample_seconds - pad_y,
+                                     -delta_x * radians_per_pixel / sample_seconds - pad_x, 0.0f};
         controller->SetEmulatedRotationRate(world_rate);
         controller->SetTouchpadState(0, false, touchpad_x, touchpad_y);
-        controller->Axis(Axis::TriggerRight, touchpad_dragging ? 0x7f : 0, false);
+        // Only when the left button changes: written every poll, it held a pad's own R2 at 0
+        // and the pad couldn't spray (sdl_window.cpp's pad can mode).
+        static bool last_dragging = false;
+        if (touchpad_dragging != last_dragging) {
+            last_dragging = touchpad_dragging;
+            controller->Axis(Axis::TriggerRight, touchpad_dragging ? 0x7f : 0, false);
+        }
         return;
     }
 

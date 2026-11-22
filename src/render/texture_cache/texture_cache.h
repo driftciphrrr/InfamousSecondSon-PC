@@ -264,6 +264,14 @@ public:
         return image;
     }
 
+    /// Draw workers: the image without marking it used. Touching moves it in the LRU list, which
+    /// has no lock: workers doing that at once with each other and stage B cut the list short
+    /// (the texture_detail scan reached ~10 of ~4600 images, 11-22), and the garbage collector
+    /// then never saw most images. Stage B marks them used as it replays the piece (UpdateImage).
+    [[nodiscard]] Image& PeekImage(ImageId id) {
+        return slot_images[id];
+    }
+
     /// Retrieves the image view with the specified id.
     [[nodiscard]] ImageView& GetImageView(ImageId id) {
         return slot_image_views[id];
@@ -351,6 +359,16 @@ public:
     /// Runs the garbage collector.
     void RunGarbageCollector();
 
+    /// Frees the textures holding up mostly empty blocks of video memory, to be made again in
+    /// other blocks when next used, so VMA can give those blocks back (Render::VramBlocks).
+    void CompactVram();
+
+    /// Lookups and texture sets remembered before now are never taken again (their samplers
+    /// changed with texture_detail): a new generation no earlier one is "unchanged since".
+    void ForgetRememberedBindings() noexcept {
+        remembered_floor = ++image_generation;
+    }
+
     /// Changes whenever an image is registered or unregistered, so lookups made before can be
     /// told apart from ones that could now find another image.
     [[nodiscard]] u64 ImageGeneration() const noexcept {
@@ -364,7 +382,7 @@ public:
         if (generation == image_generation) {
             return true;
         }
-        if (generation == 0) {
+        if (generation == 0 || generation < remembered_floor) {
             return false;
         }
         for (const auto& [address, size] : ranges) {
@@ -634,6 +652,12 @@ private:
     std::vector<BindingLookup> binding_lookups;
     /// Changes whenever an image is added to or removed from the page table.
     u64 image_generation{1};
+    /// Generations below it are never "unchanged since" (ForgetRememberedBindings).
+    u64 remembered_floor{0};
+    /// Blocks CompactVram freed textures from, and the tick: not tried again for a while (one
+    /// holding memory the tally can't see would be emptied of textures over and over).
+    absl::flat_hash_map<VkDeviceMemory, u64> compact_tried;
+    u64 last_compact_tick{0};
     /// See StampTraits. Binding lookups were dropped whenever any image anywhere was added or
     /// removed, several times a frame while the city streams, so most draws looked their
     /// textures up again; now only ones over the pages that changed are.

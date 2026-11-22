@@ -143,14 +143,36 @@ void GameController::Axis(Input::Axis axis, int value, bool smooth) {
     PushStateLocked(timestamp);
 }
 
+bool GameController::KeyboardMotionHeldLocked() const {
+    // Tilt (Z / X) or shake (F) held, or the mouse turned the can within the last 1.5 s: a pad
+    // with motion sensors reports hundreds of readings a second, and each one used to end the
+    // keyboard's motion (and let go of the tilt), so graffiti never started with a DualShock or
+    // DualSense connected (tester, 11-21).
+    if (!m_motion_emulated) {
+        return false;
+    }
+    if (m_emu_tilt_left || m_emu_tilt_right || m_emu_shake || m_emu_roll != 0.0f) {
+        return true;
+    }
+    constexpr u64 Grace = 1'500'000;
+    return m_emu_last_input != 0 &&
+           Libraries::Kernel::sceKernelGetProcessTime() - m_emu_last_input < Grace;
+}
+
 void GameController::UpdateGyro(const float gyro[3]) {
     std::lock_guard lock{m_state_mutex};
+    if (KeyboardMotionHeldLocked()) {
+        return;
+    }
     m_motion_emulated = false;
     std::memcpy(gyro_buf, gyro, sizeof(gyro_buf));
 }
 
 void GameController::UpdateAcceleration(const float acceleration[3]) {
     std::lock_guard lock{m_state_mutex};
+    if (KeyboardMotionHeldLocked()) {
+        return;
+    }
     m_motion_emulated = false;
     std::memcpy(accel_buf, acceleration, sizeof(accel_buf));
 }
@@ -158,18 +180,21 @@ void GameController::UpdateAcceleration(const float acceleration[3]) {
 void GameController::SetEmulatedRotationRate(const float world_rate[3]) {
     std::lock_guard lock{m_state_mutex};
     EnableMotionEmulationLocked();
+    m_emu_last_input = Libraries::Kernel::sceKernelGetProcessTime();
     std::memcpy(m_emu_world_rate, world_rate, sizeof(m_emu_world_rate));
 }
 
 void GameController::SetEmulatedTilt(TiltDirection direction, bool held) {
     std::lock_guard lock{m_state_mutex};
     EnableMotionEmulationLocked();
+    m_emu_last_input = Libraries::Kernel::sceKernelGetProcessTime();
     (direction == TiltDirection::Left ? m_emu_tilt_left : m_emu_tilt_right) = held;
 }
 
 void GameController::SetEmulatedShake(bool shaking) {
     std::lock_guard lock{m_state_mutex};
     EnableMotionEmulationLocked();
+    m_emu_last_input = Libraries::Kernel::sceKernelGetProcessTime();
     if (m_emu_shake == shaking) {
         return;
     }
@@ -278,6 +303,7 @@ void GameController::EnableMotionEmulationLocked() {
     m_emu_tilt_right = false;
     m_emu_shake = false;
     m_emu_shake_phase = 0.0f;
+    m_emu_last_input = 0;
     m_last_motion_update = 0;
 }
 

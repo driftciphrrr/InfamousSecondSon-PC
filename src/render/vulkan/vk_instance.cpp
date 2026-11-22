@@ -12,6 +12,7 @@
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
 #include "render/deferred_free.h"
+#include "render/vram_blocks.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/vulkan/vk_dlss.h"
 #include "render/vulkan/vk_fsr3.h"
@@ -585,12 +586,26 @@ bool Instance::CreateDevice() {
     maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
     attachment_feedback_loop = add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
     if (attachment_feedback_loop) {
-        attachment_feedback_loop =
+        // INFAMOUS_FEEDBACK_STATIC=1 leaves the dynamic state extension out, to test on a GPU
+        // that has it the path GPUs without it take.
+        const char* force_static = std::getenv("INFAMOUS_FEEDBACK_STATIC");
+        feedback_loop_dynamic =
+            !(force_static && force_static[0] == '1') &&
             add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
-        if (!attachment_feedback_loop) {
-            // We want both extensions so remove the first if the second isn't available
+        // Without it (AMD's Windows driver, 11-21 ROG Ally log), the layout alone used to be
+        // dropped too: targets the game samples while drawing to them then switched between
+        // ColorAttachment and ShaderReadOnly ~110 times a frame, which can make an AMD GPU
+        // decompress them each time. Kept now, with every graphics pipeline built for feedback
+        // loops instead of enabling them per draw. INFAMOUS_FEEDBACK_LAYOUT_ALONE=0 drops it.
+        const char* alone = std::getenv("INFAMOUS_FEEDBACK_LAYOUT_ALONE");
+        if (!feedback_loop_dynamic && alone && alone[0] == '0') {
+            attachment_feedback_loop = false;
             enabled_extensions.pop_back();
         }
+        LOG_INFO(Render_Vulkan, "Attachment feedback loop layout: {}",
+                 !attachment_feedback_loop ? "off"
+                 : feedback_loop_dynamic   ? "on, enabled per draw"
+                                           : "on, in every graphics pipeline");
     }
     depth_range_unrestricted = add_extension(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
     dynamic_state_3 = add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
@@ -859,7 +874,7 @@ bool Instance::CreateDevice() {
         }
     }
 
-    const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
+    vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
     vk::StructureChain device_chain = {
@@ -1054,6 +1069,8 @@ bool Instance::CreateDevice() {
     }
     if (!attachment_feedback_loop) {
         device_chain.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>();
+    }
+    if (!attachment_feedback_loop || !feedback_loop_dynamic) {
         device_chain.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT>();
     }
     if (!shader_atomic_float2) {
@@ -1181,10 +1198,31 @@ void Instance::CreateAllocator() {
         .vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
     };
 
+    // Every block of memory VMA takes from the driver, for TextureCache::CompactVram.
+    static const VmaDeviceMemoryCallbacks memory_callbacks = {
+        .pfnAllocate =
+            [](VmaAllocator allocator, uint32_t memory_type, VkDeviceMemory memory,
+               VkDeviceSize size, void*) {
+                const VkPhysicalDeviceMemoryProperties* props{};
+                vmaGetMemoryProperties(allocator, &props);
+                const bool device_local = props->memoryTypes[memory_type].propertyFlags &
+                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+                Render::VramBlocks::OnAllocate(memory, size, device_local);
+            },
+        .pfnFree = [](VmaAllocator, uint32_t, VkDeviceMemory memory, VkDeviceSize,
+                      void*) { Render::VramBlocks::OnFree(memory); },
+        .pUserData = nullptr,
+    };
     const VmaAllocatorCreateInfo allocator_info = {
         .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
         .physicalDevice = physical_device,
+        // 32 MB blocks rather than VMA's 256 MB: a block goes back to the driver only once
+        // nothing is left in it, and textures freed and made again (streaming, texture_detail
+        // changes) left ~500-770 MB of free space trapped inside 256 MB blocks (11-22).
+        // (After .device: designated initializers go in the struct's order.)
         .device = *device,
+        .preferredLargeHeapBlockSize = 32ull << 20,
+        .pDeviceMemoryCallbacks = &memory_callbacks,
         .pVulkanFunctions = &functions,
         .instance = *instance,
         .vulkanApiVersion = TargetVulkanApiVersion,

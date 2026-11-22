@@ -7,6 +7,7 @@
 #include "common/ab_test.h"
 #include "common/assert.h"
 #include "render/deferred_free.h"
+#include "render/vram_blocks.h"
 #include "render/fast_paths.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/vulkan/vk_instance.h"
@@ -110,8 +111,17 @@ void UniqueImage::Destroy() {
 void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     this->image_ci = image_ci;
     ASSERT(!image);
+    // Render target sized images (1024x1024 and more, attachments) get memory of their own:
+    // shared blocks go back to the driver only once empty, and these long-lived ones among the
+    // streamed textures kept ~545 MB of freed texture space from going back (11-22).
+    // Block-compressed textures are never attachments and stay in shared blocks.
+    const bool attachment = bool(image_ci.usage & (vk::ImageUsageFlagBits::eColorAttachment |
+                                                   vk::ImageUsageFlagBits::eDepthStencilAttachment));
+    const bool own_memory =
+        attachment && u64{image_ci.extent.width} * image_ci.extent.height >= 1024u * 1024u;
     const VmaAllocationCreateInfo alloc_ci = {
-        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT |
+                 (own_memory ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0u),
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         .requiredFlags = 0,
         .preferredFlags = 0,
@@ -130,6 +140,8 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     size_bytes = alloc_info.size;
     bytes = static_cast<s64>(alloc_info.size);
     g_image_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    // Taken off again by DeferredFree once the memory is given back.
+    VramBlocks::Use(alloc_info.deviceMemory, static_cast<s64>(alloc_info.size));
 }
 
 Image::Image(const Render::Vk::Instance& instance, Render::Vk::Runtime& runtime_,
@@ -212,7 +224,68 @@ Image::Image(const Render::Vk::Instance& instance, Render::Vk::Runtime& runtime_
 
 Image::~Image() = default;
 
-const ImageView* Image::PeekView(const ImageViewInfo& view_info) const {
+void Image::UseScaledBacking() {
+    if (scaled && backing != &scaled->backing) {
+        backing = &scaled->backing;
+        if (g_on_backing_switch) {
+            g_on_backing_switch(*this);
+        }
+    }
+}
+
+void Image::UseGuestBacking() {
+    if (!IsScaled()) {
+        return;
+    }
+    const auto it = std::ranges::find(backing_images, info.num_samples, &BackingImage::num_samples);
+    backing = it != backing_images.end() ? std::addressof(*it) : &backing_images.front();
+    if (g_on_backing_switch) {
+        g_on_backing_switch(*this);
+    }
+}
+
+u32 Image::BackingLevels() const {
+    return IsScaled() ? scaled->levels : info.resources.levels;
+}
+
+ImageViewInfo Image::HostView(const ImageViewInfo& guest) const {
+    if (IsScaled() && !guest.is_storage) {
+        // A texture pack's picture of another size: guest level i is level i + shift. A view
+        // from the first level starts at the first here too, so a larger picture's extra levels
+        // are seen; one from a later level keeps the size the game asked for.
+        const s32 shift = scaled->shift;
+        const s32 levels = static_cast<s32>(scaled->levels);
+        ImageViewInfo view = guest;
+        const s32 guest_base = view.range.base.level;
+        const s32 guest_end = guest_base + view.range.extent.levels;
+        const s32 base = guest_base == 0 ? 0 : std::clamp(guest_base + shift, 0, levels - 1);
+        const s32 end = std::clamp(guest_end + shift, base + 1, levels);
+        view.range.base.level = static_cast<u32>(base);
+        view.range.extent.levels = static_cast<u32>(end - base);
+        view.min_lod = view.min_lod == 0
+                           ? 0
+                           : static_cast<u32>(std::max<s32>(
+                                 static_cast<s32>(view.min_lod) + 256 * shift, 0));
+        return view;
+    }
+    const u32 drop = info.host_mip_drop;
+    if (drop == 0 || guest.is_storage) {
+        return guest;
+    }
+    // Levels and minimum LOD count from the first level the image kept.
+    ImageViewInfo view = guest;
+    const u32 host_levels = info.resources.levels;
+    const u32 guest_end = view.range.base.level + view.range.extent.levels;
+    const u32 base = view.range.base.level > drop ? view.range.base.level - drop : 0;
+    const u32 end = std::min(guest_end > drop ? guest_end - drop : 1u, host_levels);
+    view.range.base.level = std::min<u32>(base, host_levels - 1);
+    view.range.extent.levels = std::max<u32>(end, view.range.base.level + 1) - view.range.base.level;
+    view.min_lod = view.min_lod > 256 * drop ? view.min_lod - 256 * drop : 0;
+    return view;
+}
+
+const ImageView* Image::PeekView(const ImageViewInfo& guest_view) const {
+    const ImageViewInfo view_info = HostView(guest_view);
     if (backing->num_samples > 1 != info.num_samples > 1) {
         return nullptr;
     }
@@ -224,7 +297,8 @@ const ImageView* Image::PeekView(const ImageViewInfo& view_info) const {
     return &(*slot_image_views)[backing->image_view_ids[std::distance(view_infos.begin(), it)]];
 }
 
-ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_samples) {
+ImageView& Image::FindView(const ImageViewInfo& guest_view, bool ensure_guest_samples) {
+    const ImageViewInfo view_info = HostView(guest_view);
     if (ensure_guest_samples && backing->num_samples > 1 != info.num_samples > 1) {
         runtime->SetBackingSamples(this, info.num_samples);
     }
@@ -284,6 +358,11 @@ void Image::TransitionStates(Barriers& barriers, vk::ImageLayout dst_layout,
                              std::optional<SubresourceRange> subres_range) {
     auto& last_state = backing->state;
     auto& subresource_states = backing->subresource_states;
+    if (IsScaled()) {
+        // Ranges count the guest's levels, which this picture's don't match: it's only ever
+        // sampled, so moving it as a whole is no loss.
+        subres_range = std::nullopt;
+    }
 
     constexpr auto write_flags = WriteAccessFlags;
     constexpr auto all_reads = vk::AccessFlagBits2::eMemoryRead;

@@ -140,6 +140,8 @@ private:
     vk::Extent2D image_size{};
     bool ready{};
     u64 flips{};
+    u32 refit_width{};  ///< The output width the game's render size was last fitted to...
+    u32 refit_flips{};  ///< ...and the flips it has held for.
     std::deque<std::pair<u64, std::unique_ptr<Target>>> retired; ///< Freed some flips later.
 };
 

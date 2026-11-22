@@ -247,6 +247,8 @@ void KbmHelpLayer::Draw() {
             ImGui::Dummy({0.0f, 4.0f * s});
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GameStyle::Grey);
             ImGui::TextUnformatted("Graffiti: Z holds out the can, F shakes it, the mouse aims, left click sprays; walk to stop.");
+            ImGui::TextUnformatted("Pad without motion: Back + D-pad raises the can; D-pad left/right tilt, up shakes,");
+            ImGui::TextUnformatted("right stick aims, R2 sprays; D-pad down or B puts it away.");
             ImGui::PopStyleColor();
         }
         ImGui::End();

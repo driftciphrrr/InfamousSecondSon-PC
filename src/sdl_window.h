@@ -90,6 +90,7 @@ private:
     void OnResize();
     void OnKeyboardMouseInput(const SDL_Event* event);
     void OnGamepadEvent(const SDL_Event* event);
+    bool HandlePadCanMode(const SDL_Event* event);
 
 private:
     s32 width;

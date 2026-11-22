@@ -48,6 +48,14 @@ void OnGameLoaded();
 bool SetDlssModeLive(std::string_view mode);
 /// Without DLSS: the game renders `percent` (50-100) of 1920x1080 from its next frame.
 bool SetRenderScaleLive(int percent);
+/// inFAMOUS: settings.ini lod_detail while playing: the game's model and light distances times
+/// `scale` (0.25-4) from its next camera update. False when the game's code wasn't patched.
+bool SetLodScaleLive(float scale);
+/// inFAMOUS: the width DLSS really outputs (the presenter's frame). The DLSS render size is a
+/// share of it rather than of the configured window width, which a resized or maximized window
+/// doesn't follow (854x480 into a 1920x1080 frame is a ratio no DLSS mode takes: a black
+/// picture). Re-patches the render size when it changes; false when nothing was rewritten.
+bool RefitDlssRenderSize(unsigned int output_width);
 void AddPatchToQueue(const patchInfo& patchToAdd);
 
 void PatchMemory(const patchInfo& patch);

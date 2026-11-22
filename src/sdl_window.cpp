@@ -371,12 +371,11 @@ void WindowSDL::WaitEvent() {
         }
     }
 
-    // Ctrl+F12 (dev_keys): a frame trace of the next frames with a screenshot, as F12 did before
-    // it became a single screenshot (render targets and draws, for glitches like the 11-13 water).
+    // Capture consecutive frames so transient rendering glitches can be compared at a fixed camera.
     if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F12 &&
         (event.key.mod & SDL_KMOD_CTRL) && Input::DeveloperKeys()) {
         Render::FrameTrace::Request();
-        Render::RequestScreenshot(Render::ScreenshotRequest::GameOnly);
+        Render::RequestScreenshotBurst(8);
         return;
     }
     // The spray-can motion key must work even while the F1 help panel owns
@@ -839,7 +838,7 @@ void WindowSDL::WaitEvent() {
             Core::CutsceneSkip::NoteChoiceInput();
         }
         if (button_event && event.button.button == SDL_BUTTON_LEFT &&
-            (left_is_r2 || (down && !menu_cursor && Core::CutsceneSkip::InEngineScene()))) {
+            (left_is_r2 || (down && !menu_cursor && Core::CutsceneSkip::InChoiceScene()))) {
             left_is_r2 = down;
             controllers[0]->Axis(Input::Axis::TriggerRight, down ? 255 : 0, false);
             controllers[0]->Button(Libraries::Pad::OrbisPadButtonDataOffset::R2, down);
@@ -1091,6 +1090,128 @@ void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
     }
 }
 
+/// inFAMOUS graffiti on a pad without motion sensors (Xbox and most PC pads): Back (the
+/// touchpad) with any D-pad direction raises the can. Then the D-pad is the motion keys (left Z,
+/// right X: tilt; up F: shake), the right stick aims the nozzle as the mouse does, R2 sprays,
+/// and D-pad down, B or a push of the left stick puts the can away. Works with any pad.
+/// Returns true when the event was used here and mustn't reach the game's bindings.
+bool WindowSDL::HandlePadCanMode(const SDL_Event* event) {
+    static bool can_mode = false;
+    static bool back_held = false;
+    auto* pad = controllers[0];
+    const auto leave = [&] {
+        can_mode = false;
+        pad->SetEmulatedTilt(Input::TiltDirection::Left, false);
+        pad->SetEmulatedTilt(Input::TiltDirection::Right, false);
+        pad->SetEmulatedShake(false);
+        ImGui::KbmHelp::SetShakeActive(false);
+        Input::SetPadCanAim(0.0f, 0.0f);
+        Input::SetSprayAim(pad, false);
+        LOG_INFO(Frontend, "Pad graffiti: can put away");
+    };
+    // Spray aim ended elsewhere (walking with the keyboard, a menu): the pad follows.
+    if (can_mode && !Input::SprayAimActive() &&
+        !Render::GameMenu::pause_mode.load(std::memory_order_relaxed)) {
+        can_mode = false;
+        pad->SetEmulatedTilt(Input::TiltDirection::Left, false);
+        pad->SetEmulatedTilt(Input::TiltDirection::Right, false);
+        pad->SetEmulatedShake(false);
+        Input::SetPadCanAim(0.0f, 0.0f);
+    }
+    if (event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+        if (!can_mode) {
+            return false;
+        }
+        const float v = std::clamp(event->gaxis.value / 32767.0f, -1.0f, 1.0f);
+        switch (event->gaxis.axis) {
+        case SDL_GAMEPAD_AXIS_RIGHTX:
+        case SDL_GAMEPAD_AXIS_RIGHTY: {
+            SDL_Gamepad* gp = SDL_GetGamepadFromID(event->gaxis.which);
+            const float x = gp ? SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTX) / 32767.0f : 0.0f;
+            const float y = gp ? SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTY) / 32767.0f : 0.0f;
+            Input::SetPadCanAim(x, y);
+            return true; // the camera stays still while the can is up
+        }
+        case SDL_GAMEPAD_AXIS_LEFTX:
+        case SDL_GAMEPAD_AXIS_LEFTY:
+            if (std::abs(v) > 0.7f) {
+                leave(); // walking off ends graffiti, as W A S D do
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+    if (event->type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event->type != SDL_EVENT_GAMEPAD_BUTTON_UP) {
+        return false;
+    }
+    const bool down = event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+    const auto button = static_cast<SDL_GamepadButton>(event->gbutton.button);
+    // Options opens the game's menu, where the D-pad must move the cursor again.
+    if (button == SDL_GAMEPAD_BUTTON_START) {
+        if (down && can_mode) {
+            leave();
+        }
+        return false;
+    }
+    if (can_mode && Render::GameMenu::pause_mode.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (button == SDL_GAMEPAD_BUTTON_BACK) {
+        back_held = down;
+        return false;
+    }
+    const bool dpad = button == SDL_GAMEPAD_BUTTON_DPAD_LEFT ||
+                      button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT ||
+                      button == SDL_GAMEPAD_BUTTON_DPAD_UP || button == SDL_GAMEPAD_BUTTON_DPAD_DOWN;
+    if (!can_mode) {
+        if (!(down && dpad && back_held) ||
+            Render::GameMenu::pause_mode.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        can_mode = true;
+        // Let go of Back's touchpad press: it was the first half of the chord.
+        SDL_Event back_up = *event;
+        back_up.type = SDL_EVENT_GAMEPAD_BUTTON_UP;
+        back_up.gbutton.button = SDL_GAMEPAD_BUTTON_BACK;
+        back_up.gbutton.down = false;
+        if (Input::UpdatePressedKeys(Input::InputBinding::GetInputEventFromSDLEvent(back_up))) {
+            Input::ActivateOutputsFromInputs();
+        }
+        pad->Axis(Input::Axis::RightX, Input::GetAxis(-0x80, 0x7f, 0), false);
+        pad->Axis(Input::Axis::RightY, Input::GetAxis(-0x80, 0x7f, 0), false);
+        Input::SetSprayAim(pad, true);
+        LOG_INFO(Frontend, "Pad graffiti: can raised (D-pad tilt/shake, right stick aims)");
+        if (button == SDL_GAMEPAD_BUTTON_DPAD_DOWN) {
+            return true;
+        }
+    }
+    switch (button) {
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
+        pad->SetEmulatedTilt(Input::TiltDirection::Left, down);
+        return true;
+    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
+        pad->SetEmulatedTilt(Input::TiltDirection::Right, down);
+        return true;
+    case SDL_GAMEPAD_BUTTON_DPAD_UP:
+        pad->SetEmulatedShake(down);
+        ImGui::KbmHelp::SetShakeActive(down);
+        return true;
+    case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
+        if (down) {
+            leave();
+        }
+        return true;
+    case SDL_GAMEPAD_BUTTON_EAST:
+        if (down) {
+            leave(); // and B still goes to the game, which cancels its graffiti too
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
 void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
     bool input_down = event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION ||
                       event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
@@ -1102,6 +1223,14 @@ void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
     if (event->gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD) {
         controllers[controllers.GetGamepadIndexFromJoystickId(event->gbutton.which)]->Button(
             OrbisPadButtonDataOffset::TouchPad, input_down);
+        return;
+    }
+
+    // Not cached: pad events can come before the game is known.
+    if ((event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_UP ||
+         event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION) &&
+        Common::IsInfamousSecondSonTitle(Common::ElfInfo::Instance().GameSerial()) &&
+        HandlePadCanMode(event)) {
         return;
     }
 

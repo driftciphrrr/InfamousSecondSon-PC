@@ -18,6 +18,7 @@
 
 #include "common/logging/log.h"
 #include "common/thread.h"
+#include "render/vram_blocks.h"
 
 namespace Render {
 
@@ -39,6 +40,12 @@ public:
 
     void Image(VmaAllocator allocator, VkImage image, VmaAllocation allocation) {
         Push({allocator, image, VK_NULL_HANDLE, allocation});
+    }
+
+    /// Items waiting to be freed and their memory, for the VRAM log line.
+    [[nodiscard]] std::pair<u64, u64> Pending() const {
+        return {pending_items.load(std::memory_order_relaxed),
+                pending_bytes.load(std::memory_order_relaxed)};
     }
 
     void Buffer(VmaAllocator allocator, VkBuffer buffer, VmaAllocation allocation) {
@@ -85,6 +92,8 @@ private:
         u64 frame{};
         std::chrono::steady_clock::time_point when{};
         u64 tick{};
+        u64 bytes{};
+        VkDeviceMemory memory{}; ///< The block it's in (VramBlocks).
     };
 
     DeferredFree() {
@@ -96,6 +105,14 @@ private:
     }
 
     void Push(Item item) {
+        if (item.allocation) {
+            VmaAllocationInfo info{};
+            vmaGetAllocationInfo(item.allocator, item.allocation, &info);
+            item.bytes = info.size;
+            item.memory = info.deviceMemory;
+        }
+        pending_items.fetch_add(1, std::memory_order_relaxed);
+        pending_bytes.fetch_add(item.bytes, std::memory_order_relaxed);
         item.frame = frame.load(std::memory_order_acquire);
         item.when = std::chrono::steady_clock::now();
         {
@@ -112,13 +129,27 @@ private:
         }
         Item& item = queue.front();
         if (item.tick == 0) {
-            const bool frames_passed =
-                frame.load(std::memory_order_acquire) >= item.frame + FramesBeforeTick ||
-                std::chrono::steady_clock::now() - item.when >= MaxFrameWait;
-            if (!frames_passed) {
+            const u64 now_frame = frame.load(std::memory_order_acquire);
+            const auto now = std::chrono::steady_clock::now();
+            const auto frames_passed = [&](const Item& i) {
+                return now_frame >= i.frame + FramesBeforeTick || now - i.when >= MaxFrameWait;
+            };
+            if (!frames_passed(item)) {
                 return false;
             }
-            item.tick = gpu_current_tick();
+            // Every item whose frames have passed waits for this same tick. Given one only on
+            // reaching the front, each waited for a command buffer of its own, one after another:
+            // ~3000 textures freed by a texture_detail change took ~30 s and held ~800 MB (11-22).
+            const u64 tick = gpu_current_tick();
+            for (Item& queued : queue) {
+                if (queued.tick != 0) {
+                    continue;
+                }
+                if (!frames_passed(queued)) {
+                    break;
+                }
+                queued.tick = tick;
+            }
         }
         return gpu_is_free(item.tick);
     }
@@ -144,12 +175,17 @@ private:
                 lock.unlock();
                 VmaAllocationInfo info{};
                 vmaGetAllocationInfo(item.allocator, item.allocation, &info);
+                // Before the free: a block left empty goes (VMA's free callback) during it, and
+                // a later block may get the same handle.
+                VramBlocks::Use(item.memory, -static_cast<s64>(item.bytes));
                 const auto start = std::chrono::steady_clock::now();
                 if (item.image) {
                     vmaDestroyImage(item.allocator, item.image, item.allocation);
                 } else {
                     vmaDestroyBuffer(item.allocator, item.buffer, item.allocation);
                 }
+                pending_items.fetch_sub(1, std::memory_order_relaxed);
+                pending_bytes.fetch_sub(item.bytes, std::memory_order_relaxed);
                 // Slow frees may still hold up submits, if the driver locks for them.
                 const auto took = std::chrono::steady_clock::now() - start;
                 if (took >= std::chrono::milliseconds{20}) {
@@ -171,6 +207,8 @@ private:
     std::function<u64()> gpu_current_tick;
     std::function<bool(u64)> gpu_is_free;
     std::atomic<u64> frame{};
+    std::atomic<u64> pending_items{};
+    std::atomic<u64> pending_bytes{};
     bool busy = false;
     bool flushing = false;
     std::jthread worker;

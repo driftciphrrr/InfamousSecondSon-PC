@@ -23,6 +23,9 @@
 #include "render/deferred_free.h"
 #include "render/vulkan/vk_scheduler.h"
 #include "render/texture_cache/image.h"
+#include "render/vulkan/vk_staging_buffer_pool.h"
+
+#include <vk_mem_alloc.h>
 
 namespace Render::Vk {
 
@@ -400,6 +403,37 @@ void Scheduler::CollectGpuTimes() {
                      instance.GetDeviceMemoryUsage() >> 20, instance.GetLiveMemoryBudget() >> 20,
                      instance.GetTotalMemoryBudget() >> 20,
                      Render::g_image_bytes.load(std::memory_order_relaxed) >> 20);
+            // Where the rest is: what VMA took from the driver in video memory and how much of
+            // it holds anything (the difference is free space inside its blocks); the staging
+            // pool's buffers by type. "used" minus VMA's blocks is outside VMA (driver, DLSS and
+            // frame generation, the swapchain).
+            const VmaAllocator allocator = instance.GetAllocator();
+            const VkPhysicalDeviceMemoryProperties* props{};
+            vmaGetMemoryProperties(allocator, &props);
+            VmaTotalStatistics stats{};
+            vmaCalculateStatistics(allocator, &stats);
+            u64 block_bytes = 0, allocation_bytes = 0;
+            for (u32 heap = 0; heap < props->memoryHeapCount; ++heap) {
+                if (props->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                    block_bytes += stats.memoryHeap[heap].statistics.blockBytes;
+                    allocation_bytes += stats.memoryHeap[heap].statistics.allocationBytes;
+                }
+            }
+            LOG_INFO(Render_Vulkan,
+                     "VRAM split: VMA blocks {} MB, {} MB of them in use; staging device {} MB, "
+                     "upload {} MB, readback {} MB",
+                     block_bytes >> 20, allocation_bytes >> 20,
+                     g_staging_bytes[0].load(std::memory_order_relaxed) >> 20,
+                     g_staging_bytes[1].load(std::memory_order_relaxed) >> 20,
+                     g_staging_bytes[2].load(std::memory_order_relaxed) >> 20);
+            LOG_INFO(Render_Vulkan, "VRAM buffers: {}", Render::DescribeBufferVram());
+            // Freed but not given back yet: memory waiting for the GPU (DeferredFree) and the
+            // images whose destruction waits in this scheduler's deferred operations.
+            const auto [free_items, free_bytes] = DeferredFree::Instance().Pending();
+            LOG_INFO(Render_Vulkan,
+                     "VRAM waiting to be freed: {} allocations, {} MB; {} deferred operations",
+                     free_items, free_bytes >> 20,
+                     num_pending_ops.load(std::memory_order_relaxed));
             // NVML's six driver queries: not on a thread the frame waits for.
             Common::Perf::RunInBackground([] {
                 if (const auto state = NvidiaGpuState(); !state.empty()) {
@@ -1266,7 +1300,7 @@ void DynamicState::Commit(const Instance& instance, const RecordCmd& cmdbuf) {
         dirty_state.line_width = false;
         cmdbuf.setLineWidth(line_width);
     }
-    if (dirty_state.feedback_loop_enabled && instance.IsAttachmentFeedbackLoopLayoutSupported()) {
+    if (dirty_state.feedback_loop_enabled && instance.IsAttachmentFeedbackLoopDynamic()) {
         dirty_state.feedback_loop_enabled = false;
         cmdbuf.setAttachmentFeedbackLoopEnableEXT(feedback_loop_enabled
                                                       ? vk::ImageAspectFlagBits::eColor

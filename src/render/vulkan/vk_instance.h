@@ -113,6 +113,13 @@ public:
         return features.shaderFloat64;
     }
 
+    /// Capabilities used by the built-in particle and debris vertex shaders.
+    bool SupportsVertexPatchScratch() const {
+        return features.vertexPipelineStoresAndAtomics && features.shaderInt64 &&
+               vk12_features.bufferDeviceAddress && vk11_features.storageBuffer16BitAccess &&
+               vk12_features.storageBuffer8BitAccess;
+    }
+
     /// Returns true if 64-bit ints are supported in shaders
     bool IsShaderInt64Supported() const {
         return features.shaderInt64;
@@ -136,6 +143,12 @@ public:
     /// Returns true if VK_EXT_attachment_feedback_loop_layout is supported
     bool IsAttachmentFeedbackLoopLayoutSupported() const {
         return attachment_feedback_loop;
+    }
+
+    /// Returns true if feedback loops are enabled per draw (the dynamic state extension); false
+    /// with the layout alone, when every graphics pipeline is built for them.
+    bool IsAttachmentFeedbackLoopDynamic() const {
+        return attachment_feedback_loop && feedback_loop_dynamic;
     }
 
     /// Returns true when VK_EXT_custom_border_color is supported
@@ -526,6 +539,7 @@ private:
     vk::PhysicalDeviceVulkan13Properties vk13_props;
     vk::PhysicalDevicePushDescriptorPropertiesKHR push_descriptor_props;
     vk::PhysicalDeviceFeatures features;
+    vk::PhysicalDeviceVulkan11Features vk11_features;
     vk::PhysicalDeviceVulkan12Features vk12_features;
     vk::PhysicalDeviceVulkan13Features vk13_features;
     vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT dynamic_state_3_features;
@@ -572,6 +586,7 @@ private:
     bool maintenance_5{};
     bool maintenance_8{};
     bool attachment_feedback_loop{};
+    bool feedback_loop_dynamic{};
     bool image_2d_view_of_3d{};
     bool image_view_min_lod{};
     bool shader_clock{};

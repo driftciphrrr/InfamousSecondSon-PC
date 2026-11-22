@@ -130,6 +130,7 @@ enum class Counter : u32 {
     GpuProtectReadBytes,
     GpuProtectNone,
     GpuProtectNoneBytes,
+    HostPassRuns,            ///< Draws or dispatches using a selected host replacement.
     Count,
 };
 

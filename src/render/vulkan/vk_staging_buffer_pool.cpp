@@ -27,6 +27,15 @@ constexpr u64 RING_IDLE_FRAMES = 1800;
 constexpr u64 RING_KEEP_BLOCKS = 12;
 constexpr u64 RING_KEEP_IDLE_FRAMES = 72000;
 constexpr u64 LARGE_IDLE_FRAMES = 600;
+/// The DeviceLocal ring (detiled copies of textures being uploaded) is video memory: it gives
+/// blocks back much sooner. Rebuilding ~1500 textures after a texture_detail change grew VRAM
+/// by ~1.2 GB that stayed (11-22); with 12 blocks kept 72000 frames, 192 MB stayed for 20 min
+/// after any burst. The host memory rings keep the long times above (the 170 MB district burst
+/// was uploads).
+constexpr u64 VRAM_RING_KEEP_BLOCKS = 4;
+constexpr u64 VRAM_RING_IDLE_FRAMES = 300;
+constexpr u64 VRAM_RING_KEEP_IDLE_FRAMES = 3600;
+constexpr u64 VRAM_LARGE_IDLE_FRAMES = 300;
 constexpr u64 LARGE_MIN_GRANULARITY = 64_KB;
 constexpr u64 BLOCK_SIZE = 16_MB;
 /// Freeing memory makes the driver hold up submits meanwhile, so idle memory goes a little at a
@@ -39,6 +48,8 @@ u64 RoundAllocationSize(u64 size) {
 }
 
 } // Anonymous namespace
+
+std::array<std::atomic<u64>, 3> g_staging_bytes{};
 
 StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_} {}
@@ -174,22 +185,23 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
 void StagingBufferPool::TickFrame() {
     std::scoped_lock lock{mutex};
     ++frame;
-    for (Ring& ring : rings) {
-        TrimRing(ring);
-    }
-    for (auto& cache : large_caches) {
-        TrimLarge(cache);
+    for (u32 type = 0; type < NUM_TYPES; ++type) {
+        const bool vram = MemoryType(type) == MemoryType::DeviceLocal;
+        TrimRing(rings[type], vram);
+        TrimLarge(large_caches[type], vram);
     }
     PublishStats();
 }
 
-void StagingBufferPool::TrimRing(Ring& ring) {
+void StagingBufferPool::TrimRing(Ring& ring, bool vram) {
     auto& blocks = ring.blocks;
+    const u64 keep_blocks = vram ? VRAM_RING_KEEP_BLOCKS : RING_KEEP_BLOCKS;
+    const u64 extra_idle = vram ? VRAM_RING_IDLE_FRAMES : RING_IDLE_FRAMES;
+    const u64 keep_idle = vram ? VRAM_RING_KEEP_IDLE_FRAMES : RING_KEEP_IDLE_FRAMES;
     u32 freed = 0;
     for (size_t i = blocks.size(); i-- > 0;) {
         const Block& block = blocks[i];
-        const u64 idle_frames =
-            blocks.size() > RING_KEEP_BLOCKS ? RING_IDLE_FRAMES : RING_KEEP_IDLE_FRAMES;
+        const u64 idle_frames = blocks.size() > keep_blocks ? extra_idle : keep_idle;
         if (freed >= MAX_FREES_PER_FRAME || frame - block.last_used_frame < idle_frames ||
             !scheduler.IsFree(block.buffer->LastTick())) {
             continue;
@@ -207,11 +219,12 @@ void StagingBufferPool::TrimRing(Ring& ring) {
     }
 }
 
-void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache) {
+void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache, bool vram) {
+    const u64 idle_frames = vram ? VRAM_LARGE_IDLE_FRAMES : LARGE_IDLE_FRAMES;
     u32 freed = 0;
     std::erase_if(cache, [&](const LargeBuffer& entry) {
         if (freed >= MAX_FREES_PER_FRAME || entry.held ||
-            frame - entry.last_used_frame < LARGE_IDLE_FRAMES || !scheduler.IsFree(entry.tick)) {
+            frame - entry.last_used_frame < idle_frames || !scheduler.IsFree(entry.tick)) {
             return false;
         }
         ++freed;
@@ -219,6 +232,14 @@ void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache) {
     });
 }
 
-void StagingBufferPool::PublishStats() const {}
+void StagingBufferPool::PublishStats() const {
+    for (u32 type = 0; type < NUM_TYPES; ++type) {
+        u64 bytes = u64{rings[type].blocks.size()} * BLOCK_SIZE;
+        for (const LargeBuffer& entry : large_caches[type]) {
+            bytes += entry.buffer->SizeBytes();
+        }
+        g_staging_bytes[type].store(bytes, std::memory_order_relaxed);
+    }
+}
 
 } // namespace Render::Vk

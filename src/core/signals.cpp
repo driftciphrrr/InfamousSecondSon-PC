@@ -13,7 +13,9 @@
 #include "common/decoder.h"
 #include "common/signal_context.h"
 #include "core/cpu_patches.h" // Windows static guest red-zone protection
+#include "common/singleton.h"
 #include "core/libraries/kernel/kernel.h"
+#include "core/linker.h"
 #include "core/libraries/kernel/threads/exception.h"
 #include "core/signals.h"
 #include "emulator.h"
@@ -31,12 +33,23 @@ static constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
 namespace Core {
 
 
-/// "module+offset" for a code address, or the bare address outside any module (game code).
+/// The game module (eboot.bin, a .prx) holding a guest address, or nullptr.
+static const Module* FindGuestModule(u64 address) {
+    return Common::Singleton<Linker>::Instance()->FindByAddress(address);
+}
+
+/// "module+offset" for a code address: a host module, a game module (eboot.bin+offset, an
+/// offset from the module's base, so the game's file can be looked at without the run), or the
+/// bare address outside any.
 static std::string DescribeAddress(u64 address) {
     HMODULE module = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCWSTR>(address), &module)) {
+        if (const Module* guest = FindGuestModule(address)) {
+            return fmt::format("{:#x} ({}+{:#x})", address, guest->name,
+                               address - guest->GetBaseAddress());
+        }
         return fmt::format("{:#x}", address);
     }
     wchar_t path[MAX_PATH]{};
@@ -95,7 +108,11 @@ static bool WriteDump(const wchar_t* name, EXCEPTION_POINTERS* pExp) {
         std::array<u64, 256> rsps{};
         u32 count{};
         u32 next{};
+        u64 code{}; // the crash's code page and one on each side, which the dump leaves out too
     } stacks;
+    if (pExp && pExp->ContextRecord) {
+        stacks.code = (pExp->ContextRecord->Rip & ~u64{0xFFF}) - 0x1000;
+    }
     MINIDUMP_CALLBACK_INFORMATION callback_info{
         .CallbackRoutine = [](PVOID param, PMINIDUMP_CALLBACK_INPUT input,
                               PMINIDUMP_CALLBACK_OUTPUT output) -> BOOL {
@@ -108,6 +125,10 @@ static bool WriteDump(const wchar_t* name, EXCEPTION_POINTERS* pExp) {
                 if (ranges->next < ranges->count) {
                     output->MemoryBase = ranges->rsps[ranges->next++] & ~u64{0xF};
                     output->MemorySize = 64 * 1024;
+                } else if (ranges->code != 0) {
+                    output->MemoryBase = ranges->code;
+                    output->MemorySize = 3 * 0x1000;
+                    ranges->code = 0;
                 }
             }
             return TRUE;
@@ -131,6 +152,50 @@ static bool WriteDump(const wchar_t* name, EXCEPTION_POINTERS* pExp) {
     return written;
 }
 
+/// Copies memory that may not be readable; false if any of it isn't.
+static bool ReadMemory(u64 address, void* out, size_t size) {
+    SIZE_T read = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(address), out, size,
+                             &read) &&
+           read == size;
+}
+
+/// For a crash in game code: its registers, the code bytes around it (to find the spot in the
+/// game's own eboot.bin, which the dump doesn't hold, from the log alone) and the values on the
+/// stack that point into game code, the likely callers (game code has no unwind data to walk).
+static void LogGuestCrashState(const CONTEXT& c) {
+    LOG_CRITICAL(Debug,
+                 "Crash: rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} "
+                 "rsp={:#x}",
+                 c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.Rsp);
+    LOG_CRITICAL(Debug,
+                 "Crash: r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} "
+                 "r15={:#x} eflags={:#x}",
+                 c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15, c.EFlags);
+    constexpr u64 Before = 48;
+    constexpr u64 After = 32;
+    std::array<u8, Before + After> code{};
+    if (ReadMemory(c.Rip - Before, code.data(), code.size())) {
+        std::string hex;
+        for (size_t i = 0; i < code.size(); ++i) {
+            hex += i == Before ? fmt::format("[{:02x}]", code[i]) : fmt::format("{:02x}", code[i]);
+            hex += (i + 1) % 16 == 0 || i + 1 == Before ? " " : "";
+        }
+        LOG_CRITICAL(Debug, "Crash: code from rip-{}: {}", Before, hex);
+    }
+    std::array<u64, 256> stack{};
+    if (!ReadMemory(c.Rsp, stack.data(), sizeof(stack))) {
+        return;
+    }
+    u32 found = 0;
+    for (u32 i = 0; i < stack.size() && found < 16; ++i) {
+        if (FindGuestModule(stack[i])) {
+            LOG_CRITICAL(Debug, "Crash: stack rsp+{:#x} -> {}", i * 8, DescribeAddress(stack[i]));
+            ++found;
+        }
+    }
+}
+
 /// Logs where a crash happened and writes a minidump next to the log, so a crash met while
 /// playing can be found without reproducing it.
 static void ReportCrash(EXCEPTION_POINTERS* pExp) {
@@ -148,6 +213,9 @@ static void ReportCrash(EXCEPTION_POINTERS* pExp) {
     const u32 num_frames = WalkStack(*pExp->ContextRecord, frames.data(), frames.size());
     for (u32 i = 0; i < num_frames; ++i) {
         LOG_CRITICAL(Debug, "Crash: #{:02} {}", i, DescribeAddress(frames[i]));
+    }
+    if (FindGuestModule(rip)) {
+        LogGuestCrashState(*pExp->ContextRecord);
     }
     WriteDump(L"crash.dmp", pExp);
 }
@@ -309,11 +377,11 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
         use_static_windows_guest_red_zone_protection ? static_protection_exception : true;
     if (report_unhandled) {
         LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {}", code, address);
-        if (code != EXCEPTION_BREAKPOINT && code != EXCEPTION_SINGLE_STEP) {
-            static std::atomic_flag reported;
-            if (!reported.test_and_set()) {
-                ReportCrash(pExp);
-            }
+        // Breakpoints too: the game's own traps (int3 at an assert) end the run like any crash
+        // (a tester's 11-17 run, at eboot+0x640764, left no dump to find which one).
+        static std::atomic_flag reported;
+        if (!reported.test_and_set()) {
+            ReportCrash(pExp);
         }
         Common::Singleton<Core::Emulator>::Instance()->Shutdown();
     }

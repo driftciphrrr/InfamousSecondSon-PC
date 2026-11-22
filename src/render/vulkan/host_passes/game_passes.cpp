@@ -4,6 +4,7 @@
 // The game's passes made natively (pass_replace.h), each reading and writing the images the
 // game's own draw would.
 
+#include <bit>
 #include <cmath>
 #include <memory>
 #include <cstring>
@@ -47,12 +48,17 @@
 #include "render/host_shaders/camera_motion_frag.h"
 #include "render/host_shaders/half_far_frag.h"
 #include "render/host_shaders/fill_frag.h"
+#include "render/host_shaders/mesh_u16x4_vert.h"
+#include "render/host_shaders/scene_copy_frag.h"
 #include "render/host_shaders/tonemap_frag.h"
 #include "render/vulkan/liverpool_to_vk.h"
+#include "render/vulkan/vk_graphics_pipeline.h"
+#include "render/vulkan/vk_rasterizer.h"
 #include "render/host_shaders/post_blur7_frag.h"
 #include "render/texture_cache/image_view.h"
 #include "render/texture_cache/texture_cache.h"
 #include "render/vulkan/host_passes/pass_replace.h"
+#include "render/vulkan/vk_dlss.h"
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_platform.h"
 #include "render/vulkan/vk_runtime.h"
@@ -175,8 +181,13 @@ struct FullscreenPass {
     vk::Pipeline Get(vk::Device device, vk::Format format, std::span<const u32> fragment_spv,
                      const char* name, const vk::SpecializationInfo* specialization = nullptr,
                      vk::Format format1 = vk::Format::eUndefined,
-                     const Stencil* stencil = nullptr) {
+                     const Stencil* stencil = nullptr, u32 write_mask = 0xf) {
         u64 key = u64{static_cast<u32>(format)} << 32 | static_cast<u32>(format1);
+        if (write_mask != 0xf) {
+            // Masked fills have a single colour attachment. Reserve a non-format key for them.
+            ASSERT(format1 == vk::Format::eUndefined && !stencil);
+            key |= 0x80000000u | write_mask;
+        }
         if (stencil) {
             // Mixed in FNV-1a style: few enough states that a clash isn't a concern.
             const auto mix = [&key](u32 v) { key = (key ^ v) * 0x100000001b3ULL; };
@@ -254,8 +265,7 @@ struct FullscreenPass {
             .srcAlphaBlendFactor = vk::BlendFactor::eZero,
             .dstAlphaBlendFactor = vk::BlendFactor::eZero,
             .alphaBlendOp = vk::BlendOp::eAdd,
-            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+            .colorWriteMask = vk::ColorComponentFlags{write_mask},
         };
         const std::array attachments{attachment, attachment};
         const vk::PipelineColorBlendStateCreateInfo blend{
@@ -297,7 +307,8 @@ struct FullscreenPass {
               const void* push, u32 push_size, Render::Image* dst1 = nullptr,
               const Render::ImageViewInfo* dst1_view_info = nullptr,
               Render::Image* stencil = nullptr,
-              const Render::ImageViewInfo* stencil_view_info = nullptr) {
+              const Render::ImageViewInfo* stencil_view_info = nullptr,
+              const Rasterizer::HostDrawArea* area = nullptr) {
         ASSERT(!dst1 || (dst1_view_info && !depth_target));
         ASSERT(!stencil || (stencil_view_info && !depth_target));
         ASSERT(inputs.size() == samplers.size());
@@ -380,11 +391,10 @@ struct FullscreenPass {
         }
         const auto cmdbuf = host.scheduler.CommandBuffer();
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
-        cmdbuf.setViewport(0, vk::Viewport{.width = static_cast<float>(width),
-                                           .height = static_cast<float>(height),
-                                           .minDepth = 0.0f,
-                                           .maxDepth = 1.0f});
-        cmdbuf.setScissor(0, vk::Rect2D{.extent = {width, height}});
+        const vk::Viewport full_viewport{.width = static_cast<float>(width),
+                                         .height = static_cast<float>(height), .maxDepth = 1.0f};
+        cmdbuf.setViewport(0, area ? area->viewport : full_viewport);
+        cmdbuf.setScissor(0, area ? area->scissor : vk::Rect2D{.extent = {width, height}});
         if (!inputs.empty()) {
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *layout, 0,
                                         std::span{writes.data(), inputs.size()});
@@ -1664,7 +1674,7 @@ bool RunSsrBlur(Host& host, const Draw& draw) {
 
 bool RunSsrTrace(Host& host, const Draw& draw) {
     struct Push {
-        float f[55];
+        float f[59];
     };
     static u32 refused = 0, logged = 0;
     // Checked before the pass is made: its layout needs them.
@@ -1730,6 +1740,31 @@ bool RunSsrTrace(Host& host, const Draw& draw) {
     std::memcpy(&push.f[50], camera.data(), sizeof(camera));
     push.f[53] = 1.0f / draw.rt0_width;
     push.f[54] = 1.0f / draw.rt0_height;
+    // ssr_quality: the march's step (of the screen), most steps, and refinement halvings of the
+    // hit. Medium is the game's own; the march reaches steps x step of the screen.
+    int quality = g_ssr_quality.load(std::memory_order_relaxed);
+    if (quality < 0) {
+        const char* env = std::getenv("INFAMOUS_SSR_QUALITY");
+        quality = SsrQualityFromName(env ? std::string_view{env} : std::string_view{"medium"});
+        g_ssr_quality.store(quality, std::memory_order_relaxed);
+    }
+    struct Level {
+        float step;
+        float steps;
+        float refine;
+    };
+    static constexpr std::array<Level, 5> Levels{{
+        {2.5f / 540.0f, 0.0f, 0.0f},   // off: nothing traced, the history fades out
+        {4.0f / 540.0f, 40.0f, 0.0f},  // low: coarse and short (0.30 of the screen)
+        {2.5f / 540.0f, 100.0f, 0.0f}, // medium: the game's (0.46)
+        {1.5f / 540.0f, 220.0f, 4.0f}, // high: finer, further (0.61), hits refined
+        {1.0f / 540.0f, 450.0f, 6.0f}, // epic: finest, furthest (0.83)
+    }};
+    const Level& level = Levels[std::clamp(quality, 0, 4)];
+    push.f[55] = level.step;
+    push.f[56] = level.steps;
+    push.f[57] = level.refine;
+    push.f[58] = 0.0f;
     const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
     LogOnce(logged, "ssr_trace", draw, *dst, map,
             fmt::format(", normals {}x{} (scale {} {}), fade {}, depth bias {} scale {}",
@@ -2680,23 +2715,36 @@ bool RunFill(Host& host, const Draw& draw) {
     }();
     static u32 refused = 0, logged = 0;
     const auto& regs = draw.regs;
-    // Colour only, every pixel and channel: fills that test or write the depth or stencil (a
-    // fill of the sky's pixels only turned the lit scene dark, 11-17), blend or mask channels
-    // are the game's.
-    const bool depth_used = regs.depth_buffer.DepthValid() &&
-                            (regs.depth_control.depth_enable ||
-                             regs.depth_control.depth_write_enable);
-    const bool stencil_used =
-        regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid();
-    if (draw.rt0 == 0 || regs.color_buffers[1] || depth_used || stencil_used ||
-        regs.blend_control[0].enable || regs.color_target_mask.GetMask(0) != 0xf) {
-        LeftToGame(refused, "fill", "not a colour-only fill");
+    const auto& key = host.pipeline.GetGraphicsKey();
+    const auto& cb = regs.color_buffers[0];
+    auto masks = key.write_masks;
+    Dlss::ApplyHudLayerMask(masks, draw.rt0);
+    const u32 mask = static_cast<u32>(masks[0]);
+    const auto number = cb.GetNumberFmt();
+    const bool float_output = number == AmdGpu::NumberFormat::Float ||
+                              number == AmdGpu::NumberFormat::Unorm ||
+                              number == AmdGpu::NumberFormat::Snorm;
+    if (!draw.rt0 || draw.vs_hash != 0xfd2a358b || host.is_indexed || host.vertex_offset ||
+        regs.num_indices != 3 || regs.num_instances.NumInstances() != 1 ||
+        regs.primitive_type != AmdGpu::PrimitiveType::TriangleList || regs.IsClipDisabled() ||
+        regs.clipper_control.dx_rasterization_kill || regs.vs_output_control.clip_distance_enable ||
+        regs.vs_output_control.cull_distance_enable ||
+        regs.polygon_control.CullingMode() != AmdGpu::CullMode::None ||
+        key.polygon_mode != AmdGpu::PolygonMode::Fill || key.num_color_attachments != 1 ||
+        key.mrt_mask != 1 || !mask || regs.blend_control[0].enable ||
+        regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
+        key.logic_op != AmdGpu::ColorControl::LogicOp::Copy || !float_output ||
+        cb.GetNumberConversion() != AmdGpu::NumberConversion::None ||
+        regs.depth_control.depth_bounds_enable || regs.depth_render_control.depth_clear_enable ||
+        regs.depth_render_control.stencil_clear_enable ||
+        (regs.depth_buffer.DepthValid() &&
+         (regs.depth_control.depth_enable || regs.depth_control.depth_write_enable)) ||
+        (regs.depth_buffer.StencilValid() && regs.depth_control.stencil_enable)) {
+        LeftToGame(refused, "fill", "unsupported fill geometry or attachment state");
         return false;
     }
-    Render::Image* dst = host.color_target(host, 0);
-    if (!dst || dst->info.size.width != draw.rt0_width ||
-        dst->info.size.height != draw.rt0_height) {
-        LeftToGame(refused, "fill", "target not found or not the draw's size");
+    const auto area = host.rasterizer.GetHostFillArea();
+    if (!area) {
         return false;
     }
     // The full-screen triangle's positions, at the start of one of the vertex shader's buffers.
@@ -2715,12 +2763,455 @@ bool RunFill(Host& host, const Draw& draw) {
     std::memcpy(&push.f[0], colour.data(), sizeof(colour));
     const u32 map = PackedExportMap(draw);
     std::memcpy(&push.f[4], &map, 4);
+    Render::TextureCache::ImageDesc desc{cb, host.cb_extents[0]};
+    const auto id = host.texture_cache.FindImage(desc, true);
+    if (!id) {
+        return false;
+    }
+    auto& dst = host.texture_cache.GetImage(id);
+    if (dst.info.size.width != draw.rt0_width || dst.info.size.height != draw.rt0_height ||
+        dst.info.resources != Render::SubresourceExtent{} || dst.info.num_samples != 1 ||
+        dst.backing->num_samples != 1 || key.color_samples[0] != 1 ||
+        desc.view_info.range != Render::SubresourceRange{}) {
+        return false;
+    }
+    // A partial fill reads the old channels and pixels. Synchronize the target before loading it.
+    const auto& view = host.texture_cache.FindRenderTarget(id, desc).info;
+    // FindRenderTarget registers previously unseen clear metadata.
+    if (host.texture_cache.IsMetaCleared(cb.CmaskAddress(), 0)) {
+        return false;
+    }
+    if (logged < 2) {
+        LogOnce(logged, "fill", draw, dst, map,
+                fmt::format(", channel mask {:#x}, scissor {}x{}", mask,
+                            area->scissor.extent.width, area->scissor.extent.height));
+    }
+    auto pipeline = pass.Get(host.instance.GetDevice(), view.format, FILL_FRAG, "fill.frag",
+                             nullptr, vk::Format::eUndefined, nullptr, mask);
+    pass.Draw(host, {}, dst, view, pipeline, &push, sizeof(push), nullptr, nullptr,
+              nullptr, nullptr, &*area);
+    static u64 masked_runs = 0;
+    if (mask != 0xf && std::has_single_bit(++masked_runs)) {
+        LOG_INFO(Render_Vulkan, "Host pass fill: {} masked draws, latest channel mask {:#x}",
+                 masked_runs, mask);
+    }
+    return true;
+}
+
+/// A game mesh drawn natively: the draw's index buffer and vertex buffer (the latter read raw by
+/// the host vertex shader at binding 7), into its colour target and depth target with its depth
+/// test, cull mode, viewport and depth range. One push constant block for both stages.
+struct MeshPass {
+    vk::UniqueDescriptorSetLayout set_layout;
+    vk::UniquePipelineLayout layout;
+    std::vector<vk::UniqueSampler> samplers;
+    std::unordered_map<u64, vk::UniquePipeline> pipelines;
+    static constexpr u32 VertexBinding = 7;
+    static constexpr u32 PushSize = 32 * 4;
+
+    void Create(vk::Device device, std::initializer_list<vk::Filter> filters) {
+        std::vector<vk::DescriptorSetLayoutBinding> bindings;
+        for (const vk::Filter filter : filters) {
+            bindings.push_back({
+                .binding = static_cast<u32>(bindings.size()),
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eFragment,
+            });
+            samplers.push_back(Check<"create mesh pass sampler">(device.createSamplerUnique({
+                .magFilter = filter,
+                .minFilter = filter,
+                .mipmapMode = vk::SamplerMipmapMode::eNearest,
+                .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+                .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+                .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+                .maxLod = 0.0f,
+            })));
+        }
+        bindings.push_back({
+            .binding = VertexBinding,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eVertex,
+        });
+        set_layout = Check<"create mesh pass set layout">(device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = static_cast<u32>(bindings.size()),
+            .pBindings = bindings.data(),
+        }));
+        const vk::PushConstantRange push{
+            .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+            .offset = 0,
+            .size = PushSize,
+        };
+        layout = Check<"create mesh pass layout">(device.createPipelineLayoutUnique({
+            .setLayoutCount = 1,
+            .pSetLayouts = &*set_layout,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &push,
+        }));
+    }
+
+    /// The draw's fixed state the pipeline is made with.
+    struct State {
+        vk::Format color;
+        vk::Format depth;
+        bool depth_test;
+        bool depth_write;
+        vk::CompareOp depth_compare;
+        vk::CullModeFlags cull;
+        vk::FrontFace front;
+        bool depth_clamp;
+    };
+
+    vk::Pipeline Get(vk::Device device, const State& st, std::span<const u32> vertex_spv,
+                     std::span<const u32> fragment_spv, const char* name) {
+        u64 key = 0xcbf29ce484222325ULL;
+        const auto mix = [&key](u32 v) { key = (key ^ v) * 0x100000001b3ULL; };
+        mix(static_cast<u32>(st.color));
+        mix(static_cast<u32>(st.depth));
+        mix(u32{st.depth_test} | u32{st.depth_write} << 1 | u32{st.depth_clamp} << 2);
+        mix(static_cast<u32>(st.depth_compare));
+        mix(static_cast<u32>(VkCullModeFlags(st.cull)));
+        mix(static_cast<u32>(st.front));
+        if (const auto it = pipelines.find(key); it != pipelines.end()) {
+            return *it->second;
+        }
+        const vk::ShaderModule vs = CompileSPV(vertex_spv, device);
+        const vk::ShaderModule fs = CompileSPV(fragment_spv, device);
+        ASSERT(vs && fs);
+        SetObjectName(device, fs, name);
+        const std::array stages{
+            vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eVertex, .module = vs, .pName = "main"},
+            vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eFragment, .module = fs, .pName = "main"},
+        };
+        const bool has_stencil = st.depth == vk::Format::eD32SfloatS8Uint ||
+                                 st.depth == vk::Format::eD24UnormS8Uint ||
+                                 st.depth == vk::Format::eD16UnormS8Uint;
+        const vk::PipelineRenderingCreateInfo rendering{
+            .colorAttachmentCount = 1,
+            .pColorAttachmentFormats = &st.color,
+            .depthAttachmentFormat = st.depth,
+            .stencilAttachmentFormat = has_stencil ? st.depth : vk::Format::eUndefined,
+        };
+        const vk::PipelineDepthStencilStateCreateInfo depth_state{
+            .depthTestEnable = st.depth_test,
+            .depthWriteEnable = st.depth_write,
+            .depthCompareOp = st.depth_compare,
+        };
+        const vk::PipelineVertexInputStateCreateInfo vertex_input{};
+        const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
+            .topology = vk::PrimitiveTopology::eTriangleList,
+        };
+        const vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
+        const vk::PipelineRasterizationStateCreateInfo raster{
+            .depthClampEnable = st.depth_clamp,
+            .polygonMode = vk::PolygonMode::eFill,
+            .cullMode = st.cull,
+            .frontFace = st.front,
+            .lineWidth = 1.0f,
+        };
+        const vk::PipelineMultisampleStateCreateInfo multisample{
+            .rasterizationSamples = vk::SampleCountFlagBits::e1,
+        };
+        const vk::PipelineColorBlendAttachmentState attachment{
+            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+        };
+        const vk::PipelineColorBlendStateCreateInfo blend{
+            .attachmentCount = 1,
+            .pAttachments = &attachment,
+        };
+        const std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+        const vk::PipelineDynamicStateCreateInfo dynamic{
+            .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
+            .pDynamicStates = dynamic_states.data(),
+        };
+        auto pipeline = Check<"create mesh pass pipeline">(device.createGraphicsPipelineUnique(
+            {}, vk::GraphicsPipelineCreateInfo{
+                    .pNext = &rendering,
+                    .stageCount = static_cast<u32>(stages.size()),
+                    .pStages = stages.data(),
+                    .pVertexInputState = &vertex_input,
+                    .pInputAssemblyState = &input_assembly,
+                    .pViewportState = &viewport,
+                    .pRasterizationState = &raster,
+                    .pMultisampleState = &multisample,
+                    .pDepthStencilState = &depth_state,
+                    .pColorBlendState = &blend,
+                    .pDynamicState = &dynamic,
+                    .layout = *layout,
+                }));
+        device.destroyShaderModule(vs);
+        device.destroyShaderModule(fs);
+        LOG_INFO(Render_Vulkan, "Host mesh pipeline {} for {} and {}", name, vk::to_string(st.color),
+                 vk::to_string(st.depth));
+        return *pipelines.emplace(key, std::move(pipeline)).first->second;
+    }
+
+    /// The game's buffers of the draw: its indices and its vertex attribute 0's buffer.
+    struct Buffers {
+        const Render::Buffer* index;
+        u64 index_offset;
+        u32 index_bytes;
+        vk::IndexType index_type;
+        const Render::Buffer* vertex;
+        u64 vertex_offset;
+        u32 vertex_bytes;
+    };
+
+    void Draw(Host& host, std::span<const Input> inputs, Render::Image& dst,
+              const Render::ImageViewInfo& dst_view_info, Render::Image& depth,
+              const Render::ImageViewInfo& depth_view_info, vk::Pipeline pipeline,
+              const vk::Viewport& vp, const Buffers& buffers, u32 index_count, const void* push) {
+        host.scheduler.EndRendering();
+        for (const Input& input : inputs) {
+            host.runtime.Transit(input.image, input.Layout(),
+                                 vk::PipelineStageFlagBits2::eFragmentShader,
+                                 vk::AccessFlagBits2::eShaderRead);
+        }
+        host.runtime.Transit(&dst, vk::ImageLayout::eColorAttachmentOptimal,
+                             vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                             vk::AccessFlagBits2::eColorAttachmentWrite |
+                                 vk::AccessFlagBits2::eColorAttachmentRead);
+        host.runtime.Transit(&depth, vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                             vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                 vk::PipelineStageFlagBits2::eLateFragmentTests,
+                             vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+                                 vk::AccessFlagBits2::eDepthStencilAttachmentRead);
+        host.runtime.FlushBarriers();
+        const vk::RenderingAttachmentInfo color_attachment{
+            .imageView = *dst.FindView(dst_view_info).image_view,
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eLoad,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+        };
+        const vk::RenderingAttachmentInfo depth_attachment{
+            .imageView = *depth.FindView(depth_view_info).image_view,
+            .imageLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eLoad,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+        };
+        const bool has_stencil = static_cast<bool>(depth.aspect_mask & vk::ImageAspectFlagBits::eStencil);
+        std::array<vk::DescriptorImageInfo, 8> image_infos{};
+        std::array<vk::WriteDescriptorSet, 9> writes{};
+        ASSERT(inputs.size() <= image_infos.size() && inputs.size() == samplers.size());
+        for (u32 i = 0; i < inputs.size(); ++i) {
+            image_infos[i] = {.sampler = *samplers[i],
+                              .imageView = inputs[i].view,
+                              .imageLayout = inputs[i].Layout()};
+            writes[i] = {.dstBinding = i,
+                         .descriptorCount = 1,
+                         .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                         .pImageInfo = &image_infos[i]};
+        }
+        const vk::DescriptorBufferInfo vertex_info{
+            .buffer = buffers.vertex->Handle(),
+            .offset = buffers.vertex_offset,
+            .range = buffers.vertex_bytes,
+        };
+        writes[inputs.size()] = {.dstBinding = VertexBinding,
+                                 .descriptorCount = 1,
+                                 .descriptorType = vk::DescriptorType::eStorageBuffer,
+                                 .pBufferInfo = &vertex_info};
+        const u32 width = dst.info.size.width;
+        const u32 height = dst.info.size.height;
+        const auto cmdbuf = host.scheduler.CommandBuffer();
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+        cmdbuf.setViewport(0, vp);
+        cmdbuf.setScissor(0, vk::Rect2D{.extent = {width, height}});
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *layout, 0,
+                                    std::span{writes.data(), inputs.size() + 1});
+        cmdbuf.pushConstants(*layout,
+                             vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+                             0, PushSize, push);
+        cmdbuf.bindIndexBuffer(buffers.index->Handle(), buffers.index_offset, buffers.index_type);
+        cmdbuf.beginRendering(vk::RenderingInfo{
+            .renderArea = {.extent = {width, height}},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &color_attachment,
+            .pDepthAttachment = &depth_attachment,
+            .pStencilAttachment = has_stencil ? &depth_attachment : nullptr,
+        });
+        cmdbuf.drawIndexed(index_count, 1, 0, 0, 0);
+        cmdbuf.endRendering();
+        host.scheduler.GetDynamicState().Invalidate();
+        // As a game draw reports its buffers: copies in the stream buffer need no tracking.
+        const Render::Buffer* stream = &host.rasterizer.GetBufferCache().GetStreamBuffer();
+        for (const auto [buffer, offset, size] :
+             {std::tuple{buffers.index, buffers.index_offset, buffers.index_bytes},
+              std::tuple{buffers.vertex, buffers.vertex_offset, buffers.vertex_bytes}}) {
+            if (buffer != stream) {
+                host.runtime.AccessBuffer(buffer, offset, size,
+                                          vk::PipelineStageFlagBits2::eAllGraphics,
+                                          vk::AccessFlagBits2::eShaderRead |
+                                              vk::AccessFlagBits2::eIndexRead,
+                                          false);
+            }
+        }
+        for (Render::Image* target : {&dst, &depth}) {
+            target->flags |= Render::ImageFlagBits::GpuModified;
+            target->flags &= ~Render::ImageFlagBits::Dirty;
+        }
+    }
+};
+
+/// The game's viewport 0 as a draw sets it (Rasterizer::UpdateViewportScissorState), for the
+/// plain case: clipping on, no HUD redirect. False when it isn't that case.
+static bool GameViewport(const Host& host, vk::Viewport& out) {
+    const auto& regs = host.regs;
+    const auto& vp = regs.viewports[0];
+    const auto& ctl = regs.viewport_control;
+    if (vp.xscale == 0 || regs.IsClipDisabled()) {
+        return false;
+    }
+    const float zoffset = ctl.zoffset_enable ? vp.zoffset : 0.f;
+    const float zscale = ctl.zscale_enable ? vp.zscale : 1.f;
+    if (regs.clipper_control.clip_space == AmdGpu::ClipSpace::MinusWToW) {
+        out.minDepth = zoffset - zscale;
+        out.maxDepth = zoffset + zscale;
+    } else {
+        out.minDepth = zoffset;
+        out.maxDepth = zoffset + zscale;
+    }
+    if (!host.instance.IsDepthRangeUnrestrictedSupported()) {
+        out.minDepth = std::max(out.minDepth, 0.f);
+        out.maxDepth = std::min(out.maxDepth, 1.f);
+    }
+    const float xoffset = ctl.xoffset_enable ? vp.xoffset : 0.f;
+    const float xscale = ctl.xscale_enable ? vp.xscale : 1.f;
+    const float yoffset = ctl.yoffset_enable ? vp.yoffset : 0.f;
+    const float yscale = ctl.yscale_enable ? vp.yscale : 1.f;
+    out.x = xoffset - xscale;
+    out.y = yoffset - yscale;
+    out.width = xscale * 2.0f;
+    out.height = yscale * 2.0f;
+    return true;
+}
+
+bool RunSceneCopy(Host& host, const Draw& draw) {
+    static MeshPass& pass = *[&] {
+        auto* p = new MeshPass;
+        p->Create(host.instance.GetDevice(), {vk::Filter::eNearest});
+        return p;
+    }();
+    static u32 refused = 0, logged = 0;
+    const auto& regs = draw.regs;
+    // One indexed triangle list of the game's vertex shader, depth tested, no stencil or blend.
+    const bool plain = host.is_indexed && host.vs.pgm_hash == 0x4ada9d63 && draw.rt0 != 0 &&
+                       !regs.color_buffers[1] && regs.num_instances.NumInstances() == 1 &&
+                       regs.primitive_type == AmdGpu::PrimitiveType::TriangleList &&
+                       regs.depth_buffer.DepthValid() &&
+                       !(regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid()) &&
+                       !regs.blend_control[0].enable &&
+                       regs.color_target_mask.GetMask(0) == 0xf;
+    vk::Viewport vp{};
+    if (!plain || !GameViewport(host, vp)) {
+        LeftToGame(refused, "scene_copy", "not the plain indexed mesh draw (vs {:#x})",
+                   host.vs.pgm_hash);
+        return false;
+    }
+    Render::Image* dst = host.color_target(host, 0);
+    std::array<Input, 1> in{};
+    if (!dst || dst->info.size.width != draw.rt0_width ||
+        dst->info.size.height != draw.rt0_height || !Inputs(host, dst, in, "scene_copy", refused)) {
+        return false;
+    }
+    // The vertex buffer: attribute 0, four 16-bit values (unsigned or signed) or three floats.
+    const auto& fetch = host.pipeline.GetFetchShader();
+    if (fetch.attributes.size() != 1) {
+        LeftToGame(refused, "scene_copy", "{} vertex attributes", fetch.attributes.size());
+        return false;
+    }
+    const AmdGpu::Buffer vsharp = fetch.attributes[0].GetSharp(host.vs);
+    const auto nfmt = vsharp.GetNumberFmt();
+    const auto dfmt = vsharp.GetDataFmt();
+    const bool s16x4 = dfmt == AmdGpu::DataFormat::Format16_16_16_16 &&
+                       nfmt == AmdGpu::NumberFormat::Sint;
+    const bool u16x4 = s16x4 || (dfmt == AmdGpu::DataFormat::Format16_16_16_16 &&
+                                 (nfmt == AmdGpu::NumberFormat::Ubnorm ||
+                                  nfmt == AmdGpu::NumberFormat::Uint));
+    const bool f32x3 = dfmt == AmdGpu::DataFormat::Format32_32_32 &&
+                       nfmt == AmdGpu::NumberFormat::Float;
+    if (!(u16x4 || f32x3) ||
+        fetch.attributes[0].GetStepRate() != Shader::Gcn::VertexAttribute::InstanceIdType::None ||
+        vsharp.GetStride() < (f32x3 ? 12u : 8u) || (f32x3 && vsharp.GetStride() % 4 != 0)) {
+        LeftToGame(refused, "scene_copy", "vertex format {} / {}, stride {}",
+                   u32(vsharp.GetDataFmt()), u32(nfmt), vsharp.GetStride());
+        return false;
+    }
+    std::array<float, 16> m{};
+    if (!ReadConstants(host.vs, 0, 44, m)) {
+        LeftToGame(refused, "scene_copy", "matrix not read");
+        return false;
+    }
+    // The depth target, as the game's draw binds it.
+    const auto htile = regs.depth_htile_data_base.GetAddress();
+    Render::TextureCache::ImageDesc depth_desc{regs.depth_buffer, regs.depth_view,
+                                               regs.depth_control, htile, host.db_extent};
+    const Render::ImageId depth_id = host.texture_cache.FindImage(depth_desc);
+    if (!depth_id) {
+        LeftToGame(refused, "scene_copy", "depth target not found");
+        return false;
+    }
+    Render::Image& depth = host.texture_cache.GetImage(depth_id);
+    const Render::ImageViewInfo depth_view{regs.depth_buffer, regs.depth_view, regs.depth_control};
+    // The game's buffers, as its draw would bind them.
+    auto& buffer_cache = host.rasterizer.GetBufferCache();
+    const bool index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
+    const u32 index_size = index16 ? 2u : 4u;
+    const u32 index_bytes = regs.num_indices * index_size;
+    const VAddr index_address =
+        regs.index_base_address.Address<VAddr>() + u64{host.index_offset} * index_size;
+    const auto [index_buffer, index_offset] =
+        buffer_cache.ObtainBuffer(index_address, index_bytes, false, false, true);
+    const u32 stride = vsharp.GetStride();
+    const VAddr first_vertex = vsharp.base_address + u64{host.vertex_offset} * stride;
+    const u32 vertex_bytes = static_cast<u32>(vsharp.GetSize() - u64{host.vertex_offset} * stride);
+    // Bound from an offset the storage buffer alignment allows, the rest passed in bytes.
+    const auto [vertex_buffer, vertex_offset] =
+        buffer_cache.ObtainBuffer(first_vertex, vertex_bytes, false, false, true);
+    const u64 align = host.instance.StorageMinAlignment();
+    const u64 bound_offset = Common::AlignDown(vertex_offset, align);
+    const u32 shift = static_cast<u32>(vertex_offset - bound_offset);
+    std::array<float, 32> push{};
+    std::memcpy(push.data(), m.data(), sizeof(m));
+    std::memcpy(&push[16], &shift, 4);
+    std::memcpy(&push[17], &stride, 4);
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push[18], &map, 4);
+    const u32 vertex_format = f32x3 ? 1u : s16x4 ? 2u : 0u;
+    std::memcpy(&push[19], &vertex_format, 4);
+    const MeshPass::State state{
+        .color = Render::ImageViewInfo{regs.color_buffers[0]}.format,
+        .depth = depth.info.pixel_format,
+        .depth_test = static_cast<bool>(regs.depth_control.depth_enable),
+        .depth_write = static_cast<bool>(regs.depth_control.depth_enable &&
+                                         regs.depth_control.depth_write_enable),
+        .depth_compare = LiverpoolToVK::CompareOp(regs.depth_control.depth_func),
+        .cull = LiverpoolToVK::CullMode(regs.polygon_control.CullingMode()),
+        .front = LiverpoolToVK::FrontFace(regs.polygon_control.front_face),
+        .depth_clamp = !regs.depth_render_override.disable_viewport_clamp,
+    };
     const Render::ImageViewInfo view{regs.color_buffers[0]};
-    LogOnce(logged, "fill", draw, *dst, map,
-            fmt::format(", colour {} {} {} {}", colour[0], colour[1], colour[2], colour[3]));
-    pass.Draw(host, std::span<const Input>{}, *dst, view,
-              pass.Get(host.instance.GetDevice(), view.format, FILL_FRAG, "fill.frag"), &push,
-              sizeof(push));
+    LogOnce(logged, "scene_copy", draw, *dst, map,
+            fmt::format(", {} indices, vertex format {}/{} stride {}, depth {} test {} write {} "
+                        "compare {}, cull {}, viewport {} {} {}x{} depth {}-{}",
+                        regs.num_indices, u32(vsharp.GetDataFmt()), u32(nfmt), stride,
+                        vk::to_string(state.depth), state.depth_test, state.depth_write,
+                        vk::to_string(state.depth_compare), vk::to_string(state.cull), vp.x, vp.y,
+                        vp.width, vp.height, vp.minDepth, vp.maxDepth));
+    pass.Draw(host, in, *dst, view, depth, depth_view,
+              pass.Get(host.instance.GetDevice(), state, MESH_U16X4_VERT, SCENE_COPY_FRAG,
+                       "scene_copy.frag"),
+              vp,
+              MeshPass::Buffers{index_buffer, index_offset, index_bytes,
+                                index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32,
+                                vertex_buffer, bound_offset, vertex_bytes + shift},
+              regs.num_indices, push.data());
     return true;
 }
 

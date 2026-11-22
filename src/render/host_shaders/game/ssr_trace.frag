@@ -22,8 +22,9 @@ layout(push_constant) uniform Params {
     // depth bias, depth scale (constants 12-14); [6..17] reprojection (constants 0-11);
     // [18..33] screen to view (buffer 1, dwords 16-31); [34..49] view to screen (buffer 2,
     // dwords 0-15); [50..52] the camera (buffer 2, dwords 32-34); [53..54] 1 / the target's
-    // size.
-    float f[55];
+    // size; [55] the march's step (of the screen), [56] most steps, [57] refinement halvings of
+    // a hit (settings.ini ssr_quality; medium is the game's 2.5 / 540, 100, 0).
+    float f[59];
 } p;
 
 layout(location = 0) out vec4 frag_color;
@@ -45,7 +46,7 @@ float Rep(int i) {
     return p.f[6 + i];
 }
 
-const float Step = 0.0046296297; // 2.5 / 540
+// The game's step is 2.5 / 540 (0.0046296297).
 
 void main() {
     const vec2 uv = gl_FragCoord.xy * vec2(p.f[53], p.f[54]);
@@ -117,13 +118,16 @@ void main() {
             precise float tlen2 = ty * ty + tx * tx;
             const float tinv = inversesqrt(tlen2);
             precise float slope = (isw * sz + -d) * tinv;
-            precise float step_z = Step * slope;
             precise float dir_x = tinv * tx;
             precise float dir_y = tinv * ty;
-            precise float thickness = 3.0 * -abs(step_z);
+
+            const float Step = p.f[55];
+            const uint max_steps = uint(p.f[56]);
+            const int refine = int(p.f[57]);
             precise float step_x = Step * dir_x;
             precise float step_y = Step * dir_y;
-
+            precise float step_z = Step * slope;
+            precise float thickness = 3.0 * -abs(step_z);
             precise float x = dir_x * Step + u;
             precise float y = dir_y * Step + v;
             precise float z = Step * slope + d;
@@ -132,7 +136,7 @@ void main() {
             float hy = 0.0;
             float hit_depth = 0.0;
             uint steps = 0u;
-            for (uint i = 0u; i < 100u; ++i) {
+            for (uint i = 0u; i < max_steps; ++i) {
                 precise float nxp = x + step_x;
                 precise float nyp = y + step_y;
                 const float there = textureLod(quarter, vec2(nxp, nyp), 0.0).w;
@@ -156,12 +160,30 @@ void main() {
             float end_x = x;
             float end_y = y;
             if (hit) {
+                // The game's: halfway into the step. Refined (high, epic): the step halved
+                // toward the surface, each time keeping the half the ray passes behind it in.
                 precise float mx = (x + hx) * 0.5;
                 precise float my = (y + hy) * 0.5;
+                if (refine > 0) {
+                    vec3 lo = vec3(x, y, z);
+                    vec3 hi = vec3(hx, hy, z + step_z);
+                    for (int k = 0; k < refine; ++k) {
+                        const vec3 mid = (lo + hi) * 0.5;
+                        const float at = abs(textureLod(quarter, mid.xy, 0.0).w);
+                        if (mid.z < at) {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    mx = hi.x;
+                    my = hi.y;
+                }
                 color = textureLod(quarter_linear, vec2(mx, my), 0.0).xyz;
                 precise float lin = p.f[5] * hit_depth + p.f[4];
                 precise float by_steps =
-                    p.f[3] * clamp(1.0 - fma(float(int(steps)), 0.02, -1.0), 0.0, 1.0);
+                    p.f[3] * clamp(1.0 - fma(float(int(steps)), 2.0 / float(max_steps), -1.0),
+                                   0.0, 1.0);
                 precise float far = 0.0005 * (1.0 / lin) + -1.5000001;
                 conf = clamp(far, 0.0, 1.0) * -by_steps + by_steps;
                 end_x = hx;

@@ -81,6 +81,8 @@ add_host_shader(game/final_copy.frag final_copy_frag)
 add_host_shader(game/camera_motion.frag camera_motion_frag)
 add_host_shader(game/half_far.frag half_far_frag)
 add_host_shader(game/fill.frag fill_frag)
+add_host_shader(game/mesh_u16x4.vert mesh_u16x4_vert)
+add_host_shader(game/scene_copy.frag scene_copy_frag)
 add_host_shader(game/exposure_meter.comp exposure_meter_comp)
 add_host_shader(game/tiled_lighting.comp tiled_lighting_comp)
 

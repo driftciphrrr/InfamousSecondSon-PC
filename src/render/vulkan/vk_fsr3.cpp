@@ -89,6 +89,8 @@ std::chrono::steady_clock::time_point g_last_eval{};
 /// calls are made under g_fg_mutex (the draw thread prepares, the presenter configures).
 std::mutex g_fg_mutex;
 bool g_fg_ok = false;
+/// Frame generation's queues were placed on this GPU: it can run here, even after it failed.
+bool g_fg_supported = false;
 ffxContext g_swapchain_ctx{};
 ffxContext g_fg{};
 VkSwapchainKHR g_ffx_swapchain{};
@@ -561,6 +563,7 @@ bool DeviceCreated(vk::Instance instance, vk::PhysicalDevice physical_device, vk
         g_swapchain_fns.get_images = &GetSwapchainImages;
         g_swapchain_fns.acquire = &AcquireNextImage;
         g_fg_ok = true;
+        g_fg_supported = true;
         LOG_INFO(Render_Vulkan, "FSR 3: frame generation ready (queues {}..{} of family {})",
                  queues.fsr3_first, queues.fsr3_first + 2, queues.family);
     } else {
@@ -798,6 +801,10 @@ bool ConfigureFrameGen(bool on, u64 id) {
 
 bool FrameGenAvailable() {
     return g_fg_ok;
+}
+
+bool FrameGenSupported() {
+    return g_fg_supported;
 }
 
 const Dlss::SwapchainFunctions& Swapchain() {

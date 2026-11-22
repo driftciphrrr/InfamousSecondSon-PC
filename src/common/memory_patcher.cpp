@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <string_view>
 #include <fmt/format.h>
 #include <codecvt>
@@ -274,12 +275,20 @@ float DlssRenderScaleFor(std::string_view mode) {
 
 /// The render size for a share of the window (DLSS) or of the game's 1920x1080 frame: even, 16:9
 /// like the game's frame.
+/// The width DLSS really outputs, once the presenter has a frame (RefitDlssRenderSize).
+std::atomic<u32> g_dlss_output_width{0};
+/// The DLSS share of the output last written into the game's size code (0 = none / not DLSS).
+std::atomic<float> g_dlss_scale_written{0.0f};
+
 std::pair<u32, u32> RenderSizeFor(float scale, bool for_dlss) {
     u32 out_width = 1920;
     if (for_dlss) {
-        out_width = EmulatorSettings.GetWindowWidth();
-        if (EmulatorSettings.IsFullScreen()) {
-            out_width = static_cast<u32>(GetSystemMetrics(SM_CXSCREEN));
+        out_width = g_dlss_output_width.load(std::memory_order_relaxed);
+        if (out_width == 0) {
+            out_width = EmulatorSettings.GetWindowWidth();
+            if (EmulatorSettings.IsFullScreen()) {
+                out_width = static_cast<u32>(GetSystemMetrics(SM_CXSCREEN));
+            }
         }
     }
     // DLSS: never under 854x480. The game keeps its quarter-size effect buffers at 480x270 or
@@ -365,6 +374,7 @@ void WriteU32(uintptr_t address, u32 value) {
 /// The game's render size for a scale of the output (0 = its own 1920x1080, unpatched).
 void WriteRenderSize(float scale, bool for_dlss) {
     const auto& s = g_size_sites;
+    g_dlss_scale_written.store(for_dlss ? scale : 0.0f, std::memory_order_relaxed);
     if (scale == 0.0f) {
         // The game's own code: 1920x1080, 3840x2160 display on a PS4 Pro.
         constexpr std::array<u8, 3> cmove_ebx_esi{0x0F, 0x44, 0xDE};
@@ -554,6 +564,88 @@ void ApplyParticleLateRead() {
                      "dead arena halves not copied back");
 }
 
+/// The game's level-of-detail distance scale (settings.ini lod_detail): models, lights and small
+/// objects keep their detail and fade out at the game's distances times it. The camera's scale
+/// (camera +0x608 -> +0x5a8, read by 0x584280 for the mesh draw lists at 0x197d9a / 0x19cfdd /
+/// 0x19fc97, the lights at 0x198e32 and a distance cull at 0x438400) is set at 0x581072 and
+/// 0x5811e9: the field-of-view term, times the render settings' +0x9c (0xe87aa0), times a per-mode
+/// table entry (0xda08c0 + 20 * [0xf39978]). Each tail is rewritten to the same work in fewer bytes
+/// (rip-relative reads in place of the leas) and one more multiply, by a float in the padding
+/// after the first (0x5810b8). Refused unless every byte matches.
+constexpr u64 LodScaleSites[] = {0x581072, 0x5811e9};
+constexpr u64 LodScaleFloat = 0x5810b8;
+bool g_lod_patched = false;
+
+float LodScaleFromEnv() {
+    const char* env = std::getenv("INFAMOUS_LOD_SCALE");
+    const float scale = env ? static_cast<float>(std::atof(env)) : 1.0f;
+    return scale >= 0.25f && scale <= 4.0f ? scale : 1.0f;
+}
+
+void ApplyLodScale() {
+    const float scale = LodScaleFromEnv();
+    // lea rax,[rip+X]; lea rcx,[rip+Y]; vmovss xmm0,[rbx+0x5a8]; vmulss xmm0,[rax+0x9c];
+    // movsxd rax,[rcx+0x1dca8]; lea rcx,[rip+T]; lea rax,[rax+rax*4]; vmulss xmm0,[rcx+rax*4];
+    // vmovss [rbx+0x5a8],xmm0 (61 bytes; the rip displacements differ per site).
+    const std::array<std::array<u8, 61>, 2> original = {{
+        {0x48, 0x8d, 0x05, 0x27, 0x6a, 0x90, 0x00, 0x48, 0x8d, 0x0d, 0x50, 0xac, 0x99, 0x00, 0xc5,
+         0xfa, 0x10, 0x83, 0xa8, 0x05, 0x00, 0x00, 0xc5, 0xfa, 0x59, 0x80, 0x9c, 0x00, 0x00, 0x00,
+         0x48, 0x63, 0x81, 0xa8, 0xdc, 0x01, 0x00, 0x48, 0x8d, 0x0d, 0x22, 0xf8, 0x81, 0x00, 0x48,
+         0x8d, 0x04, 0x80, 0xc5, 0xfa, 0x59, 0x04, 0x81, 0xc5, 0xfa, 0x11, 0x83, 0xa8, 0x05, 0x00,
+         0x00},
+        {0x48, 0x8d, 0x05, 0xb0, 0x68, 0x90, 0x00, 0x48, 0x8d, 0x0d, 0xd9, 0xaa, 0x99, 0x00, 0xc5,
+         0xfa, 0x10, 0x83, 0xa8, 0x05, 0x00, 0x00, 0xc5, 0xfa, 0x59, 0x80, 0x9c, 0x00, 0x00, 0x00,
+         0x48, 0x63, 0x81, 0xa8, 0xdc, 0x01, 0x00, 0x48, 0x8d, 0x0d, 0xab, 0xf6, 0x81, 0x00, 0x48,
+         0x8d, 0x04, 0x80, 0xc5, 0xfa, 0x59, 0x04, 0x81, 0xc5, 0xfa, 0x11, 0x83, 0xa8, 0x05, 0x00,
+         0x00},
+    }};
+    static constexpr u8 padding[4] = {0x90, 0x90, 0x90, 0x90};
+    for (size_t i = 0; i < original.size(); ++i) {
+        const auto* live = reinterpret_cast<const u8*>(g_eboot_address + LodScaleSites[i]);
+        if (std::memcmp(live, original[i].data(), original[i].size()) != 0) {
+            LOG_WARNING(Loader, "Level of detail: not applied, the game's code differs at {:#x}",
+                        LodScaleSites[i]);
+            return;
+        }
+    }
+    if (std::memcmp(reinterpret_cast<const u8*>(g_eboot_address + LodScaleFloat), padding, 4) !=
+        0) {
+        LOG_WARNING(Loader, "Level of detail: not applied, no room for the scale at {:#x}",
+                    LodScaleFloat);
+        return;
+    }
+    WriteCode(g_eboot_address + LodScaleFloat, &scale, sizeof(scale));
+    constexpr u64 SettingsScale = 0xe87aa0 + 0x9c;
+    constexpr u64 ModeIndex = 0xf39978;
+    constexpr u64 ModeTable = 0xda08c0;
+    for (const u64 site : LodScaleSites) {
+        std::vector<u8> code;
+        const auto rip32 = [&](u64 target, u64 next) {
+            const s32 disp = static_cast<s32>(static_cast<s64>(target) - static_cast<s64>(next));
+            for (int b = 0; b < 4; ++b) {
+                code.push_back(static_cast<u8>(static_cast<u32>(disp) >> (8 * b)));
+            }
+        };
+        code.insert(code.end(), {0xc5, 0xfa, 0x10, 0x83, 0xa8, 0x05, 0x00, 0x00}); // vmovss xmm0,[rbx+0x5a8]
+        code.insert(code.end(), {0xc5, 0xfa, 0x59, 0x05}); // vmulss xmm0,xmm0,[rip+settings]
+        rip32(SettingsScale, site + code.size() + 4);
+        code.insert(code.end(), {0x48, 0x63, 0x05}); // movsxd rax,[rip+mode]
+        rip32(ModeIndex, site + code.size() + 4);
+        code.insert(code.end(), {0x48, 0x8d, 0x0d}); // lea rcx,[rip+table]
+        rip32(ModeTable, site + code.size() + 4);
+        code.insert(code.end(), {0x48, 0x8d, 0x04, 0x80}); // lea rax,[rax+rax*4]
+        code.insert(code.end(), {0xc5, 0xfa, 0x59, 0x04, 0x81}); // vmulss xmm0,xmm0,[rcx+rax*4]
+        code.insert(code.end(), {0xc5, 0xfa, 0x59, 0x05}); // vmulss xmm0,xmm0,[rip+lod_detail]
+        rip32(LodScaleFloat, site + code.size() + 4);
+        code.insert(code.end(), {0xc5, 0xfa, 0x11, 0x83, 0xa8, 0x05, 0x00, 0x00}); // vmovss [rbx+0x5a8],xmm0
+        code.insert(code.end(), {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00}); // 6-byte nop
+        ASSERT(code.size() == 61);
+        WriteCode(g_eboot_address + site, code.data(), code.size());
+    }
+    g_lod_patched = true;
+    LOG_INFO(Loader, "Level of detail: the game's model and light distances x{:.2f}", scale);
+}
+
 } // Anonymous namespace
 
 bool SetDlssModeLive(std::string_view mode) {
@@ -577,6 +669,31 @@ bool SetDlssModeLive(std::string_view mode) {
     return true;
 }
 
+bool RefitDlssRenderSize(unsigned int output_width) {
+    if (output_width == 0 ||
+        g_dlss_output_width.exchange(output_width, std::memory_order_relaxed) == output_width) {
+        return false;
+    }
+    const auto& s = g_size_sites;
+    const float scale = g_dlss_scale_written.load(std::memory_order_relaxed);
+    if (!s.found || scale == 0.0f) {
+        return false;
+    }
+    const auto [width, height] = RenderSizeFor(scale, true);
+    u32 current;
+    std::memcpy(&current, reinterpret_cast<const void*>(s.width), sizeof(current));
+    if (current == width) {
+        return false;
+    }
+    WriteRenderSize(scale, true);
+    auto* cached = reinterpret_cast<volatile u8*>(s.state + 0xdf0f08);
+    *cached = *cached ^ 1;
+    LOG_INFO(Loader, "DLSS render resolution {}x{} for the {} wide output, from the game's next "
+                     "frame",
+             width, height, output_width);
+    return true;
+}
+
 bool SetRenderScaleLive(int percent) {
     const auto& s = g_size_sites;
     if (!s.found) {
@@ -587,6 +704,16 @@ bool SetRenderScaleLive(int percent) {
     auto* cached = reinterpret_cast<volatile u8*>(s.state + 0xdf0f08);
     *cached = *cached ^ 1;
     LOG_INFO(Loader, "Render resolution {}% from the game's next frame", scale == 0.0f ? 100 : percent);
+    return true;
+}
+
+bool SetLodScaleLive(float scale) {
+    if (!g_lod_patched) {
+        return false;
+    }
+    scale = std::clamp(scale, 0.25f, 4.0f);
+    WriteCode(g_eboot_address + LodScaleFloat, &scale, sizeof(scale));
+    LOG_INFO(Loader, "Level of detail: the game's model and light distances x{:.2f}", scale);
     return true;
 }
 
@@ -645,6 +772,7 @@ void OnGameLoaded() {    std::filesystem::path patch_dir = Common::FS::GetUserPa
     if (g_game_serial == "CUSA00004" || g_game_serial == "CUSA00223") {
         ApplySpinWaitSleep();
         ApplyParticleLateRead();
+        ApplyLodScale();
     }
     ApplyPendingPatches();
 }

@@ -68,17 +68,10 @@ ImageViewInfo::ImageViewInfo(const AmdGpu::Image& image, const Shader::ImageReso
     range.extent.layers = image.NumViewLayers(desc.is_array);
     type = image.GetViewType(desc.is_array);
     min_lod = static_cast<u32>(image.min_lod);
-    // texture_detail = low | medium: the image leaves out its top mip levels (ImageInfo
-    // host_mip_drop), so the view's levels and minimum LOD count from the first one kept.
-    if (const u32 drop = Render::TextureMipDrop(image, desc); drop != 0) {
-        const u32 guest_end = range.base.level + range.extent.levels;
-        const u32 host_levels = image.NumLevels() - drop;
-        const u32 base = range.base.level > drop ? range.base.level - drop : 0;
-        const u32 end = std::min(guest_end > drop ? guest_end - drop : 1u, host_levels);
-        range.base.level = std::min<u32>(base, host_levels - 1);
-        range.extent.levels = std::max<u32>(end, range.base.level + 1) - range.base.level;
-        min_lod = min_lod > 256 * drop ? min_lod - 256 * drop : 0;
-    }
+    // The levels stay the guest's: an image that leaves its top ones out (texture_detail low |
+    // medium, ImageInfo::host_mip_drop) moves them when its view is made (Image::HostView), by
+    // what that image left out. texture_detail changes while playing, so the setting now isn't
+    // necessarily what the image was made with.
     if (!is_storage) {
         mapping = image.DstSelect();
     }

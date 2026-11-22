@@ -20,6 +20,8 @@ bool ToggleMouseModeTo(MouseMode m);
 bool SprayAimActive();
 /// Turns spray-can aiming on or off; off gives the mouse back to the camera.
 void SetSprayAim(GameController* controller, bool on);
+/// Graffiti with a pad: the right stick (-1..1 each way) aims the can like the mouse does.
+void SetPadCanAim(float x, float y);
 void SetMouseToJoystick(int joystick);
 void SetMouseParams(float mouse_deadzone_offset, float mouse_speed, float mouse_speed_offset);
 float GetMouseSpeed();

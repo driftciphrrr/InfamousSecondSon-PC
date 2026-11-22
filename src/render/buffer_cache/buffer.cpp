@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <functional>
+#include <string>
+#include <vector>
 #include <mutex>
 #include <numeric>
 
@@ -12,6 +16,7 @@
 #include "common/assert.h"
 #include "render/buffer_cache/buffer.h"
 #include "render/deferred_free.h"
+#include "render/vram_blocks.h"
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_platform.h"
 #include "render/vulkan/vk_scheduler.h"
@@ -19,6 +24,45 @@
 #include <vk_mem_alloc.h>
 
 namespace Render {
+
+namespace {
+/// Video memory held by buffers, by name: what VMA holds besides images (11-22: ~1.1 GB more
+/// after a texture_detail change, with image memory down 600 MB).
+std::mutex tally_mutex;
+std::vector<std::pair<std::string, s64>> tally_entries;
+
+int TallyKey(std::string_view name) {
+    std::scoped_lock lock{tally_mutex};
+    for (size_t i = 0; i < tally_entries.size(); ++i) {
+        if (tally_entries[i].first == name) {
+            return static_cast<int>(i);
+        }
+    }
+    tally_entries.emplace_back(std::string{name}, 0);
+    return static_cast<int>(tally_entries.size() - 1);
+}
+
+void TallyAdd(int key, s64 bytes) {
+    std::scoped_lock lock{tally_mutex};
+    tally_entries[key].second += bytes;
+}
+} // Anonymous namespace
+
+std::string DescribeBufferVram() {
+    std::vector<std::pair<std::string, s64>> entries;
+    {
+        std::scoped_lock lock{tally_mutex};
+        entries = tally_entries;
+    }
+    std::ranges::sort(entries, std::greater{}, &std::pair<std::string, s64>::second);
+    std::string text;
+    for (const auto& [name, bytes] : entries) {
+        if (bytes >= (1 << 20)) {
+            text += fmt::format("{}{} {} MB", text.empty() ? "" : ", ", name, bytes >> 20);
+        }
+    }
+    return text;
+}
 
 std::string_view BufferTypeName(MemoryType type) {
     switch (type) {
@@ -117,6 +161,10 @@ void UniqueBuffer::Destroy() {
     allocation = VK_NULL_HANDLE;
     bda_addr = 0;
     bda_size = 0;
+    if (tally >= 0) {
+        TallyAdd(tally, -static_cast<s64>(std::exchange(tally_bytes, 0)));
+        tally = -1;
+    }
 }
 
 void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
@@ -142,6 +190,10 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
         ASSERT_MSG(result == VK_SUCCESS, "Failed allocating buffer with error {}",
                    vk::to_string(vk::Result{result}));
         buffer = vk::Buffer{unsafe_buffer};
+        // Taken off again by DeferredFree once the memory is given back.
+        VmaAllocationInfo info{};
+        vmaGetAllocationInfo(allocator, allocation, &info);
+        VramBlocks::Use(info.deviceMemory, static_cast<s64>(info.size));
     } else {
         buffer_ci.flags |=
             vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
@@ -187,6 +239,18 @@ Buffer::Buffer(const Render::Vk::Instance& instance, VAddr cpu_addr_, u64 size_b
             mapped_data = std::span<u8>{std::bit_cast<u8*>(alloc_info.pMappedData), size_bytes};
         }
         is_coherent = property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (property_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+            // Named by kind: the text before an address or size ("Buffer 0x..", "X:0x..").
+            std::string_view kind = debug_name.empty()
+                                        ? (cpu_addr != 0 ? "guest memory" : "unnamed")
+                                        : debug_name;
+            if (const auto cut = kind.find_first_of("0123456789"); cut != kind.npos && cut > 0) {
+                kind = kind.substr(0, cut);
+            }
+            buffer.tally = TallyKey(fmt::format("{} ({})", kind, BufferTypeName(mem_type)));
+            buffer.tally_bytes = alloc_info.size;
+            TallyAdd(buffer.tally, static_cast<s64>(alloc_info.size));
+        }
     }
 }
 

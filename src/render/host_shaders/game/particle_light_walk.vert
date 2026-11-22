@@ -2,12 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // Replacement for the game's particle vertex shader 0xbbd2d927 (smoke, fog and rain quads),
-// translated from its SPIR-V and changed in one place: the walk through the light-probe
-// tetrahedra. The game walks from a fixed start tetrahedron of the particle's grid cell, about 20
-// steps a vertex, which took a third of the GPU frame. Here the walk starts where the last walk
-// in the same 64-unit cell of space ended (a hashed table in a scratch buffer reached by address,
-// see PipelineCache::BindPatchScratch) and takes at most 8 steps a frame; a walk not done goes
-// on from where it stopped next frame, so the light settles within a few frames.
+// translated from its SPIR-V with native particle indexing and a cached walk through the light-probe
+// tetrahedra. Nearby vertices can reuse an interior tetrahedron after checking that it contains
+// their position. On a miss, use the game's starting tetrahedron and its full traversal limit.
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_8bit_storage : require
@@ -19,21 +16,9 @@
 #error No extension available for 64-bit integers.
 #endif
 #extension GL_EXT_buffer_reference : require
-layout(buffer_reference, std430, buffer_reference_align = 8) buffer WarmCache { uvec2 e[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer Counters { uint c[]; };
+// Particle hints use the final 4 MiB of the 16 MiB patch scratch. Debris uses the first 8 MiB.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer WarmCache { uint entries[]; };
 const uint64_t kWarmAddr = 0x5CA7C4EDC0DE0001ul;
-
-struct full_result_i32x2
-{
-    int _m0;
-    int _m1;
-};
-
-struct full_result_u32x2
-{
-    uint _m0;
-    uint _m1;
-};
 
 struct frexp_result_f32
 {
@@ -238,21 +223,18 @@ void main()
     uint buf19_dword_off = bitfieldExtract(push_data.buf_offsets1.x, int(24u), int(8u)) >> 2u;
     uint buf20_dword_off = bitfieldExtract(push_data.buf_offsets1.y, int(0u), int(8u)) >> 2u;
     uint buf21_dword_off = bitfieldExtract(push_data.buf_offsets1.y, int(8u), int(8u)) >> 2u;
-    uint _246 = 11u + buf4_dword_off;
-    precise float _253 = 4294967296.0 * (1.0 / float(ssbo_5_1.data[_246]));
-    uint _254 = uint(_253);
-    uvec2 _259 = unpackUint2x32((uint64_t(ssbo_5_1.data[_246]) * uint64_t(_254)) + 0ul);
-    uint _260 = _259.x;
-    bool _263 = 0u != _259.y;
-    full_result_u32x2 _268;
-    umulExtended(floatBitsToUint(_263 ? uintBitsToFloat(_260) : uintBitsToFloat(0u - _260)), _254, _268._m1, _268._m0);
-    full_result_u32x2 _276;
-    umulExtended(floatBitsToUint(_263 ? uintBitsToFloat(_254 - _268._m1) : uintBitsToFloat(_254 + _268._m1)), uint(gl_VertexIndex), _276._m1, _276._m0);
-    uint _278 = ssbo_5_1.data[_246] * _276._m1;
-    bool _281 = uint(gl_VertexIndex) >= _278;
-    uint _293 = floatBitsToUint((0u != ssbo_5_1.data[_246]) ? uintBitsToFloat(((_276._m1 + uint(_281 && (ssbo_5_1.data[_246] <= (uint(gl_VertexIndex) - _278)))) + 4294967295u) + uint(_281)) : uintBitsToFloat(0xffffffffu /* nan */));
-    uint _296 = ((_293 * 2u) + 1u) + (bitfieldExtract(push_data.buf_offsets0.y, int(8u), int(8u)) >> 2u);
-    uint _301 = (uint(gl_VertexIndex) - (ssbo_5_1.data[_246] * _293)) + (bitfieldExtract(push_data.buf_offsets0.y, int(16u), int(8u)) >> 2u);
+    // Split the vertex ID into the particle and its local mesh vertex. The guest
+    // reciprocal sequence converts 2^32 to uint for one-vertex particles.
+    const uint verticesPerParticle = ssbo_5_1.data[11u + buf4_dword_off];
+    if (verticesPerParticle == 0u) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+    const uint vertex = uint(gl_VertexIndex);
+    const uint particle = vertex / verticesPerParticle;
+    const uint localVertex = vertex - particle * verticesPerParticle;
+    uint _296 = particle * 2u + 1u + (bitfieldExtract(push_data.buf_offsets0.y, 8, 8) >> 2u);
+    uint _301 = localVertex + (bitfieldExtract(push_data.buf_offsets0.y, 16, 8) >> 2u);
     uint _306 = ((ssbo_6_1.data[_296] * 24u) + 8u) + buf7_dword_off;
     uvec4 _318 = uvec4(ssbo_8_1.data[_306], ssbo_8_1.data[_306 + 1u], ssbo_8_1.data[_306 + 2u], ssbo_8_1.data[_306 + 3u]);
     uint _321 = (ssbo_6_1.data[_296] * 24u) + buf7_dword_off;
@@ -420,7 +402,8 @@ void main()
     uint _1520;
     uint _1521;
     uint _1522;
-    if (_631)
+    // An empty volume has no valid probe weights to interpolate.
+    if (_631 && ssbo_12_1.data[ssbo_11_1.data[_627 + 1u] * 20u + 19u + buf11_dword_off] != 0u)
     {
         uint _634 = ((_625 * 2u) + 1u) + buf10_dword_off;
         uint _639 = ((ssbo_11_1.data[_634] * 20u) + 8u) + buf11_dword_off;
@@ -485,12 +468,35 @@ void main()
         uint _747 = 0u;
         bool _748 = _631;
         uint _749 = ssbo_11_1.data[_627];
-        ivec3 wsCell = ivec3(floor(vec3(_740, _743, _746) * 0.015625)); uint wsHash = (uint(wsCell.x) * 73856093u) ^ (uint(wsCell.y) * 19349663u) ^ (uint(wsCell.z) * 83492791u); uint wsKey = wsHash & 1048575u;
-        uint wsTag = ((uint(wsCell.x) * 2654435761u + uint(wsCell.y)) * 2246822519u + uint(wsCell.z)) * 3266489917u + ssbo_11_1.data[_634] * 668265263u + 1u; wsTag = max(wsTag, 1u); wsKey = (wsHash ^ (ssbo_11_1.data[_634] * 2654435769u)) & 1048575u;
-        WarmCache wsCache = WarmCache(kWarmAddr);
-        bool wsOk = wsKey < 1048576u;
-        bool wsHit = false; bool wsEmpty = false; if (wsOk) { uvec2 wsC = wsCache.e[wsKey]; wsEmpty = wsC.x == 0u; if (wsC.x == wsTag && wsC.y < _712) { _749 = wsC.y; wsHit = true; } }
-        uint wsTet = _749; uint wsIter = 0u;
+        const uint seed = _749;
+        const uint volume = ssbo_11_1.data[_634];
+        const uint baseTet = ssbo_12_1.data[_698];
+        const uvec3 cell = uvec3(ivec3(floor(vec3(_740, _743, _746) / 64.0)));
+        const uint hash = cell.x * 73856093u ^ cell.y * 19349663u ^ cell.z * 83492791u ^
+                          volume * 2654435769u;
+        const uint slot = 3u * 1048576u + (hash & 0xfffffu);
+        const uint tag = ((hash >> 16u) ^ (seed * 40503u)) << 16u;
+        WarmCache cache = WarmCache(kWarmAddr);
+        const uint hint = atomicAdd(cache.entries[slot], 0u);
+        const uint candidate = hint & 0xffffu;
+        // A hint may be stale or uninitialized. Check both buffers before dereferencing it.
+        const uint indexWords = uint(ssbo_13_1.data.length());
+        const uint planeWords = uint(ssbo_14_1.data.length());
+        const uint capacity = min((indexWords - min(indexWords, buf12_dword_off)) / 16u,
+                                  (planeWords - min(planeWords, buf13_dword_off)) / 16u);
+        bool testingHint = (hint & 0xffff0000u) == tag && candidate != seed &&
+                           candidate < min(_712, 65535u) && baseTet < capacity &&
+                           candidate < capacity - baseTet;
+        if (testingHint) {
+            _749 = candidate;
+        }
+        // Walking from a cached tetrahedron. A cached start that doesn't contain the vertex is
+        // a neighbour of the one that does, so the walk goes on from there rather than from the
+        // seed (11-22 night counters: a third of cached starts missed, and restarting from the
+        // seed made them the longest walks). Linear interpolation is continuous across shared
+        // faces, so ending one face over gives the same light. Only a boundary tetrahedron,
+        // whose extrapolation depends on the way in, still sends the walk back to the seed.
+        bool fromHint = testingHint;
         uint _750;
         uint _751;
         uint _752 = _730;
@@ -500,9 +506,11 @@ void main()
         uint _756 = _695;
         uint _757 = _622;
         uint _758 = 0u;
+        const uint diagCtrl = cache.entries[2097152u + 8u]; // DIAG: 2 = old restart from seed
+        uint diagRejects = 0u;
         for (;;)
         {
-            bool _762 = _748 && ((_747 < min(_712, 8u)) || (!_748));
+            bool _762 = _748 && _747 < _712;
             if (!_762)
             {
                 _1191 = _750;
@@ -518,8 +526,7 @@ void main()
             }
             else
             {
-                uint _764 = ssbo_12_1.data[_698] + _749;
-                wsTet = _749; wsIter++;
+                uint _764 = baseTet + _749;
                 uint _766 = (_764 * 16u) + buf12_dword_off;
                 uvec2 _772 = uvec2(ssbo_13_1.data[_766], ssbo_13_1.data[_766 + 1u]);
                 uint _773 = _772.y;
@@ -547,6 +554,14 @@ void main()
                 uint _851 = _850.x;
                 uint _852 = _850.y;
                 uint _853 = _850.z;
+                // Boundary tetrahedra use a different extrapolation rule. Select them only by
+                // following the original path from the seed.
+                if (fromHint && _798 == 65535u) {
+                    fromHint = false;
+                    testingHint = false;
+                    _749 = seed;
+                    continue;
+                }
                 bool _856 = _762 && (65535u != _798);
                 uint _898;
                 uint _899;
@@ -722,6 +737,24 @@ void main()
                     _1120 = _903;
                     _1121 = _758;
                 }
+                const vec4 weights = uintBitsToFloat(uvec4(_1117, _1118, _1119, _1120));
+                // At a shared face the original walk accepts a small negative weight. Preserve
+                // its choice there instead of letting the most recent cache writer decide.
+                const bool interior = _798 != 65535u &&
+                                      all(greaterThan(weights, vec4(0.01))) &&
+                                      all(lessThan(weights, vec4(1.0)));
+                if (testingHint && !interior) {
+                    diagRejects++;
+                    testingHint = false;
+                    if (diagCtrl == 2u) {
+                        fromHint = false;
+                        _749 = seed;
+                        continue;
+                    }
+                }
+                if (!testingHint && interior && _749 != seed && _749 < min(_712, 65535u)) {
+                    atomicExchange(cache.entries[slot], tag | _749);
+                }
                 _1133 = _762 && (!((-0.00999999977648258209228515625) <= min(uintBitsToFloat(_1119), min(min(uintBitsToFloat(_1117), uintBitsToFloat(_1118)), uintBitsToFloat(_1120)))));
                 if (!_1133)
                 {
@@ -829,7 +862,16 @@ void main()
                 }
             }
         }
-        if (wsOk && _749 < _712) { wsCache.e[wsKey] = uvec2(wsTag, _749); }
+        if (cache.entries[2097152u + 9u] != 0u) { // DIAG counters
+            atomicAdd(cache.entries[2097152u + 0u], 1u);
+            atomicAdd(cache.entries[2097152u + 1u], _747);
+            atomicAdd(cache.entries[2097152u + 2u], testingHint ? 1u : 0u);
+            atomicAdd(cache.entries[2097152u + 3u], diagRejects);
+            atomicAdd(cache.entries[2097152u + 4u], _747 >= 8u ? 1u : 0u);
+            atomicAdd(cache.entries[2097152u + 5u], _747 >= 32u ? 1u : 0u);
+            atomicAdd(cache.entries[2097152u + 6u], _747 >= _712 ? 1u : 0u);
+            atomicMax(cache.entries[2097152u + 7u], _747);
+        }
         float _1202 = clamp(max(0.0, uintBitsToFloat(_1191)), 0.0, 1.0);
         float _1205 = clamp(max(0.0, uintBitsToFloat(_1192)), 0.0, 1.0);
         float _1208 = clamp(max(0.0, uintBitsToFloat(_1193)), 0.0, 1.0);

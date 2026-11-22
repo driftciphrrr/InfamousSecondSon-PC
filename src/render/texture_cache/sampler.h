@@ -21,6 +21,11 @@ namespace Render {
 /// anisotropic filtering (Sampler). Read once: samplers and views are cached.
 enum class TextureQualityLevel : u8 { Low, Medium, High, Epic };
 TextureQualityLevel TextureQuality();
+/// PC settings while playing: the texture cache switches to it between two submissions.
+void RequestTextureQuality(TextureQualityLevel level);
+/// Switches to the requested level if it differs; true when it did (the texture cache then
+/// drops the textures whose size depends on it). Called between submissions only.
+bool TakeTextureQualityChange();
 
 class Sampler : public Common::LRUNode<> {
 public:

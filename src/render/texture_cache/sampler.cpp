@@ -10,7 +10,8 @@
 
 namespace Render {
 
-TextureQualityLevel TextureQuality() {
+namespace {
+TextureQualityLevel StartingTextureQuality() {
     static const TextureQualityLevel level = [] {
         const char* env = std::getenv("INFAMOUS_TEXTURE_QUALITY");
         const std::string_view value = env ? env : "";
@@ -25,6 +26,30 @@ TextureQualityLevel TextureQuality() {
         return value == "epic" ? TextureQualityLevel::Epic : TextureQualityLevel::High;
     }();
     return level;
+}
+
+/// The level in use, and the one PC settings asked for (applied by the texture cache between
+/// submissions, TakeTextureQualityChange). 0xff = not set yet: the starting level.
+std::atomic<u8> g_texture_quality{0xff};
+std::atomic<u8> g_texture_quality_wanted{0xff};
+} // Anonymous namespace
+
+TextureQualityLevel TextureQuality() {
+    const u8 level = g_texture_quality.load(std::memory_order_relaxed);
+    return level == 0xff ? StartingTextureQuality() : static_cast<TextureQualityLevel>(level);
+}
+
+void RequestTextureQuality(TextureQualityLevel level) {
+    g_texture_quality_wanted.store(static_cast<u8>(level), std::memory_order_relaxed);
+}
+
+bool TakeTextureQualityChange() {
+    const u8 wanted = g_texture_quality_wanted.load(std::memory_order_relaxed);
+    if (wanted == 0xff || static_cast<TextureQualityLevel>(wanted) == TextureQuality()) {
+        return false;
+    }
+    g_texture_quality.store(wanted, std::memory_order_relaxed);
+    return true;
 }
 
 Sampler::Sampler(const Render::Vk::Instance& instance, const AmdGpu::Sampler& sampler,
@@ -42,14 +67,25 @@ Sampler::Sampler(const Render::Vk::Instance& instance, const AmdGpu::Sampler& sa
                                  sampler.xy_min_filter == AmdGpu::Filter::AnisoLinear) &&
                                 sampler.xy_mag_filter != AmdGpu::Filter::Point &&
                                 sampler.xy_mag_filter != AmdGpu::Filter::AnisoPoint;
-    const bool anisotropy_enable = instance.IsAnisotropicFilteringSupported() &&
-                                   (epic_filtering ||
-                                    AmdGpu::IsAnisoFilter(sampler.xy_mag_filter) ||
-                                    AmdGpu::IsAnisoFilter(sampler.xy_min_filter));
+    // Low keeps at most 2x of the game's anisotropic filtering, Medium 4x, High is the game's
+    // own (up to 16x), Epic 16x on every filtered texture.
+    const TextureQualityLevel quality = TextureQuality();
+    const bool game_aniso = AmdGpu::IsAnisoFilter(sampler.xy_mag_filter) ||
+                            AmdGpu::IsAnisoFilter(sampler.xy_min_filter);
+    const bool anisotropy_enable =
+        instance.IsAnisotropicFilteringSupported() && (epic_filtering || game_aniso);
+    const float game_max_aniso =
+        std::clamp(sampler.MaxAniso(), 1.0f, instance.MaxSamplerAnisotropy());
     const float max_anisotropy =
-        !anisotropy_enable ? 1.0f
-        : epic_filtering   ? std::min(16.0f, instance.MaxSamplerAnisotropy())
-                           : std::clamp(sampler.MaxAniso(), 1.0f, instance.MaxSamplerAnisotropy());
+        !anisotropy_enable                       ? 1.0f
+        : epic_filtering                         ? std::min(16.0f, instance.MaxSamplerAnisotropy())
+        : quality == TextureQualityLevel::Low    ? std::min(game_max_aniso, 2.0f)
+        : quality == TextureQualityLevel::Medium ? std::min(game_max_aniso, 4.0f)
+                                                 : game_max_aniso;
+    // Epic also blends between mip levels (trilinear) where the game steps between them: no
+    // visible bands where a surface's texture changes size.
+    const vk::SamplerMipmapMode mipmap_mode =
+        epic_filtering ? vk::SamplerMipmapMode::eLinear : LiverpoolToVK::MipFilter(sampler.mip_filter);
     auto border_color = LiverpoolToVK::BorderColor(sampler.border_color_type);
     if (border_color == vk::BorderColor::eFloatCustomEXT &&
         !instance.IsCustomBorderColorSupported()) {
@@ -80,7 +116,7 @@ Sampler::Sampler(const Render::Vk::Instance& instance, const AmdGpu::Sampler& sa
         .pNext = custom_color ? &*custom_color : nullptr,
         .magFilter = LiverpoolToVK::Filter(sampler.xy_mag_filter),
         .minFilter = LiverpoolToVK::Filter(sampler.xy_min_filter),
-        .mipmapMode = LiverpoolToVK::MipFilter(sampler.mip_filter),
+        .mipmapMode = mipmap_mode,
         .addressModeU = LiverpoolToVK::ClampMode(sampler.clamp_x),
         .addressModeV = LiverpoolToVK::ClampMode(sampler.clamp_y),
         .addressModeW = LiverpoolToVK::ClampMode(sampler.clamp_z),

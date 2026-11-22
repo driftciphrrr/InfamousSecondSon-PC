@@ -64,6 +64,10 @@ static bool InDeadHalf(VAddr start, u64 size) {
     return half != 0 && start >= half && start + size <= half + ArenaHalf;
 }
 
+bool InParticleDeadHalf(VAddr start, u64 size) {
+    return InDeadHalf(start, size);
+}
+
 static constexpr size_t GDS_BUFFER_SIZE = 64_KB;
 static constexpr size_t STREAM_BUFFER_SIZE = 128_MB;
 // Memory is made resident in aligned granules of this size. Sparse binds get slower the more is
@@ -73,7 +77,9 @@ static constexpr size_t STREAM_BUFFER_SIZE = 128_MB;
 /// card nearly full in inFAMOUS Second Son (5.6 GB in use), so the texture cache kept evicting
 /// textures and loading them again.
 static constexpr u64 RESIDENCY_GRANULE_SIZE = 2_MB;
-static constexpr u64 RESIDENCY_CHUNK_SIZE = 256_MB;
+/// Granules are carved from chunks of this size: 256 MB ones left up to ~250 MB of video memory
+/// claimed and unused at the end of the last chunk (768 MB claimed for 518 MB resident, 11-22).
+static constexpr u64 RESIDENCY_CHUNK_SIZE = 64_MB;
 // Memory game threads read back is copied back ahead of them for this long after they last
 // faulted on it, for at most this many windows of it.
 static constexpr auto HotWindowLife = std::chrono::seconds{5};
@@ -940,8 +946,11 @@ void PS4_SYSV_ABI ParticleArenaDiscardHook() {
     if (base < 0x100000000ULL || base >= 0x1000000000ULL || parity > 1) {
         return;
     }
-    g_particle_arena_lo.store(base, std::memory_order_relaxed);
+    if (g_particle_arena_lo.exchange(base, std::memory_order_relaxed) != base) {
+        LOG_INFO(Render, "Particle arena at {:#x}, halves of {:#x}", base, Half);
+    }
     g_particle_arena_hi.store(base + 2 * Half, std::memory_order_relaxed);
+    g_particle_refill_half.store(base + parity * Half, std::memory_order_relaxed);
     cache->DiscardDeadGpuData(base + parity * Half, Half);
 }
 

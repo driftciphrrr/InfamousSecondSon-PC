@@ -64,6 +64,12 @@ public:
         return texture_cache;
     }
 
+    struct HostDrawArea {
+        vk::Viewport viewport;
+        vk::Rect2D scissor;
+    };
+    std::optional<HostDrawArea> GetHostFillArea() const;
+
     /// A direct draw; handed to the draw recording thread when the draw pipeline is in use.
     void Draw(bool is_indexed, u32 index_offset = 0);
     void DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 size, u32 max_count,
@@ -240,7 +246,10 @@ private:
     bool DlssResolve();
     /// The draw made by a host pass instead (host_passes/pass_replace.h). False: the game's runs.
     bool RunHostPass(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs,
-                     const AmdGpu::CbDbExtent* cb_extents, AmdGpu::CbDbExtent db_extent);
+                     const AmdGpu::CbDbExtent* cb_extents, AmdGpu::CbDbExtent db_extent,
+                     bool is_indexed, u32 index_offset);
+    /// The draw's base vertex (VGT_INDX_OFFSET, or the fetch shader's), as a draw records it.
+    static u32 DrawVertexOffset(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline);
     struct {
         u64 calls{};
         u64 evaluated{};
@@ -250,6 +259,7 @@ private:
     } dlss_stats;
 
     void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
+    void GetViewportScissorState(Viewports& viewports, Scissors& scissors) const;
     void UpdateViewportScissorState() const;
     void UpdateDepthStencilState() const;
     void UpdatePrimitiveState(bool is_indexed) const;

@@ -40,6 +40,10 @@ static std::vector<ImGui::Layer*> layers;
 // frames.
 static std::deque<std::pair<bool, ImGui::Layer*>> change_layers{};
 static std::mutex change_layers_mutex{};
+/// ImGui's input queue and viewports: SDL events go in on the main thread while NewFrame takes
+/// them out and Render ends the frame on the presenter's. Unlocked, an event added during
+/// NewFrame's erase failed ImVector's bounds assert (crash 27 s into a session, 11-21).
+static std::mutex imgui_io_mutex{};
 
 static ImGuiID dock_id;
 static std::atomic<std::uint32_t> force_gamepad_input_capture_count{0};
@@ -199,6 +203,7 @@ void Shutdown(const vk::Device& device) {
 }
 
 bool ProcessEvent(SDL_Event* event) {
+    std::scoped_lock io_lock{imgui_io_mutex};
     Sdl::ProcessEvent(event);
     switch (event->type) {
     // Don't block release/up events
@@ -256,8 +261,11 @@ ImGuiID NewFrame(bool is_reusing_frame) {
         }
     }
 
-    Sdl::NewFrame(is_reusing_frame);
-    ImGui::NewFrame();
+    {
+        std::scoped_lock io_lock{imgui_io_mutex};
+        Sdl::NewFrame(is_reusing_frame);
+        ImGui::NewFrame();
+    }
     SetKeyOwner(ImGuiKey_GamepadFaceUp, ImHashStr("infamous/pad"));
 
     // A minimized or not yet sized window: the overlays scale their text by its height, and a
@@ -282,7 +290,10 @@ ImGuiID NewFrame(bool is_reusing_frame) {
 
 void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
             const vk::Extent2D& extent) {
-    ImGui::Render();
+    {
+        std::scoped_lock io_lock{imgui_io_mutex};
+        ImGui::Render();
+    }
     ImDrawData* draw_data = GetDrawData();
     // Font atlas uploads are recorded ahead of the render pass that samples them.
     Vulkan::UpdateTextures(*draw_data, cmdbuf);

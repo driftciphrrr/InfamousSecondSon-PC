@@ -246,6 +246,8 @@ void Runtime::UploadImage(Render::Image* dst, const Render::Buffer* src,
 
 void Runtime::DownloadImage(Render::Image* src, const Render::Buffer* dst,
                             std::span<const vk::BufferImageCopy> download_copies) {
+    // A texture pack's picture of another size is only sampled (Image::scaled).
+    src->UseGuestBacking();
     SetBackingSamples(src, src->info.num_samples);
     scheduler.EndRendering();
 
@@ -272,6 +274,9 @@ void Runtime::DownloadImage(Render::Image* src, const Render::Buffer* dst,
 }
 
 void Runtime::CopyImage(Render::Image* src, Render::Image* dst) {
+    // A texture pack's picture of another size is only sampled (Image::scaled).
+    src->UseGuestBacking();
+    dst->UseGuestBacking();
     const u32 num_mips = std::min(src->info.resources.levels, dst->info.resources.levels);
 
     // Format mismatch warning (safe but useful)
@@ -371,6 +376,9 @@ void Runtime::CopyImage(Render::Image* src, Render::Image* dst) {
 
 void Runtime::CopyImageWithBuffer(Render::Image* src, Render::Image* dst,
                                   const Render::Buffer* buffer, u64 offset) {
+    // A texture pack's picture of another size is only sampled (Image::scaled).
+    src->UseGuestBacking();
+    dst->UseGuestBacking();
     const u32 num_mips = std::min(src->info.resources.levels, dst->info.resources.levels);
     const u32 num_layers = std::min(src->info.resources.layers, dst->info.resources.layers);
     ASSERT(src->info.resources.layers == dst->info.resources.layers && num_mips == 1);
@@ -430,6 +438,9 @@ void Runtime::CopyImageWithBuffer(Render::Image* src, Render::Image* dst,
 }
 
 void Runtime::CopyMip(Render::Image* src, Render::Image* dst, u32 mip, u32 slice) {
+    // A texture pack's picture of another size is only sampled (Image::scaled).
+    src->UseGuestBacking();
+    dst->UseGuestBacking();
     const auto dst_dim = dst->info.props.is_block ? 2 : 0;
     const auto mip_block_w = std::max(dst->info.size.width >> (mip + dst_dim), 1u);
     const auto mip_block_h = std::max(dst->info.size.height >> (mip + dst_dim), 1u);
@@ -482,6 +493,9 @@ void Runtime::CopyMip(Render::Image* src, Render::Image* dst, u32 mip, u32 slice
 }
 
 void Runtime::CopyColorAndDepth(Render::Image* src, Render::Image* dst) {
+    // A texture pack's picture of another size is only sampled (Image::scaled).
+    src->UseGuestBacking();
+    dst->UseGuestBacking();
     if (src->info.num_samples == 1 && dst->info.num_samples == 1) {
         if (instance.IsMaintenance8Supported() ||
             src->info.props.is_depth == dst->info.props.is_depth) {
@@ -517,6 +531,9 @@ void Runtime::CopyColorAndDepth(Render::Image* src, Render::Image* dst) {
 
 void Runtime::CopyDepthStencil(Render::Image* src, Render::Image* dst,
                                const Render::SubresourceRange& sub_range) {
+    // A texture pack's picture of another size is only sampled (Image::scaled).
+    src->UseGuestBacking();
+    dst->UseGuestBacking();
     scheduler.EndRendering();
 
     bool needs_flush =
@@ -559,6 +576,9 @@ void Runtime::CopyDepthStencil(Render::Image* src, Render::Image* dst,
 void Runtime::ResolveImage(Render::Image* src, Render::Image* dst,
                            const Render::SubresourceRange& src_range,
                            const Render::SubresourceRange& dst_range) {
+    // A texture pack's picture of another size is only sampled (Image::scaled).
+    src->UseGuestBacking();
+    dst->UseGuestBacking();
     SetBackingSamples(dst, 1, false);
     scheduler.EndRendering();
 
@@ -624,6 +644,8 @@ void Runtime::ResolveImage(Render::Image* src, Render::Image* dst,
 
 void Runtime::ClearImage(Render::Image* dst, const Render::SubresourceRange& range,
                          const vk::ClearValue& clear_value) {
+    // A texture pack's picture of another size is only sampled (Image::scaled).
+    dst->UseGuestBacking();
     scheduler.EndRendering();
 
     const bool needs_flush =
@@ -655,6 +677,7 @@ void Runtime::SetBackingSamples(Render::Image* image, u32 num_samples, bool copy
     if (!backing || backing->num_samples == num_samples) {
         return;
     }
+    image->UseGuestBacking();
     ASSERT_MSG(!image->info.props.is_depth, "Swapping samples is only valid for color images");
     Render::Image::BackingImage* new_backing;
     auto it = std::ranges::find(backing_images, num_samples,

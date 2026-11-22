@@ -21,6 +21,14 @@ struct QualityPreset {
     bool fsr;
     /// low, medium, high or epic (TextureDetailLevel).
     const char* texture_detail = "high";
+    /// low, medium, high or epic (LodDetailLevel).
+    const char* lod_detail = "high";
+    /// off, low, medium, high or epic (ssr_quality).
+    const char* ssr_quality = "medium";
+    /// original, vivid or cinematic (color_grading).
+    const char* color_grading = "original";
+    /// off, low, medium or high (image_sharpening).
+    const char* image_sharpening = "off";
 };
 
 /// settings.ini shadow_detail as a level: low, medium, high or epic (the sun shadow map at 1024,
@@ -31,6 +39,9 @@ std::string ShadowDetailLevel(std::string_view value);
 /// down), high (the game's) or epic (with 16x anisotropic filtering); full of older builds is
 /// high. "" if it isn't one.
 std::string TextureDetailLevel(std::string_view value);
+/// settings.ini lod_detail as a level: low, medium, high (the game's) or epic: the distance
+/// models, lights and small objects keep their detail at (x0.5, x0.75, x1, x2). "" if it isn't one.
+std::string LodDetailLevel(std::string_view value);
 
 /// What settings.ini quality = auto | lowest | low | medium | high means; auto starts from the
 /// graphics card's memory and the processor's threads, then steps by how busy the card was in

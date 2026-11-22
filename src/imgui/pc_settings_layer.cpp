@@ -46,6 +46,10 @@
 #include "render/vulkan/vk_fsr3.h"
 #include "render/vulkan/vk_presenter.h"
 #include "render/vulkan/vk_rasterizer.h"
+#include "render/vulkan/host_passes/pass_replace.h"
+#include "render/vulkan/host_passes/pp_pass.h"
+#include "render/texture_cache/image_info.h"
+#include "render/texture_cache/sampler.h"
 
 extern std::unique_ptr<Render::Vk::Presenter> presenter;
 
@@ -260,16 +264,37 @@ void BuildRows() {
          {"false", "true"}, {"Off", "On"}, true},
         {TabGraphics, "Graphics", "sharpening", "FSR 1 Sharpening",
          "FSR 1's contrast adaptive sharpening pass.", {"false", "true"}, {"Off", "On"}, true},
+        {TabGraphics, "Graphics", "quality", "Graphics Preset",
+         "Original: exactly as on PS4. Epic: everything past it (8192 shadows from every object, "
+         "full textures with 16x filtering, twice the detail distance, the finest reflections); "
+         "for fast PCs. Changing any setting below makes it Custom.",
+         {"custom", "original", "epic"}, {"Custom", "Original (PS4)", "Epic"}, true},
         {TabGraphics, "Graphics", "shadow_detail", "Shadow Quality",
-         "Sharpness of the sun's shadows: its shadow map at 1024 (Low), 2048 (Medium, as on "
-         "PS4), 4096 (High) or 8192 (Epic). Below Epic, small objects far away cast no shadow, "
-         "for fewer draws from up high. Epic needs a fast graphics card.",
-         {"low", "medium", "high", "epic"}, {"Low", "Medium", "High", "Epic"}, false},
+         "Sharpness of sun and lamp shadows. Low: lamps at 1024, small objects far away cast "
+         "none. Medium: as on PS4 (2048). High: 4096 sun, crisp edges. Epic: 8192 sun and 4096 "
+         "lamps, every object casts a shadow; needs a graphics card with 8 GB.",
+         {"low", "medium", "high", "epic"}, {"Low", "Medium", "High", "Epic"}, true},
         {TabGraphics, "Graphics", "texture_detail", "Texture Quality",
-         "Low and Medium draw large surface textures at a quarter and half their size each side, "
-         "lighter on slower graphics cards. High is as on PS4. Epic adds 16x anisotropic "
-         "filtering: ground and walls stay sharp at a distance.",
-         {"low", "medium", "high", "epic"}, {"Low", "Medium", "High", "Epic"}, false},
+         "Low: the largest textures at 256, others at 512, 2x filtering. Medium: only the largest at half size, "
+         "4x filtering. High: as on PS4. Epic: full size, 16x anisotropic and trilinear filtering "
+         "on every surface. Filtering changes at once; texture sizes fully after a restart.",
+         {"low", "medium", "high", "epic"}, {"Low", "Medium", "High", "Epic"}, true},
+        {TabGraphics, "Graphics", "lod_detail", "Level of Detail",
+         "How far away buildings, props and lights keep their detailed models: a little nearer "
+         "(Low, Medium), as on PS4 (High) or twice as far (Epic: least pop-in, most CPU work).",
+         {"low", "medium", "high", "epic"}, {"Low", "Medium", "High", "Epic"}, true},
+        {TabGraphics, "Graphics", "ssr_quality", "Reflection Quality",
+         "Screen-space reflections on wet streets, water and glass. Off, Low (shorter, coarser), "
+         "Medium (as on PS4), High (finer, reaching further) or Epic (finest and furthest, "
+         "sharpest edges).",
+         {"off", "low", "medium", "high", "epic"}, {"Off", "Low", "Medium", "High", "Epic"}, true},
+        {TabGraphics, "Graphics", "color_grading", "Colour Grading",
+         "Original: the game's colours. Vivid: richer colour and a little more contrast. "
+         "Cinematic: deeper contrast, cool shadows and warm highlights.",
+         {"original", "vivid", "cinematic"}, {"Original", "Vivid", "Cinematic"}, true},
+        {TabGraphics, "Graphics", "image_sharpening", "Image Sharpening",
+         "Sharpens fine detail in the final picture, so textures and edges look crisper.",
+         {"off", "low", "medium", "high"}, {"Off", "Low", "Medium", "High"}, true},
         {TabGraphics, "Graphics", "reflection_detail", "Reflections",
          "Small objects left out of water and glass reflections at Reduced.",
          {"full", "reduced"}, {"Full", "Reduced"}, true},
@@ -320,7 +345,9 @@ void BuildRows() {
                           "DLSS.",
                           {"off", "native", "quality", "balanced", "performance"},
                           {"Off", "Native", "Quality", "Balanced", "Performance"}, true});
-        if (Fsr3::FrameGenAvailable()) {
+        // Kept when it failed this session (its swapchain once couldn't be made): the row used
+        // to vanish from the menu then, and come back next launch (ROG Ally, 11-21).
+        if (Fsr3::FrameGenSupported()) {
             g_rows.push_back({TabDlss, "Advanced", "fsr3_fg", "FSR Frame Generation",
                               "With AMD FSR on: a generated frame between each two of the game's, "
                               "about twice the frames shown. Best from 50 fps up.",
@@ -378,6 +405,10 @@ void BuildRows() {
              const std::string v = lower(get("texture_detail", "high"));
              return v == "full" ? std::string{"high"} : v;
          }()},
+        {"lod_detail", lower(get("lod_detail", "high"))},
+        {"ssr_quality", lower(get("ssr_quality", "medium"))},
+        {"color_grading", lower(get("color_grading", "original"))},
+        {"image_sharpening", lower(get("image_sharpening", "off"))},
         {"reflection_detail", lower(get("reflection_detail", "full"))},
         {"mouse_aim", bool_text(::Core::MouseAim::Enabled())},
         {"fsr3", [&] {
@@ -408,6 +439,7 @@ void BuildRows() {
 }
 
 Row* FindRow(std::string_view key);
+void ForceRow(std::string_view key, int index);
 
 /// The DLSS mode to apply again once the window has its new size ("" for none).
 std::string g_dlss_mode_after_resize;
@@ -499,6 +531,56 @@ void ApplyLive(const Row& row) {
     } else if (key == "fps_limit") {
         EmulatorSettings.SetFpsLimit(static_cast<u32>(std::atoi(row.values[row.index].c_str())),
                                      true);
+    } else if (key == "quality") {
+        // A preset sets the rows it stands for, each applied as if picked by hand.
+        const std::string& preset = row.values[row.index];
+        if (preset == "custom") {
+            return;
+        }
+        const bool epic = preset == "epic";
+        const auto set = [](std::string_view row_key, std::string_view value) {
+            if (const Row* r = FindRow(row_key)) {
+                const auto it = std::ranges::find(r->values, value);
+                if (it != r->values.end()) {
+                    ForceRow(row_key, static_cast<int>(it - r->values.begin()));
+                }
+            }
+        };
+        set("shadow_detail", epic ? "epic" : "medium");
+        set("texture_detail", epic ? "epic" : "high");
+        set("lod_detail", epic ? "epic" : "high");
+        set("ssr_quality", epic ? "epic" : "medium");
+        set("reflection_detail", "full");
+        set("color_grading", epic ? "vivid" : "original");
+        set("image_sharpening", epic ? "medium" : "off");
+    } else if (key == "texture_detail") {
+        const std::string& level = row.values[row.index];
+        Render::RequestTextureQuality(level == "low"      ? Render::TextureQualityLevel::Low
+                                      : level == "medium" ? Render::TextureQualityLevel::Medium
+                                      : level == "epic"   ? Render::TextureQualityLevel::Epic
+                                                          : Render::TextureQualityLevel::High);
+    } else if (key == "shadow_detail") {
+        // As App::Settings: the maps' sizes and the far casters left out.
+        const std::string& level = row.values[row.index];
+        const bool low = level == "low", medium = level == "medium", epic = level == "epic";
+        Render::RequestShadowSizes(low || medium ? 2048 : epic ? 8192 : 4096,
+                                   low ? 1024 : epic ? 4096 : 2048);
+        Render::Vk::g_shadow_cull.store(low || medium ? 200 : epic ? 0 : 50,
+                                        std::memory_order_relaxed);
+    } else if (key == "color_grading") {
+        Render::Vk::HostPasses::g_color_grading.store(row.index, std::memory_order_relaxed);
+    } else if (key == "image_sharpening") {
+        Render::Vk::HostPasses::g_image_sharpening.store(row.index, std::memory_order_relaxed);
+    } else if (key == "ssr_quality") {
+        Render::Vk::PassReplace::g_ssr_quality.store(
+            Render::Vk::PassReplace::SsrQualityFromName(row.values[row.index]),
+            std::memory_order_relaxed);
+    } else if (key == "lod_detail") {
+        const std::string& level = row.values[row.index];
+        MemoryPatcher::SetLodScaleLive(level == "low"      ? 0.8f
+                                       : level == "medium" ? 0.9f
+                                       : level == "epic"   ? 2.0f
+                                                           : 1.0f);
     } else if (key == "render_resolution") {
         const int percent = std::atoi(row.values[row.index].c_str());
         ApplyUpscalerChange([percent] { MemoryPatcher::SetRenderScaleLive(percent); });
@@ -586,6 +668,9 @@ const char* LockReason(std::string_view key) {
         return dlss ? nullptr : "Needs DLSS";
     }
     if (key == "fsr3_fg") {
+        if (!Render::Vk::Fsr3::FrameGenAvailable()) {
+            return "Failed this session (restart)";
+        }
         return fsr3 ? nullptr : "Needs FSR";
     }
     if (key == "reflex") {
@@ -644,8 +729,12 @@ void Change(Row& row, int step) {
     }
     // Picking a resolution or detail level by hand makes the preset custom, as in the launcher.
     if (key == "render_resolution" || key == "shadow_detail" || key == "texture_detail" ||
-        key == "reflection_detail") {
+        key == "lod_detail" || key == "ssr_quality" || key == "reflection_detail" ||
+        key == "color_grading" || key == "image_sharpening") {
         WriteSetting("Graphics", "quality", "custom");
+        if (Row* preset = FindRow("quality")) {
+            preset->index = 0;
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <span>
 #include <unordered_map>
@@ -13,6 +14,8 @@
 
 #include "common/ab_test.h"
 #include "common/logging/log.h"
+#include "common/perf_profiler.h"
+#include "render/frame_trace.h"
 #include "render/vulkan/host_passes/pass_replace.h"
 #include "render/host_shaders/exposure_meter_comp.h"
 #include "render/host_shaders/tiled_lighting_comp.h"
@@ -100,6 +103,8 @@ constexpr std::array Known{
     Replacement{.name = "half_far", .ps_hash = 0x3bc5b0b1, .run = RunHalfFar},
     // Full-screen fills with one colour (the depth and stencil ones stay the game's).
     Replacement{.name = "fill", .ps_hash = 0xfa2ea78e, .run = RunFill},
+    // The first mesh pass: P465's result copied back into the scene over its mesh (P466).
+    Replacement{.name = "scene_copy", .ps_hash = 0xa310f0fe, .run = RunSceneCopy},
 };
 
 struct Registry {
@@ -144,6 +149,9 @@ Registry MakeRegistry() {
             registry.on.push_back({.name = "probe", .ps_hash = hash, .rt0 = rt0, .run = RunProbe});
         }
     }
+    // Keep registration priority for passes sharing a shader (including a target-specific probe).
+    std::stable_sort(registry.on.begin(), registry.on.end(),
+                     [](const auto& a, const auto& b) { return a.ps_hash < b.ps_hash; });
     registry.runs = std::vector<std::atomic<u64>>(registry.on.size());
     for (const auto& r : registry.on) {
         LOG_WARNING(Render_Vulkan, "Host pass '{}': ps {:#x}{} made natively", r.name, r.ps_hash,
@@ -157,16 +165,15 @@ Registry& Get() {
     return registry;
 }
 
+auto FirstCandidate(u64 ps_hash) {
+    return std::ranges::lower_bound(Get().on, ps_hash, {}, &Replacement::ps_hash);
+}
+
 } // Anonymous namespace
 
-
 bool Covers(u64 ps_hash) {
-    for (const auto& r : Get().on) {
-        if (r.ps_hash == ps_hash) {
-            return true;
-        }
-    }
-    return false;
+    const auto candidate = FirstCandidate(ps_hash);
+    return candidate != Get().on.end() && candidate->ps_hash == ps_hash;
 }
 
 const Replacement* Find(const Draw& draw) {
@@ -177,8 +184,10 @@ const Replacement* Find(const Draw& draw) {
     if (ab && Common::AbTest::PhaseB()) {
         return nullptr;
     }
-    for (const auto& r : Get().on) {
-        if (r.ps_hash != draw.ps_hash || (r.rt0 && r.rt0 != draw.rt0) ||
+    for (auto it = FirstCandidate(draw.ps_hash); it != Get().on.end() && it->ps_hash == draw.ps_hash;
+         ++it) {
+        const auto& r = *it;
+        if ((r.rt0 && r.rt0 != draw.rt0) ||
             (r.rt0_width && r.rt0_width != draw.rt0_width) ||
             (r.rt0_height && r.rt0_height != draw.rt0_height)) {
             continue;
@@ -290,13 +299,14 @@ vk::Pipeline ComputePipeline(const Instance& instance, const Shader::Info& cs,
         if (const u64 n = ++state.runs; n <= 2 || std::has_single_bit(n)) {
             LOG_INFO(Render_Vulkan, "Host pass '{}' made {} times", r.name, n);
         }
+        Common::Perf::Count(Common::Perf::Counter::HostPassRuns);
         return *pipeline;
     }
     return {};
 }
 
-bool AnyEnabled() {
-    static const bool any = !Get().on.empty() || [] {
+bool ComputeEnabled() {
+    static const bool any = [] {
         for (const auto& state : ComputeStates()) {
             if (state.on) {
                 return true;
@@ -330,7 +340,8 @@ void NoteRun(const Replacement& replacement) {
 namespace Render::Vk {
 
 bool Rasterizer::RunHostPass(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs,
-                             const AmdGpu::CbDbExtent* cb_extents, AmdGpu::CbDbExtent db_extent) {
+                             const AmdGpu::CbDbExtent* cb_extents, AmdGpu::CbDbExtent db_extent,
+                             bool is_indexed, u32 index_offset) {
     // The registers and extents are the caller's: Liverpool::ActiveRegs() reads a thread_local
     // set in vk_rasterizer.cpp, which read here gave the live registers (no colour targets,
     // 11-16), not the draw thread's copy.
@@ -349,7 +360,7 @@ bool Rasterizer::RunHostPass(const GraphicsPipeline* pipeline, const AmdGpu::Reg
         .rt0_width = has_rt0 ? u32{extent.width} : 0u,
         .rt0_height = has_rt0 ? u32{extent.height} : 0u,
     };
-    if (static bool seen = false; !seen && PassReplace::Covers(draw.ps_hash)) {
+    if (static bool seen = false; !seen) {
         seen = true;
         LOG_INFO(Render_Vulkan, "Host passes: first draw of ps {:#x} reached ({}x{} into {:#x})",
                  draw.ps_hash, draw.rt0_width, draw.rt0_height, draw.rt0);
@@ -377,12 +388,19 @@ bool Rasterizer::RunHostPass(const GraphicsPipeline* pipeline, const AmdGpu::Reg
             const Render::ImageId id = h.texture_cache.FindImage(desc, true);
             return id ? &h.texture_cache.GetImage(id) : nullptr;
         },
+        .pipeline = *pipeline,
+        .is_indexed = is_indexed,
+        .index_offset = index_offset,
+        .vertex_offset = DrawVertexOffset(regs, pipeline),
     };
     if (!replacement->run(host, draw)) {
         return false;
     }
     PassReplace::NoteRun(*replacement);
-    TraceSkip("D", fmt::format("host pass {}", replacement->name), draw.ps_hash);
+    Common::Perf::Count(Common::Perf::Counter::HostPassRuns);
+    if (Render::FrameTrace::Active()) {
+        TraceSkip("D", fmt::format("host pass {}", replacement->name), draw.ps_hash);
+    }
     return true;
 }
 

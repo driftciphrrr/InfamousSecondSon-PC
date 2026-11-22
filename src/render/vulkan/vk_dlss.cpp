@@ -100,6 +100,7 @@ u32 g_options_height = 0;
 Mode g_options_mode = Mode::Off; ///< ...the mode, and the game's render size.
 u32 g_options_in_width = 0;
 u32 g_options_in_height = 0;
+bool g_options_nofit = false; ///< No DLSS mode takes the input into the output.
 std::chrono::steady_clock::time_point g_last_eval{};
 u64 g_evaluated = 0;
 u64 g_failed = 0;
@@ -847,6 +848,7 @@ bool Evaluate(vk::CommandBuffer cmdbuf, const EvalImage& color, const EvalImage&
     if (preset != g_options_preset || output.width != g_options_width ||
         output.height != g_options_height || mode != g_options_mode ||
         color.width != g_options_in_width || color.height != g_options_in_height) {
+        g_options_nofit = false;
         sl::DLSSOptions options{};
         switch (mode) {
         case Mode::Quality:
@@ -895,11 +897,27 @@ bool Evaluate(vk::CommandBuffer cmdbuf, const EvalImage& color, const EvalImage&
                 }
             }
             if (!fits) {
-                LOG_WARNING(Render_Vulkan, "DLSS: no mode takes {}x{} into {}x{}, trying {}",
-                            color.width, color.height, output.width, output.height,
-                            static_cast<u32>(options.mode));
+                // NGX takes the options and then fails every evaluate (0xbad00005, invalid
+                // parameter) with nothing written to the output: a black picture (854x480 into
+                // 1920x1080 after the opening cutscene, 11-21). The game's own resolve instead,
+                // until its render size is fitted to the output (RefitDlssRenderSize).
+                if (!g_options_nofit) {
+                    LOG_WARNING(Render_Vulkan,
+                                "DLSS: no mode takes {}x{} into {}x{}, the game's own picture "
+                                "until the render size fits",
+                                color.width, color.height, output.width, output.height);
+                }
+                g_options_nofit = true;
+                g_options_preset = preset;
+                g_options_width = output.width;
+                g_options_height = output.height;
+                g_options_mode = mode;
+                g_options_in_width = color.width;
+                g_options_in_height = color.height;
+                return false;
             }
         }
+        g_options_nofit = false;
         options.qualityPreset = static_cast<sl::DLSSPreset>(preset);
         options.ultraQualityPreset = static_cast<sl::DLSSPreset>(preset);
         options.balancedPreset = static_cast<sl::DLSSPreset>(preset);
@@ -927,6 +945,8 @@ bool Evaluate(vk::CommandBuffer cmdbuf, const EvalImage& color, const EvalImage&
                  static_cast<u32>(options.mode), color.width, color.height, output.width,
                  output.height, preset);
         reset = true;
+    } else if (g_options_nofit) {
+        return false;
     }
 
     // A long gap (loading screen, menu, DLSS just switched on) starts a new history.

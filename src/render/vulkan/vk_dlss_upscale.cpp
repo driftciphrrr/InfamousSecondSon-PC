@@ -11,6 +11,7 @@
 
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "common/memory_patcher.h"
 #include "render/host_shaders/dlss_composite_comp.h"
 #include "render/vulkan/vk_dlss_upscale.h"
 #include "render/vulkan/vk_instance.h"
@@ -112,6 +113,15 @@ void Upscaler::SetOutputSize(u32 width, u32 height, u32 render_width, u32 render
         retired.pop_front();
     }
     output_size = vk::Extent2D{std::min<u32>(width, 7680), std::min<u32>(height, 4320)};
+    // The render size is a share of the real output, not of the configured window width: once
+    // the output width has held for half a second (a window being dragged doesn't re-patch the
+    // game every flip), the game's render size follows it (memory_patcher RefitDlssRenderSize).
+    if (width != refit_width) {
+        refit_width = width;
+        refit_flips = 0;
+    } else if (refit_flips < 30 && ++refit_flips == 30) {
+        MemoryPatcher::RefitDlssRenderSize(width);
+    }
     // DLSS writes an output at least as large as its input (the same size is DLAA, which now
     // renders the whole screen); until the game's frame is known, or with a window smaller than
     // it, the game's own picture stays. DLAA through here too: its frame and HUD go to the screen

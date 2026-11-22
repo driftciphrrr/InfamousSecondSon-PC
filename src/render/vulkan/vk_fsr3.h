@@ -70,6 +70,8 @@ void TagFrameGenInputs(vk::CommandBuffer cmdbuf, const Dlss::EvalImage& depth,
 void BeforePresent(u64 ready_tick);
 
 bool FrameGenAvailable();
+/// This GPU can run FSR frame generation (its queues fit), whether or not it has failed since.
+bool FrameGenSupported();
 /// settings.ini / PC settings fsr3_fg: generated frames wanted while FSR 3 runs.
 inline std::atomic<bool> g_fg_user{false};
 /// FFX's swapchain functions while frame generation runs; null members = the driver's.

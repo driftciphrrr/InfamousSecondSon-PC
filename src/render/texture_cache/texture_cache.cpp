@@ -20,6 +20,9 @@
 #include "core/memory.h"
 #include "render/buffer_cache/buffer_cache.h"
 #include "render/page_manager.h"
+#include "render/vram_blocks.h"
+
+#include <vk_mem_alloc.h>
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_runtime.h"
@@ -54,6 +57,12 @@ TextureCache::TextureCache(const Render::Vk::Instance& instance_, Render::Vk::Sc
       replacer{instance, scheduler, runtime},
       readback_linear_images{EmulatorSettings.IsReadbackLinearImagesEnabled()},
       binding_lookups(NumBindingLookups) {
+    // An image moving to or from a texture pack's picture of another size: lookups and
+    // descriptor sets made with its other views mustn't be used again.
+    g_on_backing_switch = [this](const Image& image) {
+        ++image_generation;
+        StampPages(image.info.guest_address, image.info.guest_size);
+    };
 
     u32 max_samplers = instance.GetMaxSamplerAllocationCount();
     trigger_gc_samplers = max_samplers * 3 / 4;
@@ -107,7 +116,9 @@ TextureCache::TextureCache(const Render::Vk::Instance& instance_, Render::Vk::Sc
              critical_gc_memory >> 20);
 }
 
-TextureCache::~TextureCache() = default;
+TextureCache::~TextureCache() {
+    g_on_backing_switch = nullptr;
+}
 
 void TextureCache::ProcessDownloadImages() {
     std::unique_lock lk{download_images_mutex};
@@ -120,7 +131,9 @@ void TextureCache::ProcessDownloadImages() {
 void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     Image& image = slot_images[image_id];
     // A host-scaled image (the sun shadow atlas) has no layout in guest memory to write back.
-    if (False(image.flags & ImageFlagBits::GpuModified) || image.info.host_scale != 1.0f) {
+    // Nor one leaving its top mip levels out (host_mip_drop): its size is a lower level's.
+    if (False(image.flags & ImageFlagBits::GpuModified) || image.info.host_scale != 1.0f ||
+        image.info.host_mip_drop != 0) {
         return;
     }
     const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
@@ -363,6 +376,20 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
         // Likely the address is reused for a image with a different tiling mode.
         if (image_info.tile_mode != cache_image.info.tile_mode) {
             if (safe_to_delete) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
+        }
+
+        // texture_detail low | medium: one of them leaves its top mip levels out
+        // (host_mip_drop), so a larger texture now at this address (memory reused after a
+        // respawn, 11-22: 512x512 BC5 over an old 256x256) can show the same host size and
+        // levels as the old. The memory holds another texture: the old one goes if nothing
+        // but sampling ever used it, as when it's old enough.
+        if (image_info.host_mip_drop != 0 || cache_image.info.host_mip_drop != 0) {
+            const auto& usage = cache_image.usage;
+            if (safe_to_delete || !(usage.render_target || usage.depth_target ||
+                                    usage.storage || usage.vo_surface)) {
                 FreeImage(cache_image_id);
             }
             return {merged_image_id, -1, -1};
@@ -622,7 +649,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
 
     // If the image requested is a subresource of the image from cache record its location.
     if (view_mip > 0) {
-        desc.view_info.range.base.level = view_mip;
+        // A level of the host image (MipOf on its layout); view infos count the guest's levels
+        // (Image::HostView takes host_mip_drop off again).
+        desc.view_info.range.base.level = view_mip + image.info.host_mip_drop;
     }
     if (view_slice > 0) {
         desc.view_info.range.base.layer = view_slice;
@@ -663,6 +692,7 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
 ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     if (desc.type == BindingType::Storage) {
+        image.UseGuestBacking(); // a texture pack's picture is only sampled
         image.flags |= ImageFlagBits::GpuModified;
         if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
             image.info.guest_address != 0) {
@@ -676,6 +706,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
 
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
+    image.UseGuestBacking(); // a texture pack's picture is only sampled
     image.flags |= ImageFlagBits::GpuModified;
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
@@ -700,6 +731,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
 
 ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
+    image.UseGuestBacking();
     image.flags |= ImageFlagBits::GpuModified;
     image.usage.depth_target = 1u;
     UpdateImage(image_id);
@@ -814,12 +846,20 @@ void TextureCache::RefreshImage(Image& image) {
     }
 
     scheduler.EndRendering();
+    // The game's data goes to the game-shaped image; a texture pack's picture of another size
+    // for the new data, if any, is chosen again below.
+    image.UseGuestBacking();
 
     // Textures the game loads from memory can be dumped and replaced, by their data.
     std::optional<u64> data_hash;
+    bool scaled_replacement = false;
     if (!is_gpu_modified && image.info.host_mip_drop == 0 && replacer.Wants(image)) {
         data_hash = TextureReplacer::Hash(image);
-        if (replacer.TryReplace(image, *data_hash)) {
+        if (replacer.HasScaled(image, *data_hash)) {
+            // Sampled from its own image; the game's data is uploaded as well, for every
+            // other use of this one (copies, render targets).
+            scaled_replacement = true;
+        } else if (replacer.TryReplace(image, *data_hash)) {
             return;
         }
     }
@@ -838,6 +878,9 @@ void TextureCache::RefreshImage(Image& image) {
 
     runtime.UploadImage(&image, buffer, image_copies);
     stall.AddBytes(image.info.guest_size);
+    if (scaled_replacement && replacer.TryReplaceScaled(image, *data_hash)) {
+        return;
+    }
     if (data_hash) {
         replacer.Dump(image, *data_hash);
     }
@@ -904,7 +947,8 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
         return recent.handle;
     }
     // Compare and plain uses of one S# need separate samplers.
-    const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)), u64{is_depth});
+    const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)), u64{is_depth} |
+                                    (u64{static_cast<u8>(TextureQuality())} << 8));
     const auto [it, new_sampler] = samplers.try_emplace(hash);
     if (new_sampler) {
         it->second = slot_samplers.Insert(instance, sharp, border_color_base, is_depth);
@@ -928,7 +972,8 @@ std::optional<vk::Sampler> TextureCache::FindSampler(const AmdGpu::Sampler& shar
         std::memcmp(&recent.sharp, &sharp, sizeof(sharp)) == 0) {
         return recent.handle;
     }
-    const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)), u64{is_depth});
+    const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)), u64{is_depth} |
+                                    (u64{static_cast<u8>(TextureQuality())} << 8));
     const auto it = samplers.find(hash);
     if (it == samplers.end()) {
         return std::nullopt;
@@ -1416,9 +1461,207 @@ void TextureCache::RunGarbageCollector() {
     if (TextureReplacer::TakeFrameDumpRequest()) {
         DumpRecentImages();
     }
+    if (TakeTextureQualityChange()) {
+        // texture_detail changed in PC settings: the textures the game loaded from memory whose
+        // host size depends on it go, and are made again at the new size from memory where they
+        // are next used (a short hitch). Samplers are keyed by the level (GetSampler); the old
+        // ones age out. Render targets and storage images stay.
+        // Textures only ever sampled count even when GpuModified: they get that from GPU copies
+        // of the game's data (ExpandImage, CopyMip, copies between images inherit the flag), so
+        // remaking them from memory loses nothing. Only 22 of ~5300 went at the first try (11-22)
+        // when every GpuModified one was kept.
+        std::vector<ImageId> stale;
+        u32 not_block = 0, one_level = 0, small = 0, other_type = 0, written = 0,
+            gpu_modified = 0;
+        // Every registered image, by slot: the LRU list was left after about 10 of ~4600 (11-22),
+        // so it can't be trusted to reach them all.
+        const auto visit = [&](Image& image) {
+            const auto& info = image.info;
+            if (info.host_mip_drop == 0) {
+                if (!info.props.is_block) {
+                    ++not_block;
+                    return false;
+                }
+                if (info.resources.levels <= 1) {
+                    ++one_level;
+                    return false;
+                }
+                if (info.type != AmdGpu::ImageType::Color2D &&
+                    info.type != AmdGpu::ImageType::Color2DArray) {
+                    ++other_type;
+                    return false;
+                }
+                if (std::max(info.size.width, info.size.height) < 512) {
+                    ++small;
+                    return false;
+                }
+            }
+            if (image.usage.render_target || image.usage.depth_target || image.usage.storage ||
+                image.usage.vo_surface) {
+                ++written;
+                return false;
+            }
+            if (True(image.flags & ImageFlagBits::GpuModified)) {
+                ++gpu_modified;
+            }
+            stale.push_back(slot_images.GetSlotId(image));
+            return false;
+        };
+        for (u32 index = 0; index < slot_images.Capacity(); ++index) {
+            const ImageId id{index};
+            if (slot_images.IsAllocated(id) &&
+                True(slot_images[id].flags & ImageFlagBits::Registered)) {
+                visit(slot_images[id]);
+            }
+        }
+        for (const ImageId id : stale) {
+            Image& image = slot_images[id];
+            // Not written back (DownloadImageMemory): the data is the game's, still in memory.
+            image.flags &= ~ImageFlagBits::GpuModified;
+            FreeImage(id);
+        }
+        // Texture sets remembered by the rasterizer hold the old samplers (and views): none of
+        // them is taken again (ImagesUnchangedSince).
+        ForgetRememberedBindings();
+        LOG_INFO(Render_Vulkan,
+                 "Texture quality {} from now: {} textures to be made again ({} of them GPU "
+                 "copied); kept: {} not block-compressed, {} one level, {} under 512, {} not 2D, "
+                 "{} written by the GPU",
+                 static_cast<int>(TextureQuality()), stale.size(), gpu_modified, not_block,
+                 one_level, small, other_type, written);
+    }
+    if (TakeShadowScaleChange()) {
+        // shadow_detail changed in PC settings: the shadow maps are made again at the new size.
+        // Their contents aren't kept (not written back to memory either): the game draws the
+        // sun's again every frame and the spot lights' as they're next updated.
+        // Found by address through the page table (every image registered over that memory):
+        // the sun's by the game's own T#, the spot lights' by the address noted when first drawn.
+        // Each map is at most 8192x8192 D32 (256 MB) on the host but its guest memory is the
+        // game's 2048x2048 (x4 layers for the spot lights).
+        const VAddr sun = SunShadowAtlasAddress();
+        const VAddr spot = SpotShadowAtlasAddress();
+        std::vector<ImageId> stale;
+        constexpr size_t MapBytes = size_t{2048} * 2048 * 4;
+        for (const auto& [address, bytes] : {std::pair{sun, MapBytes}, std::pair{spot, MapBytes * 4}}) {
+            if (address == 0) {
+                continue;
+            }
+            ForEachImageInRegion(address, bytes, [&](ImageId id, Image& image) {
+                if (image.info.guest_address == address && image.info.props.is_depth &&
+                    std::ranges::find(stale, id) == stale.end()) {
+                    stale.push_back(id);
+                }
+            });
+        }
+        for (const ImageId id : stale) {
+            Image& image = slot_images[id];
+            image.flags &= ~ImageFlagBits::GpuModified;
+            FreeImage(id);
+        }
+        LOG_INFO(Render_Vulkan, "Shadow maps {}x / {}x of 2048 from now ({} made again)",
+                 SunShadowScale(), SpotShadowScale(), stale.size());
+    }
     GarbageCollectImages();
     GarbageCollectSamplers();
+    if (gc_tick - last_compact_tick >= 300) {
+        last_compact_tick = gc_tick;
+        CompactVram();
+    }
     ++gc_tick;
+}
+
+void TextureCache::CompactVram() {
+    constexpr u64 MinSlack = 128ull << 20;  // free space in blocks worth acting on
+    constexpr u64 MinBlock = 8ull << 20;    // smaller ones are a single allocation's own memory
+    constexpr u64 MaxFreedBytes = 64ull << 20; // textures made again per pass (a short hitch)
+    constexpr u64 RetryTicks = 3600;
+
+    const auto blocks = VramBlocks::Snapshot();
+    u64 slack = 0;
+    for (const auto& [memory, block] : blocks) {
+        if (block.device_local && block.size >= MinBlock && block.size > block.used) {
+            slack += block.size - block.used;
+        }
+    }
+    if (slack < MinSlack) {
+        return;
+    }
+    for (auto it = compact_tried.begin(); it != compact_tried.end();) {
+        if (gc_tick - it->second >= RetryTicks) {
+            compact_tried.erase(it++);
+        } else {
+            ++it;
+        }
+    }
+
+    // Textures that can be made again from memory, by block: the game's block-compressed data,
+    // never written by the GPU (a copy of a render target would come back stale), and unused
+    // for a while (one on screen would be loaded again at once: a hitch each pass).
+    constexpr u64 ColdTicks = 3600;
+    struct Textures {
+        u64 bytes = 0;
+        std::vector<ImageId> ids;
+    };
+    absl::flat_hash_map<VkDeviceMemory, Textures> by_block;
+    for (u32 index = 0; index < slot_images.Capacity(); ++index) {
+        const ImageId id{index};
+        if (!slot_images.IsAllocated(id)) {
+            continue;
+        }
+        Image& image = slot_images[id];
+        const auto& usage = image.usage;
+        const u64 last_used = static_cast<const Common::LRUNode<>&>(image).tick;
+        if (False(image.flags & ImageFlagBits::Registered) ||
+            True(image.flags & ImageFlagBits::GpuModified) || !image.info.props.is_block ||
+            usage.render_target || usage.depth_target || usage.storage || usage.vo_surface ||
+            image.scaled || image.backing_images.size() != 1 || image.info.host_scale != 1.0f ||
+            gc_tick - last_used < ColdTicks) {
+            continue;
+        }
+        const UniqueImage& unique = image.backing_images.front().image;
+        if (!unique.allocation) {
+            continue;
+        }
+        VmaAllocationInfo info{};
+        vmaGetAllocationInfo(unique.allocator, unique.allocation, &info);
+        auto& textures = by_block[info.deviceMemory];
+        textures.bytes += info.size;
+        textures.ids.push_back(id);
+    }
+
+    // Blocks at most half used, all of it by such textures, emptiest first.
+    std::vector<std::pair<u64, VkDeviceMemory>> candidates;
+    for (const auto& [memory, block] : blocks) {
+        const auto it = by_block.find(memory);
+        if (!block.device_local || block.size < MinBlock || block.used * 2 > block.size ||
+            it == by_block.end() ||
+            it->second.bytes < block.used || compact_tried.contains(memory)) {
+            continue;
+        }
+        candidates.emplace_back(block.used, memory);
+    }
+    std::ranges::sort(candidates);
+
+    u64 freed_bytes = 0;
+    u32 freed_blocks = 0, freed_images = 0;
+    for (const auto& [used, memory] : candidates) {
+        if (freed_bytes >= MaxFreedBytes) {
+            break;
+        }
+        for (const ImageId id : by_block[memory].ids) {
+            FreeImage(id);
+            ++freed_images;
+        }
+        compact_tried[memory] = gc_tick;
+        freed_bytes += used;
+        ++freed_blocks;
+    }
+    if (freed_blocks != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "VRAM compaction: {} MB free inside blocks; {} textures ({} MB) made again "
+                 "elsewhere to give back {} blocks",
+                 slack >> 20, freed_images, freed_bytes >> 20, freed_blocks);
+    }
 }
 
 void TextureCache::DeleteImage(ImageId image_id) {
@@ -1450,6 +1693,11 @@ void TextureCache::DeleteImage(ImageId image_id) {
         Image& image = slot_images[image_id];
         for (auto& backing : image.backing_images) {
             for (const ImageViewId image_view_id : backing.image_view_ids) {
+                slot_image_views.Erase(image_view_id);
+            }
+        }
+        if (image.scaled) {
+            for (const ImageViewId image_view_id : image.scaled->backing.image_view_ids) {
                 slot_image_views.Erase(image_view_id);
             }
         }

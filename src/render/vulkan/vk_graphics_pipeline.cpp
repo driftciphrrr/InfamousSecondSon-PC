@@ -10,6 +10,7 @@
 #include "shader_translator/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_translator/backend/spirv/emit_spirv_quad_rect.h"
 #include "shader_translator/shader_fixes.h"
+#include "render/vulkan/host_passes/pass_replace.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/vulkan/vk_graphics_pipeline.h"
 #include "render/vulkan/vk_instance.h"
@@ -87,6 +88,8 @@ GraphicsPipeline::GraphicsPipeline(
 
     const vk::Device device = instance.GetDevice();
     std::ranges::copy(infos, stages.begin());
+    const auto* fragment = infos[u32(Shader::SwStage::Fragment)];
+    host_pass_candidate = fragment && PassReplace::Covers(fragment->pgm_hash);
     BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
 
@@ -507,6 +510,12 @@ void GraphicsPipeline::Compile(const CompileInputs& inputs) {
 
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
         .pNext = &pipeline_rendering_ci,
+        // With the feedback loop layout but not its dynamic state, every pipeline may draw to a
+        // target it samples (Instance::IsAttachmentFeedbackLoopDynamic).
+        .flags = instance.IsAttachmentFeedbackLoopLayoutSupported() &&
+                         !instance.IsAttachmentFeedbackLoopDynamic()
+                     ? vk::PipelineCreateFlagBits::eColorAttachmentFeedbackLoopEXT
+                     : vk::PipelineCreateFlags{},
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,

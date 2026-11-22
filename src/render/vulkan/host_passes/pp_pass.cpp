@@ -3,6 +3,12 @@
 
 #include "render/vulkan/host_passes/pp_pass.h"
 
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <initializer_list>
+#include <string_view>
+
 #include "common/assert.h"
 #include "core/emulator_settings.h"
 #include "render/host_shaders/fs_tri_vert.h"
@@ -181,8 +187,49 @@ void PostProcessingPass::Create(vk::Device device, const vk::Format surface_form
     sampler = Check<"create pp sampler">(device.createSamplerUnique(sampler_ci));
 }
 
+namespace {
+int LevelFromEnv(std::atomic<int>& level, const char* env_name,
+                 std::initializer_list<const char*> names) {
+    int value = level.load(std::memory_order_relaxed);
+    if (value >= 0) {
+        return value;
+    }
+    const char* env = std::getenv(env_name);
+    value = 0;
+    int i = 0;
+    for (const char* name : names) {
+        if (env && std::string_view{env} == name) {
+            value = i;
+        }
+        ++i;
+    }
+    level.store(value, std::memory_order_relaxed);
+    return value;
+}
+} // Anonymous namespace
+
 void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
                                 vk::Extent2D input_size, Frame& frame, Settings settings) {
+    switch (LevelFromEnv(g_color_grading, "INFAMOUS_COLOR_GRADING",
+                         {"original", "vivid", "cinematic"})) {
+    case 1: // Vivid: richer colour, a little more punch.
+        settings.saturation = 1.12f;
+        settings.vibrance = 0.30f;
+        settings.contrast = 0.15f;
+        break;
+    case 2: // Cinematic: deeper contrast, cool shadows and warm highlights.
+        settings.saturation = 1.04f;
+        settings.vibrance = 0.12f;
+        settings.contrast = 0.25f;
+        settings.split_tone = 1.0f;
+        break;
+    default:
+        break;
+    }
+    static constexpr std::array<float, 4> Sharpen{0.0f, 0.3f, 0.55f, 0.8f};
+    settings.sharpen = Sharpen[std::clamp(
+        LevelFromEnv(g_image_sharpening, "INFAMOUS_SHARPENING", {"off", "low", "medium", "high"}),
+        0, 3)];
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
             .pLabelName = "Host/Post processing",

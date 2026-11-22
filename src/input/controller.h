@@ -133,6 +133,8 @@ private:
     u64 m_last_orientation_update{};
 
     bool m_motion_emulated{};
+    u64 m_emu_last_input{}; ///< Process time of the last keyboard / mouse motion input.
+    bool KeyboardMotionHeldLocked() const;
     Libraries::Pad::OrbisFQuaternion m_emu_aim{0.0f, 0.0f, 0.0f, 1.0f};
     Libraries::Pad::OrbisFQuaternion m_emu_pose{0.0f, 0.0f, 0.0f, 1.0f};
     float m_emu_world_rate[3]{};

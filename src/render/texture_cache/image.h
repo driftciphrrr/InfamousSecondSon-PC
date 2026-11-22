@@ -4,6 +4,8 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -39,6 +41,12 @@ DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 
 /// Video memory held by the texture cache's images now, for the VRAM line of the log.
 inline std::atomic<s64> g_image_bytes{0};
+
+struct Image;
+/// Called when an image switches between its game-shaped and scaled backing (Image::scaled),
+/// so lookups and descriptor sets made with the other one's views aren't used again. Set by the
+/// texture cache.
+inline std::function<void(const Image&)> g_on_backing_switch;
 
 struct UniqueImage {
     explicit UniqueImage() = default;
@@ -123,6 +131,9 @@ struct Image : public Common::LRUNode<> {
     }
 
     ImageView& FindView(const ImageViewInfo& view_info, bool ensure_guest_samples = true);
+    /// A view as the guest describes it, on this image: its levels moved by the ones the image
+    /// left out (info.host_mip_drop).
+    ImageViewInfo HostView(const ImageViewInfo& guest) const;
     /// The view made already for this view info, if any and the samples need no change; makes
     /// nothing (for draw workers).
     const ImageView* PeekView(const ImageViewInfo& view_info) const;
@@ -176,6 +187,27 @@ public:
     };
     SmallVector<BackingImage, 2> backing_images;
     BackingImage* backing{};
+
+    /// A texture pack's picture at another size than the game's (TextureReplacer): a backing of
+    /// its own, sampled in place of the game-shaped one, which keeps the game's data for every
+    /// other use. Level i of the game's is level i + shift here (2x: shift 1, 0.5x: shift -1).
+    struct ScaledBacking {
+        BackingImage backing;
+        u64 hash{};      ///< Of the game's data it replaces.
+        s32 shift{};     ///< log2 of its size over the game's.
+        u32 levels{};
+    };
+    std::unique_ptr<ScaledBacking> scaled;
+
+    bool IsScaled() const {
+        return scaled && backing == &scaled->backing;
+    }
+    /// Samples the scaled picture from now on.
+    void UseScaledBacking();
+    /// Back to the game-shaped image (its data is the game's own), for any use but sampling.
+    void UseGuestBacking();
+    /// Mip levels of the image in use.
+    u32 BackingLevels() const;
     u64 image_uid{};
     /// Liverpool::GuestFlushEpoch of its last barrier as a target sampled by its own draw.
     u64 feedback_epoch{~u64{0}};

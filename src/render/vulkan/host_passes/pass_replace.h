@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <string_view>
 
 #include "common/types.h"
@@ -26,6 +27,7 @@ struct Info;
 
 namespace Render::Vk {
 class Instance;
+class GraphicsPipeline;
 class Rasterizer;
 class Runtime;
 class Scheduler;
@@ -42,6 +44,19 @@ class Scheduler;
 ///   magenta instead of drawn, to see on screen which pass a shader from a trace is.
 /// tools/trace_passes.py makes the list of a frame's passes from a frame trace (Ctrl+F12).
 namespace Render::Vk::PassReplace {
+
+/// settings.ini ssr_quality: the screen-space reflections' trace (RunSsrTrace). 0 off, 1 low,
+/// 2 medium (the game's own: 100 steps of 2.5 / 540 of the screen), 3 high, 4 epic (finer and
+/// more steps, reaching further, each hit refined). PC settings change it while playing.
+/// -1 = not read yet (INFAMOUS_SSR_QUALITY).
+inline std::atomic<int> g_ssr_quality{-1};
+inline int SsrQualityFromName(std::string_view name) {
+    return name == "off"      ? 0
+           : name == "low"    ? 1
+           : name == "high"   ? 3
+           : name == "epic"   ? 4
+                              : 2;
+}
 
 /// The draw a replacement is offered.
 struct Draw {
@@ -67,6 +82,10 @@ struct Host {
     AmdGpu::CbDbExtent db_extent;          ///< And its depth target's.
     /// The image of colour target `slot` of the draw (null: none, or not found).
     Render::Image* (*color_target)(const Host& host, u32 slot);
+    const GraphicsPipeline& pipeline; ///< The game's pipeline (its vertex fetch).
+    bool is_indexed;
+    u32 index_offset;  ///< The draw's first index.
+    u32 vertex_offset; ///< And its base vertex.
 };
 
 /// True: the pass's draw was made, the game's is left out. False: the game's draw runs.
@@ -82,7 +101,7 @@ struct Replacement {
 };
 
 /// Whether any replacement is on this run (read once).
-bool AnyEnabled();
+bool ComputeEnabled();
 
 /// Whether some replacement on this run is keyed on this pixel shader, whatever the A/B phase:
 /// such draws are never taken as repeat draws, which would go past the replacement.
@@ -123,6 +142,7 @@ bool RunFinalCopy(Host& host, const Draw& draw);
 bool RunCameraMotion(Host& host, const Draw& draw);
 bool RunHalfFar(Host& host, const Draw& draw);
 bool RunFill(Host& host, const Draw& draw);
+bool RunSceneCopy(Host& host, const Draw& draw);
 
 /// Compute: the game's dispatch with a native shader written against the same interface
 /// (bindings and push block as the emulator translates the game's shader), so the game's

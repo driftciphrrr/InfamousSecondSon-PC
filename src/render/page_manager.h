@@ -18,6 +18,35 @@ namespace Render {
 struct UffdImpl;
 struct SignalImpl;
 
+/// What the GPU-side thread was doing when it changed page protection, for the protect tally
+/// (INFAMOUS_PROTECT_TALLY=1, page_manager.cpp).
+enum class ProtectSource : u8 {
+    Other,
+    DrawRead,
+    DrawWritten,
+    DrawWindow,
+    DispatchRead,
+    DispatchWritten,
+    DispatchWindow,
+    Count,
+};
+inline thread_local bool t_in_dispatch = false;
+inline thread_local ProtectSource t_protect_source = ProtectSource::Other;
+
+/// Sets t_protect_source for a scope.
+struct ProtectSourceScope {
+    ProtectSource saved;
+    explicit ProtectSourceScope(bool written, bool window) : saved{t_protect_source} {
+        t_protect_source =
+            window    ? (t_in_dispatch ? ProtectSource::DispatchWindow : ProtectSource::DrawWindow)
+            : written ? (t_in_dispatch ? ProtectSource::DispatchWritten : ProtectSource::DrawWritten)
+                      : (t_in_dispatch ? ProtectSource::DispatchRead : ProtectSource::DrawRead);
+    }
+    ~ProtectSourceScope() {
+        t_protect_source = saved;
+    }
+};
+
 enum class PageOp : s8 {
     None = 0,
     Track = 1,

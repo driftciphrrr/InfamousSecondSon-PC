@@ -46,6 +46,10 @@ namespace Render {
 /// The game's particle arena (both halves), set once the arena hook has run (0: unknown).
 inline std::atomic<VAddr> g_particle_arena_lo{0};
 inline std::atomic<VAddr> g_particle_arena_hi{0};
+/// The arena half the game refilled last (ParticleArenaDiscardHook), 0 before the first.
+inline std::atomic<VAddr> g_particle_refill_half{0};
+/// Whether the range lies in the half being refilled while its GPU data is still being dropped.
+bool InParticleDeadHalf(VAddr start, u64 size);
 
 class TextureCache;
 class MemoryTracker;

@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <bit>
+#include <cstdio>
+#include <optional>
+#include <string_view>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -244,6 +248,7 @@ void TextureReplacer::ScanReplacements() {
     const auto replace_dir =
         Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "textures" / "replace";
     std::error_code error;
+    u32 num_scaled = 0;
     for (const auto& dir : {shipped_dir, replace_dir})
     for (const auto& entry : std::filesystem::directory_iterator{dir, error}) {
         const auto& path = entry.path();
@@ -263,12 +268,27 @@ void TextureReplacer::ScanReplacements() {
             continue;
         }
         Replacement replacement{.path = path, .width = header[4], .height = header[3]};
-        replacement_shapes.insert(Shape(replacement.width, replacement.height, header[32]));
+        replacement.header_dxgi = header[32];
+        // A texture pack's file keeps the dump's name, <hash>_<W>x<H>_..., W x H the game's
+        // size, which may differ from the file's own.
+        replacement.guest_width = replacement.width;
+        replacement.guest_height = replacement.height;
+        if (u32 w = 0, h = 0; name.size() > 17 && name[16] == '_' &&
+                              std::sscanf(name.c_str() + 17, "%ux%u", &w, &h) == 2 && w && h) {
+            replacement.guest_width = w;
+            replacement.guest_height = h;
+        }
+        if (replacement.guest_width != replacement.width ||
+            replacement.guest_height != replacement.height) {
+            ++num_scaled;
+        }
+        replacement_shapes.insert(
+            Shape(replacement.guest_width, replacement.guest_height, header[32]));
         replacements.insert_or_assign(hash, std::move(replacement));
     }
     if (!replacements.empty()) {
-        LOG_INFO(Render_Vulkan, "{} texture replacements in {}", replacements.size(),
-                 replace_dir.string());
+        LOG_INFO(Render_Vulkan, "{} texture replacements in {} ({} of another size)",
+                 replacements.size(), replace_dir.string(), num_scaled);
     }
 }
 
@@ -406,6 +426,165 @@ bool TextureReplacer::TryReplace(Image& image, u64 hash) {
 }
 
 namespace {
+/// log2 of a over b when a is b times a power of two (or b over a, negated), else nullopt.
+std::optional<s32> PowerOfTwoShift(u32 a, u32 b) {
+    if (a == 0 || b == 0) {
+        return std::nullopt;
+    }
+    const u32 big = std::max(a, b);
+    const u32 small = std::min(a, b);
+    if (big % small != 0 || !std::has_single_bit(big / small)) {
+        return std::nullopt;
+    }
+    const s32 shift = std::countr_zero(big / small);
+    return a >= b ? shift : -shift;
+}
+
+/// Pictures of another size are only for what sampling a picture of another size can't break:
+/// block-compressed colour textures (art, not data a shader reads texel by texel), one 2D layer.
+bool CanScale(const Image& image) {
+    const auto& info = image.info;
+    return info.props.is_block && !info.props.is_depth && !info.props.is_volume &&
+           info.type == AmdGpu::ImageType::Color2D && info.resources.layers == 1 &&
+           info.num_samples == 1 && info.host_scale == 1.0f && info.host_mip_drop == 0 &&
+           !image.backing_images.empty() && ToDxgi(info.pixel_format) != 0;
+}
+
+constexpr s32 MinScaleShift = -3; ///< 1/8 a side.
+constexpr s32 MaxScaleShift = 2;  ///< 4x a side.
+constexpr u32 MaxScaledSize = 16384;
+} // Anonymous namespace
+
+bool TextureReplacer::HasScaled(const Image& image, u64 hash) const {
+    const auto it = replacements.find(hash);
+    if (it == replacements.end()) {
+        return false;
+    }
+    const auto& replacement = it->second;
+    return (replacement.width != image.info.size.width ||
+            replacement.height != image.info.size.height) &&
+           replacement.guest_width == image.info.size.width &&
+           replacement.guest_height == image.info.size.height && !replacement.failed &&
+           CanScale(image);
+}
+
+bool TextureReplacer::TryReplaceScaled(Image& image, u64 hash) {
+    const auto it = replacements.find(hash);
+    if (it == replacements.end()) {
+        return false;
+    }
+    auto& replacement = it->second;
+    const auto format = image.info.pixel_format;
+    const u32 width = image.info.size.width;
+    const u32 height = image.info.size.height;
+    if (!Load(replacement)) {
+        return false;
+    }
+    const auto fail = [&](std::string_view why) {
+        if (!std::exchange(replacement.failed, true)) {
+            LOG_ERROR(Render_Vulkan, "Texture replacement {} ({}x{} DXGI {}) for {}x{} {}: {}",
+                      replacement.path.filename().string(), replacement.width,
+                      replacement.height, replacement.dxgi_format, width, height,
+                      vk::to_string(format), why);
+        }
+        return false;
+    };
+    const u32 dxgi_format = ToDxgi(format);
+    if ((dxgi_format | 1) != (replacement.dxgi_format | 1)) {
+        return fail("not the texture's format");
+    }
+    const auto shift_x = PowerOfTwoShift(replacement.width, width);
+    const auto shift_y = PowerOfTwoShift(replacement.height, height);
+    if (!shift_x || shift_x != shift_y) {
+        return fail("not the same power of two larger or smaller on both sides");
+    }
+    const s32 shift = *shift_x;
+    if (shift < MinScaleShift || shift > MaxScaleShift ||
+        std::max(replacement.width, replacement.height) > MaxScaledSize) {
+        return fail("scaled more than 1/8x to 4x a side, or over 16384");
+    }
+    const u32 full_chain = std::bit_width(std::max(replacement.width, replacement.height));
+    const u32 levels = std::min(replacement.num_mips, full_chain);
+
+    u64 bytes = 0;
+    std::vector<vk::BufferImageCopy> copies;
+    for (u32 mip = 0; mip < levels; ++mip) {
+        copies.push_back({
+            .bufferOffset = bytes,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource{
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .mipLevel = mip,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {std::max(replacement.width >> mip, 1u),
+                            std::max(replacement.height >> mip, 1u), 1},
+        });
+        bytes += MipBytes(format, replacement.width, replacement.height, mip);
+    }
+    const auto& data = *replacement.data;
+    if (replacement.data_offset + bytes > data.size()) {
+        return fail("too short for its mips");
+    }
+
+    auto& scaled = image.scaled;
+    if (scaled && scaled->hash == hash) {
+        // Made for this data before (the image's memory was written with the same again).
+        image.UseScaledBacking();
+        return true;
+    }
+    if (scaled) {
+        // Another picture before: its image and views go once the GPU is done with them.
+        image.UseGuestBacking();
+        auto old = std::shared_ptr<Image::ScaledBacking>(std::move(scaled));
+        scheduler.DeferOperation([old, views = image.slot_image_views] {
+            for (const auto view_id : old->backing.image_view_ids) {
+                views->Erase(view_id);
+            }
+        });
+    }
+
+    const auto& guest = image.backing_images.front().image;
+    auto image_ci = guest.image_ci;
+    image_ci.extent = vk::Extent3D{replacement.width, replacement.height, 1};
+    image_ci.mipLevels = levels;
+    scaled = std::make_unique<Image::ScaledBacking>();
+    scaled->hash = hash;
+    scaled->shift = shift;
+    scaled->levels = levels;
+    scaled->backing.num_samples = image.info.num_samples;
+    scaled->backing.image = UniqueImage{guest.device, guest.allocator};
+    scaled->backing.image.Create(image_ci);
+    Render::Vk::SetObjectName(instance.GetDevice(), scaled->backing.image.image,
+                              "Image {}x{} {} {:#x} (texture pack {}x{})", width, height,
+                              vk::to_string(format), image.info.guest_address,
+                              replacement.width, replacement.height);
+    image.UseScaledBacking();
+
+    const auto staging =
+        runtime.GetStagingPool().Request(bytes, MemoryType::HostUncached, vk::blockSize(format));
+    std::memcpy(staging.mapped, data.data() + replacement.data_offset, bytes);
+    staging.Flush();
+    for (auto& copy : copies) {
+        copy.bufferOffset += staging.offset;
+    }
+    runtime.UploadImage(&image, staging.buffer, copies);
+    // A pack's files are large: read again from disk if the image is made again, rather than
+    // held in memory all along.
+    replacement.data.reset();
+    if (!std::exchange(replacement.used, true)) {
+        LOG_INFO(Render_Vulkan,
+                 "Replaced texture {:016x} {}x{} with {} at {}x{} ({} levels, {}{}x)", hash, width,
+                 height, replacement.path.filename().string(), replacement.width,
+                 replacement.height, levels, shift < 0 ? "1/" : "", 1u << std::abs(shift));
+    }
+    return true;
+}
+
+namespace {
 std::atomic<bool> frame_dump_requested{false};
 
 bool Dumpable(const Image& image, u32 max_size = MaxDumpSize) {
@@ -482,6 +661,17 @@ void TextureReplacer::Dump(Image& image, u64 hash) {
 bool TextureReplacer::WriteDump(Image& image, u64 hash, const std::filesystem::path& folder,
                                 u64 max_pending) {
     const auto& info = image.info;
+    // The game-shaped image, which the sizes below describe, not a texture pack's picture.
+    struct GuestBackingScope {
+        Image& image;
+        bool scaled = image.IsScaled();
+        ~GuestBackingScope() {
+            if (scaled) {
+                image.UseScaledBacking();
+            }
+        }
+    } guest_scope{image};
+    image.UseGuestBacking();
     // Depth maps (frame traces: the shadow atlas) are saved as their depth, a float .dds.
     const bool depth = info.pixel_format == vk::Format::eD32Sfloat ||
                        info.pixel_format == vk::Format::eD32SfloatS8Uint;

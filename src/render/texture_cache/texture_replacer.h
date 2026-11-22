@@ -6,8 +6,12 @@
 // Dumping (INFAMOUS_DUMP_TEXTURES=1, settings.ini [Advanced] dump_textures = true) writes each
 // texture the game loads from memory once, to textures\dump\: a .dds in the texture's own format
 // with all its mips, to replace it from, and a .png of its first mip, to find it by.
-// Replacement loads textures\replace\<hash>*.dds, in the same format and size as the texture it
-// replaces, in place of the game's data.
+// Replacement loads textures\replace\<hash>*.dds, in the same format as the texture it replaces,
+// in place of the game's data. A file named as dumped (<hash>_<W>x<H>_<format>.dds, W x H the
+// game's size) may be larger or smaller than the game's texture by a power of two a side (1/8x
+// to 4x: a texture pack, tools\texture_pack.py). Those are block-compressed colour textures
+// only, sampled from an image of their own (Image::scaled) while the game's data stays in the
+// game-shaped one for every other use.
 
 #pragma once
 
@@ -47,6 +51,12 @@ public:
     /// Uploads the replacement for the hash into the image, if there is one that fits it.
     bool TryReplace(Image& image, u64 hash);
 
+    /// Whether the replacement for the hash is a larger or smaller picture the image can take.
+    [[nodiscard]] bool HasScaled(const Image& image, u64 hash) const;
+    /// Makes the image sample its replacement of another size, once the game's data went into
+    /// the image itself. False if it doesn't load or fit.
+    bool TryReplaceScaled(Image& image, u64 hash);
+
     /// Writes the image, just uploaded, to the dump folder unless done before.
     void Dump(Image& image, u64 hash);
 
@@ -66,6 +76,11 @@ private:
         std::filesystem::path path;
         u32 width{};
         u32 height{};
+        /// The size of the game's texture it replaces: from the file's name when it gives one,
+        /// else the file's own.
+        u32 guest_width{};
+        u32 guest_height{};
+        u32 header_dxgi{};
         std::shared_ptr<const std::vector<u8>> data; ///< Loaded on first use.
         u32 data_offset{};
         u32 num_mips{};
@@ -93,7 +108,7 @@ private:
     /// Bytes of dumps waiting for the GPU or to be written out.
     std::shared_ptr<std::atomic<u64>> pending_bytes = std::make_shared<std::atomic<u64>>(0);
     std::unordered_map<u64, Replacement> replacements;
-    /// What the replacements fit, so other textures aren't hashed: width << 40 | height << 16 |
+    /// What the replacements fit (the game's size), so other textures aren't hashed: width << 40 | height << 16 |
     /// DXGI format with the sRGB bit cleared. Hashing copies the whole texture out of guest
     /// memory, which was most of the time of load hitches when every 256x256 texture was hashed.
     std::unordered_set<u64> replacement_shapes;

@@ -5,6 +5,7 @@
 #include "common/debug.h"
 #include "common/perf_profiler.h"
 #include "core/debug_state.h"
+#include "core/game_waits.h"
 #include "core/emulator_settings.h"
 #include <mutex>
 #include <unordered_map>
@@ -2122,6 +2123,9 @@ void Rasterizer::RunPipePacket(void* context, const u8* data, u32 size) {
         }
     };
 
+            auto& total = Core::GameWaits::Detail::g_stage_b_ticks[slot];
+            total.store(total.load(std::memory_order_relaxed) + (now - mark),
+                        std::memory_order_relaxed);
     PipePacket packet;
     std::memcpy(&packet, data, sizeof(packet));
     const auto kind = static_cast<PipeKind>(packet.kind);

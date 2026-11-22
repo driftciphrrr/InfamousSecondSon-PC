@@ -30,10 +30,16 @@ void WakeSleepers();
 /// when the draw recording thread made it, by address, for the waits to tell which part of
 /// their time went where.
 namespace Detail {
+/// The draw recording thread's time by what it made (TSC ticks, the slots of
+/// Rasterizer::b_ticks: decode, repeat draws, full draws, runs, indirect draws, dispatches,
+/// tasks), only ever growing; written by that thread alone.
+inline std::array<std::atomic<u64>, 7> g_stage_b_ticks{};
 struct LabelTrace {
     std::atomic<VAddr> addr{};
     std::atomic<s64> decoded{};
     std::atomic<s64> written{};
+    std::array<std::atomic<u64>, 7> ticks_decoded{};
+    std::array<std::atomic<u64>, 7> ticks_written{};
 };
 inline std::array<LabelTrace, 64> g_label_traces{};
 s64 TraceNow();
@@ -44,11 +50,19 @@ inline LabelTrace& TraceSlot(VAddr addr) {
 inline void TraceDecoded(VAddr addr) {
     auto& slot = Detail::TraceSlot(addr);
     slot.addr.store(addr, std::memory_order_relaxed);
+    for (size_t i = 0; i < Detail::g_stage_b_ticks.size(); ++i) {
+        slot.ticks_decoded[i].store(Detail::g_stage_b_ticks[i].load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+    }
     slot.decoded.store(Detail::TraceNow(), std::memory_order_release);
 }
 inline void TraceWritten(VAddr addr) {
     auto& slot = Detail::TraceSlot(addr);
     if (slot.addr.load(std::memory_order_relaxed) == addr) {
+        for (size_t i = 0; i < Detail::g_stage_b_ticks.size(); ++i) {
+            slot.ticks_written[i].store(Detail::g_stage_b_ticks[i].load(std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+        }
         slot.written.store(Detail::TraceNow(), std::memory_order_release);
     }
 }

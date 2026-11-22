@@ -7,6 +7,8 @@
 #include <cstring>
 #include <immintrin.h>
 #include <string>
+#include <thread>
+#include <intrin.h>
 #include <fmt/format.h>
 #include "common/logging/log.h"
 #include "common/thread.h"
@@ -66,6 +68,8 @@ struct GapStats {
     std::atomic<u64> decode_ns{};
     std::atomic<u64> pipe_ns{};
     std::atomic<u64> notice_ns{};
+    /// The draw recording thread's ticks between the decode and the write, by kind.
+    std::array<std::atomic<u64>, 7> pipe_ticks{};
 };
 GapStats g_gaps;
 std::atomic<s64> g_last_report_ns{};
@@ -111,6 +115,25 @@ void Report(s64 now) {
                  traced, decode, pipe, notice,
                  g_gaps.decoded_only.exchange(0, std::memory_order_relaxed),
                  g_gaps.untraced.exchange(0, std::memory_order_relaxed));
+        // TSC ticks to ms, from the steady clock over this report's span.
+        static const double ticks_per_ms = [] {
+            const u64 t0 = __rdtsc();
+            const s64 n0 = NowNs();
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+            return static_cast<double>(__rdtsc() - t0) / (static_cast<double>(NowNs() - n0) / 1e6);
+        }();
+        static constexpr const char* Kinds[] = {"decode", "repeat draws", "full draws", "runs",
+                                                "indirect draws", "dispatches", "tasks"};
+        std::string kinds;
+        for (size_t i = 0; i < g_gaps.pipe_ticks.size(); ++i) {
+            const u64 t = g_gaps.pipe_ticks[i].exchange(0, std::memory_order_relaxed);
+            kinds += fmt::format("{}{} {:.3f}", i ? ", " : "", Kinds[i],
+                                 traced ? static_cast<double>(t) / ticks_per_ms /
+                                              static_cast<double>(traced)
+                                        : 0.0);
+        }
+        LOG_INFO(Core, "Game waits: the draw recording thread's ms per wait between the label "
+                       "write's decode and its making: {}", kinds);
     }
     const std::string frame = line(g_stats[1]);
     LOG_INFO(Core,
@@ -208,6 +231,11 @@ bool PS4_SYSV_ABI LabelWait(u64 return_address, u64 rbx, u64 r12, u64 r14) {
                                        std::memory_order_relaxed);
             g_gaps.pipe_ns.fetch_add(static_cast<u64>(std::max<s64>(written - from, 0)),
                                      std::memory_order_relaxed);
+            for (size_t i = 0; i < slot.ticks_written.size(); ++i) {
+                const u64 a = slot.ticks_decoded[i].load(std::memory_order_relaxed);
+                const u64 b = slot.ticks_written[i].load(std::memory_order_relaxed);
+                g_gaps.pipe_ticks[i].fetch_add(b > a ? b - a : 0, std::memory_order_relaxed);
+            }
             g_gaps.notice_ns.fetch_add(static_cast<u64>(std::max<s64>(end - std::max(written, start), 0)),
                                        std::memory_order_relaxed);
         }

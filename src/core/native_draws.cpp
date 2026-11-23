@@ -121,6 +121,28 @@ struct ExpectedDraw {
 };
 thread_local ExpectedDraw t_expected{};
 
+/// Step 4b: the binder's commit (0x14ad0), as Gnmx's lightweight constant update engine does
+/// it per stage: the staging table (binder +0x90 + stage * 0x1800, map[0] dwords) is copied to
+/// new memory, whose address goes to the user SGPR pair map[+7], and base + u16 dword offset
+/// to the pairs in map[+8], +9, +0xa, +0xb (offsets at +0x16, +0x1a, +0x1c, +0x1e). 0xff: none.
+/// Checked against what the call wrote, for VS and PS.
+constexpr u64 BinderInCb = 0x120;       ///< the binder (dc +0x128) from the command buffer (dc +0x8)
+constexpr u64 BinderMaps = 0xc180;      ///< + stage * 8: the bound shader's offset table
+constexpr u64 BinderStaging = 0x90;     ///< + stage * 0x1800: the staging table
+struct StageCheck {
+    const char* name;
+    u32 stage;
+    u32 user_data; ///< SPI_SHADER_USER_DATA_*_0, SH offset
+};
+constexpr StageCheck Stages[] = {{"VS", 2, 0x4c}, {"PS", 1, 0x0c}};
+constexpr u32 PointerFields[][2] = {{0x8, 0x16}, {0x9, 0x1a}, {0xa, 0x1c}, {0xb, 0x1e}};
+/// Per stage: table pointer written / not; table content equal / different to the staging;
+/// derived pointers equal / different / not written.
+struct StageStats {
+    u64 table_written{}, table_absent{}, content_equal{}, content_differ{};
+    u64 pointer_equal{}, pointer_differ{}, pointer_absent{};
+};
+
 /// Per field: written by the call and equal, written and different, not written by the call
 /// (set before it, by an earlier draw of the group).
 struct FieldStats {
@@ -156,6 +178,7 @@ struct Stats {
     u64 replayed{};         ///< markers the GPU command thread ran
     u64 marker_missing{};   ///< a marker without its capture
     std::array<FieldStats, NumFields> fields{};
+    std::array<StageStats, 2> stages{};
     /// Step 2 rejections by the packet's opcode (0x100: a hinted context register, 0x101: a body
     /// reading as a NOP payload, 0x102: not type 3, 0x103: runs past the write pointer, 0x104: no draw).
     std::array<u64, 0x105> rejected_by{};
@@ -387,8 +410,74 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
         verdict[f + IndexAddress] = index_address == expected.index_address ? 1 : 2;
         verdict[f + IndexCount] = draw->draw[4] == expected.index_count ? 1 : 2;
     }
+    // Step 4b: the user data the commit wrote against the binder's model.
+    std::array<StageStats, 2> stage_stats{};
+    const VAddr binder = cb + BinderInCb;
+    for (size_t si = 0; si < std::size(Stages); ++si) {
+        const auto& stage = Stages[si];
+        auto& st = stage_stats[si];
+        const auto* map = *reinterpret_cast<const u8* const*>(binder + BinderMaps + stage.stage * 8);
+        if (map == nullptr || map[7] == 0xff) {
+            continue;
+        }
+        const auto sgpr_pair = [&](u32 sgpr) -> std::optional<VAddr> {
+            std::optional<u32> lo, hi;
+            for (const auto& write : draw->writes) {
+                if (write.kind != NativeDraw::Kind::Sh) {
+                    continue;
+                }
+                const u32 reg = stage.user_data + sgpr;
+                for (u32 r : {reg, reg + 1}) {
+                    if (r >= write.offset && r < write.offset + write.count) {
+                        (r == reg ? lo : hi) = draw->values[write.first + (r - write.offset)];
+                    }
+                }
+            }
+            if (!lo || !hi) {
+                return std::nullopt;
+            }
+            return VAddr{*lo} | (VAddr{*hi} << 32);
+        };
+        const auto table = sgpr_pair(map[7]);
+        if (!table) {
+            ++st.table_absent;
+            continue;
+        }
+        ++st.table_written;
+        const u16 size = *reinterpret_cast<const u16*>(map);
+        const auto* staging =
+            reinterpret_cast<const u32*>(binder + BinderStaging + stage.stage * 0x1800);
+        (std::memcmp(reinterpret_cast<const void*>(*table), staging, size * 4u) == 0
+             ? st.content_equal
+             : st.content_differ)++;
+        for (const auto& [field, offset_at] : PointerFields) {
+            if (map[field] == 0xff) {
+                continue;
+            }
+            const auto pointer = sgpr_pair(map[field]);
+            const u16 offset = *reinterpret_cast<const u16*>(map + offset_at);
+            if (!pointer) {
+                ++st.pointer_absent;
+            } else if (*pointer == *table + offset * 4u) {
+                ++st.pointer_equal;
+            } else {
+                ++st.pointer_differ;
+            }
+        }
+    }
     {
         std::scoped_lock lock{g_mutex};
+        for (size_t si = 0; si < std::size(Stages); ++si) {
+            auto& to = g_stats.stages[si];
+            const auto& from = stage_stats[si];
+            to.table_written += from.table_written;
+            to.table_absent += from.table_absent;
+            to.content_equal += from.content_equal;
+            to.content_differ += from.content_differ;
+            to.pointer_equal += from.pointer_equal;
+            to.pointer_differ += from.pointer_differ;
+            to.pointer_absent += from.pointer_absent;
+        }
         if (expected.valid) {
             for (size_t i = 0; i < NumFields; ++i) {
                 auto& field = g_stats.fields[i];
@@ -494,6 +583,15 @@ void Report() {
         LOG_INFO(Core, "Native draws: from the engine's data against the call's packets "
                        "(equal/different/not written by the call): {}",
                  fields);
+        for (size_t si = 0; si < std::size(Stages); ++si) {
+            const auto& st = stats.stages[si];
+            LOG_INFO(Core,
+                     "Native draws: {} user data against the binder's model: table pointer "
+                     "written {} / not {}, table equal to the staging {} / different {}, "
+                     "pointers into it equal {} / different {} / not written {}",
+                     Stages[si].name, st.table_written, st.table_absent, st.content_equal,
+                     st.content_differ, st.pointer_equal, st.pointer_differ, st.pointer_absent);
+        }
     }
 }
 

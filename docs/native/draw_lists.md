@@ -294,7 +294,27 @@ group's first draw, when the binder's commit finds it dirty. A field that is alw
 when written can be built from engine data; one that differs shows a wrong assumption (word
 order, or the emulator's shader patching).
 
-**4b**, after: the user data. The direct SGPR values and flat tables come from the binder's
+## Native draws, step 4b: the user data model, checked (11-23, built)
+
+The commit 0x14ad0 is Gnmx's lightweight constant update engine for every stage (stages 4, 3,
+6, … in turn, then the shaders, the fetch shader and the vertex table). Per stage, from its
+offset table `map` (binder +0xc180 + stage × 8):
+
+- the staging table (binder +0x90 + stage × 0x1800, `map[0]` dwords) is copied to new memory
+  (0x123d0, then memcpy);
+- its address goes to the user SGPR pair `map[+7]` (0x626400(cb, stage, sgpr, address));
+- base + u16 dword offset goes to the pairs `map[+8]`, `+9`, `+0xa`, `+0xb`, with the offsets
+  at `+0x16`, `+0x1a`, `+0x1c`, `+0x1e`. 0xff means none;
+- `map[+0xd]` / `+0xe` get binder +0xc0f0 / +0xc110 (stage 4; +0xc0ec / +0xc10c for stage 3)
+  as user data directly (0x626520).
+
+With `INFAMOUS_NATIVE_DRAWS=2`, each taken draw checks this model for VS (stage 2, user data
+from SH 0x4c) and PS (stage 1, 0x0c): the table pointer written, the table's memory equal to
+the binder's staging, and the pointers into it equal to base + offset. Logged every 10 s.
+
+**4c**, after: produce the user data. That means copying the staging into guest memory the GPU
+can read (the game takes it from its command buffer) and writing the pointers from the model,
+for the stages this check confirms. Then 0x43d480 can return without calling Gnm. The direct SGPR values and flat tables come from the binder's
 offset tables and the bound resources (material block, mesh part V#s, the constant blocks).
 The constant blocks need guest memory the GPU can read, as the game takes them from its
 command buffer. Then 0x43d480 can return without calling Gnm at all.

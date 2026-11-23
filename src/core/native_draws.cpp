@@ -797,6 +797,10 @@ void CountMade() {
     g_made.fetch_add(1, std::memory_order_relaxed);
 }
 
+bool InRing(VAddr address) {
+    return g_ring != 0 && address >= g_ring && address < g_ring + RingSlots * SlotSize;
+}
+
 bool Checking() {
     return g_check;
 }

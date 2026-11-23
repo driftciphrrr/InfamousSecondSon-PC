@@ -366,6 +366,15 @@ GPU command thread walks from there, applies the tagged packets and draws
 anything. In mode 3 the window's packets are tagged the same way, and the marker names the
 window. Not yet rerun.
 
+**Fourth `=2` run (11-23): crashed early** in the first window with native draws: the decoder
+read a type 1 header (`Wrong PM4 type 1`), so the stream was read out of step somewhere. Not
+explained yet. Command buffers aren't copied at submit (shouldCopyGPUBuffers is off), and the
+trailing NOP is 4 dwords as assumed. Added for the next run:
+- a marker's packets must start before it and within 48 KB (outside the step 4c ring), or the
+  draw is skipped and logged;
+- a type 0 or 1 header with native draws on logs its address, offset and the 16 dwords before
+  it.
+
 Step 4c (`=3`) is still unrun. Its window is reused after 4 frames, so a command buffer run
 again after that would read other packets: mode 3 isn't safe for command buffers the game
 keeps and runs again. Check `=2` first (it covers steps 2, 3, 4a

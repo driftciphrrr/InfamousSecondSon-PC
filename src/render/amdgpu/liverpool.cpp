@@ -1075,9 +1075,16 @@ void Liverpool::ApplyIndexBufferSize(u32 num_indices) {
     pipe_dirty.MarkDrawField(regs, regs.num_indices);
 }
 
-void Liverpool::MakeNativeDraw(const u32* packets, uintptr_t base_addr) {
+void Liverpool::MakeNativeDraw(const u32* packets, const u32* marker, uintptr_t base_addr) {
     namespace ND = Core::NativeDraws;
     using Kind = ND::NativeDraw::Kind;
+    // The call's packets come just before its marker, in the same buffer.
+    if (!ND::InRing(reinterpret_cast<VAddr>(packets)) &&
+        (packets >= marker || marker - packets > 0x3000)) {
+        LOG_ERROR(Render, "Native draw: marker at {} names packets at {}, skipped",
+                  fmt::ptr(marker), fmt::ptr(packets));
+        return;
+    }
     // The call's packets as written, the ones taken hidden as tagged NOPs, up to its draw.
     for (u32 walked = 0; walked < 0x3000;) {
         const u32 header = packets[0];
@@ -1190,6 +1197,18 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         // header was a cache miss. A prefetch past the end of the buffer can't fault.
         __builtin_prefetch(reinterpret_cast<const char*>(header) + 256);
         const u32 type = header->type;
+        if ((type == 0 || type == 1) && Core::NativeDraws::Active()) [[unlikely]] {
+            // Native draws rewrite packets in place: what was there, for the log.
+            const auto* at = reinterpret_cast<const u32*>(header);
+            const u64 offset = reinterpret_cast<uintptr_t>(at) - base_addr;
+            std::string before;
+            for (u64 i = std::min<u64>(offset / 4, 16); i > 0; --i) {
+                before += fmt::format(" {:08x}", at[-static_cast<s64>(i)]);
+            }
+            LOG_CRITICAL(Render, "PM4 type {} at {} (+{:#x} in a buffer of {:#x}); the 16 dwords "
+                                 "before:{}; this one {:08x}",
+                         type, fmt::ptr(at), offset, dcb.size() * 4 + offset, before, at[0]);
+        }
 
         switch (type) {
         default:
@@ -1231,7 +1250,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     Core::NativeDraws::Active()) [[unlikely]] {
                     MakeNativeDraw(reinterpret_cast<const u32*>(
                                        u64{nop->data_block[1]} | (u64{nop->data_block[2]} << 32)),
-                                   base_addr);
+                                   reinterpret_cast<const u32*>(header), base_addr);
                     break;
                 }
                 // Packets the native draw path left in its ring: run as an indirect buffer,

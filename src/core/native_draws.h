@@ -82,6 +82,9 @@ constexpr u32 HiddenDraw = 8;
 /// GPU command thread: a native draw was made (counted for the log).
 void CountMade();
 
+/// Whether an address is in step 4c's ring.
+bool InRing(VAddr address);
+
 /// Whether the per-draw checks run (steps 1, 4a, 4b: INFAMOUS_NATIVE_DRAWS_CHECK=1, or =1).
 bool Checking();
 

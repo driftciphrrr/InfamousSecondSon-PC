@@ -258,8 +258,15 @@ constants stay in place, as the V#s point at them. At the marker, the GPU comman
 the capture's packets as a nested indirect buffer (CE/DE counters kept). With
 `INFAMOUS_AB=native_draws` step 2 is off in every other window.
 
-The first run took none: every draw also carried the commit's DMA_DATA prefetch, which the
-check didn't accept until now.
+Fixes from the first runs, each of which took no draws:
+- every draw carries the commit's DMA_DATA shader prefetch, now taken;
+- the call's first packet is embedded data (a NOP), so the marker can't be a NOP laid over
+  the whole range. Each packet taken is now hidden as a NOP of its own length, and the
+  draw's packet is the marker, keyed by its address;
+- HLE sceGnmDrawIndex writes DRAW_INDEX_2 and a 4-dword trailing NOP, so the check stops at
+  the draw and leaves what follows in the stream.
+
+Not yet seen working in game.
 
 The capture still holds the game's own packets for the user data; replacing them with data
 built from the binder's tables is the step after.

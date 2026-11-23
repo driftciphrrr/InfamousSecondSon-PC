@@ -18,9 +18,9 @@
 ///
 /// Step 2, the draw from its capture. At 0x43d480's end (after its draw call, 0x43d562) the
 /// packets it wrote are checked: contiguous, only register sets, index setup, embedded data
-/// (NOPs), the commit's shader prefetches (DMA_DATA) and a last DRAW_INDEX_2. Then the non-NOP packets move into the capture, and the
-/// range becomes one NOP marker (MarkerMagic in its first data dword). The embedded constants
-/// stay where they are, as the V#s point at them. The GPU command thread, at the marker, runs
+/// (NOPs), the commit's shader prefetches (DMA_DATA) and a last DRAW_INDEX_2. Then the non-NOP packets move into the capture and each
+/// becomes a NOP of its own length; the draw's NOP is the marker (MarkerMagic in its first
+/// data dword). The embedded constants stay where they are, as the V#s point at them. The GPU command thread, at the marker, runs
 /// the capture's packets as an indirect buffer: the same handlers, in stream order.
 ///
 /// INFAMOUS_NATIVE_DRAWS=1 turns step 1 on, =2 steps 1 and 2. With =2 and

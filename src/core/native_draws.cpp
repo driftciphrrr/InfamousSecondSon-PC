@@ -92,8 +92,8 @@ struct Stats {
     u64 rejected_packet{};  ///< a packet step 2 doesn't take, or no draw last
     u64 replayed{};         ///< markers the GPU command thread ran
     u64 marker_missing{};   ///< a marker without its capture
-    /// Step 2 rejections by the packet's opcode (0x100: a hinted context register, 0x101: NOP
-    /// first, 0x102: not type 3, 0x103: runs past the end or after the draw, 0x104: no draw).
+    /// Step 2 rejections by the packet's opcode (0x100: a hinted context register, 0x101: a body
+    /// reading as a NOP payload, 0x102: not type 3, 0x103: runs past the write pointer, 0x104: no draw).
     std::array<u64, 0x105> rejected_by{};
 };
 Stats g_stats;
@@ -177,6 +177,8 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
     bool ok = true;
     bool drew = false;
     u32 why = 0x104;
+    u64 draw_at = 0;
+    std::vector<u64> hidden; ///< the packets taken, by dword offset
     while (at < words) {
         const u32 header = dwords[at];
         if ((header >> 30) != 3) {
@@ -186,13 +188,14 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
         }
         const u32 length = ((header >> 16) & 0x3fff) + 2;
         const u32 opcode = (header >> 8) & 0xff;
-        if (at + length > words || drew) {
+        if (at + length > words) {
             ok = false;
             why = 0x103;
             break;
         }
-        if (at == 0 && opcode == OpNop) {
-            ok = false; // its first data dword would be overwritten by the magic
+        // A packet hidden as a NOP must not read as one of the decoder's NOP payloads.
+        if (opcode != OpNop && (dwords[at + 1] >> 16) == 0x6875) {
+            ok = false;
             why = 0x101;
             break;
         }
@@ -216,6 +219,7 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
             break;
         case OpDrawIndex2:
             drew = true;
+            draw_at = at;
             break;
         default:
             ok = false;
@@ -226,24 +230,34 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
         }
         if (opcode != OpNop) {
             replay->packets.insert(replay->packets.end(), dwords + at, dwords + at + length);
+            hidden.push_back(at);
         }
         at += length;
+        // What the call writes after its draw stays in the stream, after the marker.
+        if (drew) {
+            break;
+        }
     }
-    if (!ok || !drew || at != words) {
+    if (!ok || !drew) {
         std::scoped_lock lock{g_mutex};
         ++g_stats.rejected_packet;
         ++g_stats.rejected_by[why];
         return;
     }
+    const VAddr marker = begin + draw_at * 4;
     {
         std::scoped_lock lock{g_mutex};
         ++g_stats.converted;
-        g_replays[begin] = std::move(replay);
+        g_replays[marker] = std::move(replay);
     }
-    // One NOP over the whole range, its first data dword the marker. Written after the capture
-    // is in, header last: nothing reads the range before the game submits it.
-    dwords[1] = MarkerMagic;
-    dwords[0] = (3u << 30) | ((static_cast<u32>(words) - 2) << 16) | (OpNop << 8);
+    // Each packet taken becomes a NOP of its own length, so the embedded data between them is
+    // never touched. The draw becomes the marker: its first data dword (max_size, kept in the
+    // capture) the magic. Nothing reads the range before the game submits it.
+    for (const u64 at_packet : hidden) {
+        const u32 header = dwords[at_packet];
+        dwords[at_packet] = (header & 0xffff0000u) | (OpNop << 8);
+    }
+    dwords[draw_at + 1] = MarkerMagic;
 }
 
 class ExitCave : public Xbyak::CodeGenerator {

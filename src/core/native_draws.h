@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <vector>
 #include "common/types.h"
 
@@ -69,8 +70,11 @@ struct NativeDraw {
     std::array<u32, 6> draw{}; ///< the DRAW_INDEX_2 packet
 };
 
-/// GPU command thread, at a marker NOP: the draw to make in its place (null if none). Valid
-/// until a later call retires it, long after it was made.
-const NativeDraw* TakeNativeDraw(VAddr marker);
+/// GPU command thread, at a marker NOP: the draw it carries (data dwords 1-2), now the
+/// caller's.
+std::unique_ptr<NativeDraw> TakeNativeDraw(u32 address_lo, u32 address_hi);
+
+/// Whether the per-draw checks run (steps 1, 4a, 4b: INFAMOUS_NATIVE_DRAWS_CHECK=1, or =1).
+bool Checking();
 
 } // namespace Core::NativeDraws

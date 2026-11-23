@@ -339,7 +339,22 @@ waiting, which was then erased. Its marker found nothing, and with its packets h
 state (a PS change, the interpolant count) was lost, so later draws ran with stale state.
 Eviction now checks a sequence number, as the step 1 captures do. Not yet rerun.
 
-None of steps 2-4c has been seen working in game. Check `=2` first (it covers steps 2, 3, 4a
+**Second `=2` run (11-23): works, but slow.** No crash. In 10 s, 1.74M draws became markers
+and every marker found its draw. Every field 4a builds from engine data equalled what the call
+wrote whenever the call wrote it (2 of 1.7M differed). The VS/PS offset tables have no flat
+table (byte +7 = 0xff), so 4b had nothing to check for them. But fps fell to 35-46 in the
+windows with native draws, against 79 without. Each draw took the shared lock several times,
+on every game render thread and on the GPU command thread, and ran the step 1, 4a and 4b
+checks. Now:
+- the checks run only with `INFAMOUS_NATIVE_DRAWS_CHECK=1`;
+- the marker carries the native draw's address (draw packet dwords 2-3; ring marker dwords
+  2-3), so no shared table or lock is needed: the GPU command thread takes the draw from the
+  marker and frees it;
+- counters are atomics.
+
+Not yet rerun.
+
+Steps 4c (`=3`) is still unrun. Check `=2` first (it covers steps 2, 3, 4a
 and 4b), and `=3` only once that is clean. The ring takes 96 MB of the game's direct memory
 (logged with the total), so watch for the game's own allocations failing.
 

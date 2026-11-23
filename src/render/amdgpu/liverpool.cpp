@@ -1122,7 +1122,7 @@ void Liverpool::ApplyDrawIndex2(const PM4CmdDrawIndex2& draw, uintptr_t base_add
     if (DebugState.DumpingCurrentReg()) {
         DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
     }
-    if (Core::NativeDraws::Active()) [[unlikely]] {
+    if (Core::NativeDraws::Checking()) [[unlikely]] {
         Core::NativeDraws::OnDecodedDraw(
             reinterpret_cast<VAddr>(header), regs.index_base_address.Address(),
             regs.num_indices, regs.num_instances.NumInstances(),
@@ -1206,8 +1206,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // the handlers the packets would have gone to.
                 if (nop->data_block[0] == Core::NativeDraws::MarkerMagic &&
                     Core::NativeDraws::Active()) [[unlikely]] {
-                    if (const auto* draw =
-                            Core::NativeDraws::TakeNativeDraw(reinterpret_cast<VAddr>(header))) {
+                    if (const auto draw = Core::NativeDraws::TakeNativeDraw(nop->data_block[1],
+                                                                          nop->data_block[2])) {
                         MakeNativeDraw(*draw, base_addr);
                     }
                     break;

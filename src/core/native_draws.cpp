@@ -60,6 +60,10 @@ std::atomic<bool> g_active{};
 bool g_replace{};
 /// Step 4c (mode 3): the call writes into a ring of guest memory, not the game's command buffer.
 bool g_redirect{};
+/// INFAMOUS_NATIVE_DRAWS_CHECK=1: steps 1, 4a and 4b's checks (a lock and work per draw).
+bool g_check{};
+/// The draw path's counters, without a lock.
+std::atomic<u64> g_left{}, g_rejected_span{}, g_rejected_packet{}, g_converted{}, g_made{};
 
 /// Step 4c: guest memory the GPU reads, one slot a game render thread. A call's packets,
 /// embedded constants and binder tables land in a 64 KB window of its thread's slot; the
@@ -237,18 +241,6 @@ struct FieldStats {
 };
 
 /// Native draws by marker address, then retired once made.
-struct PendingDraw {
-    std::unique_ptr<NativeDraw> draw;
-    u64 seq{};
-};
-std::map<VAddr, PendingDraw> g_draws;
-/// Their order, oldest first, so markers never reached (a dropped command buffer) don't pile
-/// up. An entry only goes if the draw at its address is still the one it names: command buffer
-/// memory comes round every few frames, and a newer draw at the same address must stay, as its
-/// packets are hidden and the marker is all that's left of it.
-std::deque<std::pair<VAddr, u64>> g_draw_order;
-u64 g_draw_seq{};
-std::deque<std::unique_ptr<NativeDraw>> g_retired;
 /// The shader prefetch's destination, skipped by the decoder (liverpool.cpp SkippedDmaData).
 constexpr u32 SkippedDmaDestination = 0x3022c;
 std::mutex g_mutex;
@@ -322,7 +314,7 @@ void PS4_SYSV_ABI OnInstancedDraw(u64 object, u64 dc, u64 /*instance_data*/, u64
         }
     }
     t_expected = {};
-    if (g_replace && program != 0) {
+    if (g_check && g_replace && program != 0) {
         const VAddr vs = *reinterpret_cast<const VAddr*>(program + ProgramVs);
         const VAddr ps = *reinterpret_cast<const VAddr*>(program + ProgramPs);
         if (vs != 0 && ps != 0) {
@@ -337,6 +329,9 @@ void PS4_SYSV_ABI OnInstancedDraw(u64 object, u64 dc, u64 /*instance_data*/, u64
             t_expected.index_address = capture.index_address;
             t_expected.index_count = capture.index_count;
         }
+    }
+    if (!g_check) {
+        return;
     }
     std::scoped_lock lock{g_mutex};
     ++g_stats.captured;
@@ -368,12 +363,13 @@ bool HintedContextReg(u32 offset, u32 count) {
 /// wrote, [t_begin, the write pointer), become a marker and a capture.
 /// Step 4c: puts the game's command buffer back and writes, at its write pointer, the native
 /// draw's marker (`native`) or a raw marker naming the window's packets [window, used_end).
-void EndRedirect(const Redirect& redirect, VAddr used_end, bool native) {
+void EndRedirect(const Redirect& redirect, VAddr used_end, bool native, VAddr native_draw) {
     auto* const out = reinterpret_cast<u32*>(redirect.cur);
+    const VAddr address = native ? native_draw : redirect.window;
     out[0] = (3u << 30) | ((MarkerWords - 2) << 16) | (OpNop << 8);
     out[1] = native ? MarkerMagic : MarkerMagicRaw;
-    out[2] = static_cast<u32>(redirect.window);
-    out[3] = static_cast<u32>(redirect.window >> 32);
+    out[2] = static_cast<u32>(address);
+    out[3] = static_cast<u32>(address >> 32);
     out[4] = native ? 0 : static_cast<u32>((used_end - redirect.window) / 4);
     *reinterpret_cast<VAddr*>(redirect.cb + CbWritePointer) = redirect.cur + MarkerWords * 4;
     *reinterpret_cast<VAddr*>(redirect.cb + CbEndPointer) = redirect.end;
@@ -389,6 +385,7 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
     // Mode 3: the command buffer is the game's again whatever happens below; until a native
     // draw is stored, the window's packets are what the stream runs (a raw marker).
     bool native = false;
+    VAddr native_draw = 0;
     VAddr used_end = 0;
     if (redirect.active) {
         used_end = *reinterpret_cast<const VAddr*>(redirect.cb + CbWritePointer);
@@ -413,12 +410,13 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
         const Redirect& redirect;
         const VAddr& end;
         const bool& native;
+        const VAddr& native_draw;
         ~Finish() {
             if (redirect.active) {
-                EndRedirect(redirect, end, native && !redirect.raw_only);
+                EndRedirect(redirect, end, native && !redirect.raw_only, native_draw);
             }
         }
-    } finish{redirect, used_end, native};
+    } finish{redirect, used_end, native, native_draw};
     if (!g_replace || begin == 0 || cb == 0) {
         return;
     }
@@ -427,15 +425,13 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
         return;
     }
     if (!redirect.active && !AB_TEST_ON("native_draws")) {
-        std::scoped_lock lock{g_mutex};
-        ++g_stats.left;
+        g_left.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     const u64 words = (end - begin) / 4;
     // A new chunk (the write pointer jumped), or more than one NOP can hold.
     if (end <= begin || (end - begin) % 4 != 0 || words < 4 || words > 0x3000) {
-        std::scoped_lock lock{g_mutex};
-        ++g_stats.rejected_span;
+        g_rejected_span.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     auto* const dwords = reinterpret_cast<u32*>(begin);
@@ -548,13 +544,12 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
         }
     }
     if (!ok || !drew) {
+        g_rejected_packet.fetch_add(1, std::memory_order_relaxed);
         std::scoped_lock lock{g_mutex};
-        ++g_stats.rejected_packet;
         ++g_stats.rejected_by[why];
         return;
     }
     // Mode 3: the marker is in the game's command buffer, where the call's packets would be.
-    const VAddr marker = redirect.active ? redirect.cur : begin + draw_at * 4;
     // Step 4a: what the engine's data says against what the call wrote, field by field.
     std::array<int, NumFields> verdict{}; // 0 absent, 1 equal, 2 differ
     const ExpectedDraw expected = std::exchange(t_expected, {});
@@ -590,7 +585,7 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
     // Step 4b: the user data the commit wrote against the binder's model.
     std::array<StageStats, 2> stage_stats{};
     const VAddr binder = cb + BinderInCb;
-    for (size_t si = 0; si < std::size(Stages); ++si) {
+    for (size_t si = 0; g_check && si < std::size(Stages); ++si) {
         const auto& stage = Stages[si];
         auto& st = stage_stats[si];
         const auto* map = *reinterpret_cast<const u8* const*>(binder + BinderMaps + stage.stage * 8);
@@ -642,7 +637,7 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
             }
         }
     }
-    {
+    if (g_check) {
         std::scoped_lock lock{g_mutex};
         for (size_t si = 0; si < std::size(Stages); ++si) {
             auto& to = g_stats.stages[si];
@@ -661,19 +656,10 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
                 (verdict[i] == 0 ? field.absent : verdict[i] == 1 ? field.equal : field.differ)++;
             }
         }
-        ++g_stats.converted;
-        const u64 seq = ++g_draw_seq;
-        g_draws[marker] = {std::move(draw), seq};
-        g_draw_order.emplace_back(marker, seq);
-        while (g_draw_order.size() > 65536) {
-            const auto [old_marker, old_seq] = g_draw_order.front();
-            g_draw_order.pop_front();
-            if (const auto it = g_draws.find(old_marker);
-                it != g_draws.end() && it->second.seq == old_seq) {
-                g_draws.erase(it);
-            }
-        }
     }
+    g_converted.fetch_add(1, std::memory_order_relaxed);
+    // The marker carries the draw: the GPU command thread takes it from there and frees it.
+    native_draw = reinterpret_cast<VAddr>(draw.release());
     if (redirect.active) {
         native = true; // the marker, written as the command buffer is put back
         return;
@@ -686,6 +672,8 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
         dwords[at_packet] = (header & 0xffff0000u) | (OpNop << 8);
     }
     dwords[draw_at + 1] = MarkerMagic;
+    dwords[draw_at + 2] = static_cast<u32>(native_draw);
+    dwords[draw_at + 3] = static_cast<u32>(native_draw >> 32);
 }
 
 class ExitCave : public Xbyak::CodeGenerator {
@@ -750,8 +738,8 @@ void Report() {
         LOG_INFO(Core,
                  "Native draws (10 s): {} made into markers, {} left as written (A/B), {} not "
                  "contiguous, {} with packets not taken; {} native draws made, {} markers without one",
-                 stats.converted, stats.left, stats.rejected_span, stats.rejected_packet,
-                 stats.replayed, stats.marker_missing);
+                 g_converted.exchange(0), g_left.exchange(0), g_rejected_span.exchange(0),
+                 g_rejected_packet.exchange(0), g_made.exchange(0), u64{0});
         std::string why;
         for (u32 i = 0; i < stats.rejected_by.size(); ++i) {
             if (stats.rejected_by[i] != 0) {
@@ -788,23 +776,14 @@ void Report() {
 
 } // Anonymous namespace
 
-const NativeDraw* TakeNativeDraw(VAddr marker) {
-    std::scoped_lock lock{g_mutex};
-    const auto it = g_draws.find(marker);
-    if (it == g_draws.end()) {
-        ++g_stats.marker_missing;
-        return nullptr;
-    }
-    ++g_stats.replayed;
-    auto draw = std::move(it->second.draw);
-    g_draws.erase(it);
-    const NativeDraw* const made = draw.get();
-    // Kept a while after it is made, as the caller reads it.
-    g_retired.push_back(std::move(draw));
-    while (g_retired.size() > 16384) {
-        g_retired.pop_front();
-    }
-    return made;
+std::unique_ptr<NativeDraw> TakeNativeDraw(u32 address_lo, u32 address_hi) {
+    g_made.fetch_add(1, std::memory_order_relaxed);
+    return std::unique_ptr<NativeDraw>{
+        reinterpret_cast<NativeDraw*>(VAddr{address_lo} | (VAddr{address_hi} << 32))};
+}
+
+bool Checking() {
+    return g_check;
 }
 
 bool Active() {
@@ -885,6 +864,8 @@ void Install(VAddr eboot_base, u64 eboot_size) {
     FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
     g_replace = env[0] == '2' || env[0] == '3';
     g_redirect = env[0] == '3';
+    const char* check = std::getenv("INFAMOUS_NATIVE_DRAWS_CHECK");
+    g_check = env[0] == '1' || (check && check[0] == '1');
     if (g_replace) {
         u8* const exit_site = reinterpret_cast<u8*>(eboot_base + DrawReturn);
         u8* const exit_cave = AllocateTrampolineSpace(exit_site, CaveSize);

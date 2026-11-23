@@ -375,6 +375,11 @@ trailing NOP is 4 dwords as assumed. Added for the next run:
 - a type 0 or 1 header with native draws on logs its address, offset and the 16 dwords before
   it.
 
+**Fifth `=2` run (11-23): 150 s, no crash.** ~2.6-2.8M draws a window became markers and as
+many were made; the guard never fired and no bad header was logged. Fps with native draws
+equalled fps without (72.6-78.7 against 70.8-75.9). The fourth run's crash didn't come back,
+so its cause is still unknown and may be intermittent. The log lines above stay in to catch it.
+
 Step 4c (`=3`) is still unrun. Its window is reused after 4 frames, so a command buffer run
 again after that would read other packets: mode 3 isn't safe for command buffers the game
 keeps and runs again. Check `=2` first (it covers steps 2, 3, 4a

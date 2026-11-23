@@ -1750,7 +1750,77 @@ std::pair<const Buffer*, u64> BufferCache::CopyToStream(VAddr device_addr, u32 s
     if (dedupe) {
         entry = {device_addr, size, tick, epoch, stream_buffer.Wraps(), offset, cp_epoch};
     }
+    static const bool hazard = [] {
+        const char* env = std::getenv("INFAMOUS_IN_PLACE_HAZARD");
+        return env && env[0] == '1';
+    }();
+    if (hazard) [[unlikely]] {
+        SampleInPlaceHazard(device_addr, size, tick);
+    }
     return {&stream_buffer, offset};
+}
+
+namespace {
+u64 HashBytes(const u8* data, u32 size) {
+    u64 h = 0xcbf29ce484222325ULL;
+    for (u32 i = 0; i < size; ++i) {
+        h = (h ^ data[i]) * 0x100000001b3ULL;
+    }
+    return h;
+}
+} // Anonymous namespace
+
+void BufferCache::SampleInPlaceHazard(VAddr device_addr, u32 size, u64 tick) {
+    // ~13k stream copies a frame: checked every 16th, one in 64 sampled, so the ring holds
+    // ~5 frames of samples while the host GPU runs 1-2 frames behind.
+    if ((++hazard_calls & 15) == 0) {
+        CheckInPlaceHazards();
+    }
+    if ((hazard_calls & 63) != 1 || size > 4096) {
+        return;
+    }
+    std::array<u8, 4096> bytes;
+    memory->CopySparseMemory(device_addr, bytes.data(), size);
+    if (hazard_next - hazard_check >= hazard_samples.size()) {
+        ++hazard_check; // the oldest, its command buffer not finished yet
+        ++hazard_dropped;
+    }
+    auto& sample = hazard_samples[hazard_next++ % hazard_samples.size()];
+    sample = {device_addr, size, tick, HashBytes(bytes.data(), size),
+              Common::Perf::FrameNumber()};
+}
+
+void BufferCache::CheckInPlaceHazards() {
+    const u64 frame = Common::Perf::FrameNumber();
+    std::array<u8, 4096> bytes;
+    // Samples are in tick order: from the oldest, as far as the host GPU has finished.
+    for (; hazard_check != hazard_next; ++hazard_check) {
+        auto& sample = hazard_samples[hazard_check % hazard_samples.size()];
+        if (!scheduler.IsFree(sample.tick)) {
+            break;
+        }
+        // GPU-written since: read protected, and not what an in-place read would race with.
+        if (!IsRegionGpuModified(sample.address, sample.size)) {
+            memory->CopySparseMemory(sample.address, bytes.data(), sample.size);
+            const bool same = HashBytes(bytes.data(), sample.size) == sample.hash;
+            hazard_same += same ? 1 : 0;
+            hazard_changed += same ? 0 : 1;
+            hazard_frames_sum += frame - sample.frame;
+        }
+    }
+    if (frame >= hazard_log_frame + 600) {
+        const u64 checked = hazard_same + hazard_changed;
+        LOG_INFO(Render_Vulkan,
+                 "In place hazard: of {} sampled stream copies checked once the GPU had finished "
+                 "with them, {} still held what was copied and {} had changed ({:.1f}%), {:.2f} "
+                 "frames after the copy on average; {} not checked in time",
+                 checked, hazard_same, hazard_changed,
+                 checked ? 100.0 * static_cast<double>(hazard_changed) / checked : 0.0,
+                 checked ? static_cast<double>(hazard_frames_sum) / checked : 0.0,
+                 hazard_dropped);
+        hazard_same = hazard_changed = hazard_dropped = hazard_frames_sum = 0;
+        hazard_log_frame = frame;
+    }
 }
 
 bool BufferCache::TakeRewriteCopy(VAddr device_addr, u64 size) {

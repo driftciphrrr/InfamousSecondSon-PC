@@ -23,6 +23,7 @@
 #include "render/fast_paths.h"
 #include "render/frame_trace.h"
 #include "render/vulkan/liverpool_to_vk.h"
+#include "render/vulkan/vk_host_import.h"
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_pipeline_cache.h"
 #include "render/vulkan/vk_rasterizer.h"
@@ -2949,6 +2950,8 @@ void Rasterizer::DispatchDirectNow() {
     if (stale_read_writer) {
         buffer_cache.ReleaseTolerantAhead();
     }
+    // INFAMOUS_AB=recorder_spin: added time on the draw recording thread for each dispatch.
+    SPIN_PROBE("recorder_spin");
     RepeatTick(DsRecord);
     DispatchTick(4);
 
@@ -6451,6 +6454,11 @@ bool Rasterizer::RunRepeatStretch() {
 
 void Rasterizer::LogStageBTime() {
     const u64 frame = Common::Perf::FrameNumber();
+    // Once in play (~30 s in), when the particle arena is known.
+    if (static bool probed = false; !probed && frame >= 3000) {
+        probed = true;
+        ProbeHostImport(instance);
+    }
     if (frame < b_log_frame + 600) {
         return;
     }

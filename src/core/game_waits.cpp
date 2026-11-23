@@ -10,9 +10,11 @@
 #include <thread>
 #include <intrin.h>
 #include <fmt/format.h>
+#include "common/ab_test.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/game_waits.h"
+#include "core/memory.h"
 
 #include <windows.h>
 #include <xbyak/xbyak.h>
@@ -30,6 +32,10 @@ constexpr u64 ContextWaitB = 0x1695ba; ///< return address in WaitFor(context, v
 constexpr u64 FrameWait = 0x1f270a;    ///< return address in the frame submit
 constexpr u64 ContextLabelIndex = 0x1b8c; ///< s32 in the compute context
 constexpr u64 FrameLabelIndex = 0x124;    ///< s32 in the frame context
+/// The particle system's compute context: waited on (WaitForLast, 0x1695e0) by the particle
+/// read 0x3edef0 and the collision join 0x3ee470 at the start of the next frame.
+constexpr u64 ParticleContext = 0x7d3cf10;
+constexpr u64 ContextLabelValue = 0x1b88; ///< u32 in the compute context: the last label value
 
 /// push rbp; mov rbp, rsp; push rbx; push rax; mov ebx, edi; cmp ebx, 0x1f5
 constexpr u8 SpinStart[14] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x89,
@@ -73,6 +79,7 @@ struct GapStats {
 };
 GapStats g_gaps;
 std::atomic<s64> g_last_report_ns{};
+std::atomic<u64> g_early_labels{}; ///< particle label writes made at decode (A/B probe)
 
 s64 NowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -134,6 +141,10 @@ void Report(s64 now) {
         }
         LOG_INFO(Core, "Game waits: the draw recording thread's ms per wait between the label "
                        "write's decode and its making: {}", kinds);
+    }
+    if (Common::AbTest::Tests("particle_label_early")) {
+        LOG_INFO(Core, "Game waits: {} particle label writes made at decode",
+                 g_early_labels.exchange(0, std::memory_order_relaxed));
     }
     const std::string frame = line(g_stats[1]);
     LOG_INFO(Core,
@@ -341,6 +352,32 @@ void Install(VAddr eboot_base, u64 eboot_size) {
     FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
     LOG_INFO(Core, "Game waits: label waits hooked at {:#x} ({})", eboot_base + SpinFn,
              mode == Mode::Sleep ? "asleep until a label is written" : "looking between pauses");
+}
+
+void EarlyParticleLabel(VAddr addr, u32 value) {
+    static const bool tested = Common::AbTest::Tests("particle_label_early");
+    if (!tested || Common::AbTest::PhaseB() || g_base == 0) {
+        return;
+    }
+    const auto* labels = *reinterpret_cast<u32* const*>(g_base + LabelTable);
+    const s32 index = *reinterpret_cast<const s32*>(g_base + ParticleContext + ContextLabelIndex);
+    if (labels == nullptr || index < 0) {
+        return;
+    }
+    // Labels are 8 bytes apart; the game compares the low dword.
+    auto* label = reinterpret_cast<u32*>(reinterpret_cast<VAddr>(labels) + index * 8);
+    if (reinterpret_cast<VAddr>(label) != addr) {
+        return;
+    }
+    const u32 current = std::atomic_ref<u32>(*label).load(std::memory_order_relaxed);
+    if (static_cast<s32>(value - current) <= 0) {
+        return;
+    }
+    if (!Core::Memory::Instance()->TryWriteBacking(label, &value, sizeof(value))) {
+        return;
+    }
+    g_early_labels.fetch_add(1, std::memory_order_relaxed);
+    NotifyLabelWritten();
 }
 
 } // namespace Core::GameWaits

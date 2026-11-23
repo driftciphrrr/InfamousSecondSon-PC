@@ -25,6 +25,8 @@
 #include "core/libraries/sysmodule/sysmodule_internal.h"
 #include "core/linker.h"
 #include "core/cutscene_skip.h"
+#include "core/draw_list_census.h"
+#include "core/native_draws.h"
 #include "core/native_shadows.h"
 #include "core/memory.h"
 #include "core/game_ui.h"
@@ -203,6 +205,11 @@ void Linker::Execute(const std::vector<std::string>& args) {
         Core::CutsceneSkip::InstallMovieHook(module->GetBaseAddress(), module->aligned_base_size);
         // Hybrid renderer: the sun shadow casters (INFAMOUS_AB=shadow_casters measures them).
         Core::NativeShadows::Install(module->GetBaseAddress(), module->aligned_base_size);
+        // Native renderer, draw lists: what goes through the engine's render-key lists
+        // (INFAMOUS_DRAW_LIST_CENSUS=1).
+        Core::DrawListCensus::Install(module->GetBaseAddress(), module->aligned_base_size);
+        // Native renderer groundwork: draws captured above Gnm (INFAMOUS_NATIVE_DRAWS=1).
+        Core::NativeDraws::Install(module->GetBaseAddress(), module->aligned_base_size);
         // The main thread's label waits: no 50 us steps, no core kept busy on few cores.
         Core::GameWaits::Install(module->GetBaseAddress(), module->aligned_base_size);
 

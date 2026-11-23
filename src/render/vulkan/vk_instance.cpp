@@ -679,6 +679,8 @@ bool Instance::CreateDevice() {
     }
     image_view_min_lod = add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    // The game's memory used by the GPU in place (vk_host_import.h).
+    external_memory_host = add_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     // Runs of draws differing only in their index range are made with one call
     // (CommandRecorder). INFAMOUS_MULTI_DRAW=0 (settings.ini multi_draw = false) leaves it off.
     const char* multi_draw_env = std::getenv("INFAMOUS_MULTI_DRAW");

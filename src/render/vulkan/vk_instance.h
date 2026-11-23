@@ -497,6 +497,11 @@ public:
         return supports_memory_budget;
     }
 
+    /// Returns whether host memory can be imported (VK_EXT_external_memory_host).
+    bool IsExternalMemoryHostSupported() const {
+        return external_memory_host;
+    }
+
     /// Returns the amount of memory used.
     [[nodiscard]] u64 GetDeviceMemoryUsage() const;
 
@@ -595,6 +600,7 @@ private:
     bool device_fault{};
     bool address_binding_report{};
     bool supports_memory_budget{};
+    bool external_memory_host{};
     bool supports_block_texel_view{};
     u64 total_memory_budget{};
     std::vector<size_t> valid_heaps;

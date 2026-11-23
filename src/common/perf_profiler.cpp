@@ -660,8 +660,11 @@ void OnFlip() {
         if (const char* ab = std::getenv("INFAMOUS_AB")) {
             // The window just summed ran in this phase; the next runs in the other.
             const bool was_b = AbTest::phase_b.load(std::memory_order_relaxed);
-            LOG_INFO(Render, "A/B: the window above ran with {} {}, {} host pass runs", ab,
-                     was_b ? "off" : "on", state.window.Events(Counter::HostPassRuns));
+            const u64 spun = AbTest::spun_ns.exchange(0, std::memory_order_relaxed);
+            LOG_INFO(Render, "A/B: the window above ran with {} {}, {} host pass runs, {:.2f} ms "
+                     "spun a frame", ab, was_b ? "off" : "on",
+                     state.window.Events(Counter::HostPassRuns),
+                     state.frames ? static_cast<double>(spun) / 1e6 / state.frames : 0.0);
             AbTest::phase_b.store(!was_b, std::memory_order_relaxed);
         }
         state.window_start = now;

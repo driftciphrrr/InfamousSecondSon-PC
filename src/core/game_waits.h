@@ -67,6 +67,12 @@ inline void TraceWritten(VAddr addr) {
     }
 }
 
+/// Ceiling probe, unsafe (INFAMOUS_AB=particle_label_early): a write the GPU command thread
+/// decodes to the particle compute context's label is made right away, not when the draw
+/// recording thread gets to it, in every other 10 s window. Measures what the ~1 ms between
+/// the two costs the game; the particle outputs may be read before they are made.
+void EarlyParticleLabel(VAddr addr, u32 value);
+
 /// A fence or label was written to the game's memory.
 inline void NotifyLabelWritten() {
     Detail::g_label_epoch.fetch_add(1, std::memory_order_seq_cst);

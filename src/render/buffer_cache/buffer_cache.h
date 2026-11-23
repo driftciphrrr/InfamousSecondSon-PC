@@ -530,6 +530,29 @@ private:
     /// Copies size bytes at device_addr into the stream buffer for a draw, or returns the copy
     /// a draw of the same command buffer made of it since the CPU last wrote for the GPU.
     std::pair<const Buffer*, u64> CopyToStream(VAddr device_addr, u32 size);
+
+    /// INFAMOUS_IN_PLACE_HAZARD=1: whether binding memory in place (the GPU reading the game's
+    /// memory when it runs, not a copy made when the draw is recorded) would read what the copy
+    /// held. One stream copy in 64 is hashed; once the host GPU has finished the command buffer
+    /// that read it, the memory is hashed again. Logged every 600 frames.
+    void SampleInPlaceHazard(VAddr device_addr, u32 size, u64 tick);
+    void CheckInPlaceHazards();
+    struct HazardSample {
+        VAddr address{};
+        u32 size{};
+        u64 tick{};
+        u64 hash{};
+        u64 frame{};
+    };
+    std::array<HazardSample, 1024> hazard_samples{};
+    u64 hazard_next{};
+    u64 hazard_check{};
+    u64 hazard_calls{};
+    u64 hazard_same{};
+    u64 hazard_changed{};
+    u64 hazard_dropped{};   ///< overwritten in the ring before their command buffer finished
+    u64 hazard_frames_sum{}; ///< frames between the copy and the check, over the checked
+    u64 hazard_log_frame{};
     u64 rewrite_copy_frame{};
     u64 in_order_stream_frame{};
     u64 in_order_stream_bytes{};

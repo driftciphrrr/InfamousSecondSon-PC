@@ -488,6 +488,9 @@ struct SignalImpl : public PageManager::Impl {
             Common::Perf::Count(count);
             Common::Perf::Count(bytes, size);
         }
+        if (HotRegionLeftOpen(address, size, perms)) [[unlikely]] {
+            return;
+        }
         if (gpu_thread && ProtectTallyOn()) [[unlikely]] {
             const auto start = std::chrono::steady_clock::now();
             ProtectNow(address, size, perms);
@@ -495,6 +498,32 @@ struct SignalImpl : public PageManager::Impl {
             return;
         }
         ProtectNow(address, size, perms);
+    }
+
+    /// Ceiling probe, unsafe (INFAMOUS_AB=hot_region_open): in every other 10 s window the hot
+    /// fault region (docs/native/roadmap.md) is not write-protected, as if the GPU used it in
+    /// place. Game writes there don't fault, and the GPU may read stale copies of it. Measures
+    /// what the game's faults there cost the frame. True when it made the protection itself.
+    bool HotRegionLeftOpen(VAddr address, size_t size, Core::MemoryPermission perms) {
+        static const bool tested = Common::AbTest::Tests("hot_region_open");
+        constexpr VAddr HotLo = 0x2edb10000;
+        constexpr VAddr HotHi = 0x2edbe0000;
+        if (!tested || Common::AbTest::PhaseB() || address >= HotHi || address + size <= HotLo ||
+            True(perms & Core::MemoryPermission::Write) ||
+            False(perms & Core::MemoryPermission::Read)) {
+            // Read protection for readbacks stays: that's GPU-written memory being copied back.
+            return false;
+        }
+        const VAddr lo = std::max<VAddr>(address, HotLo);
+        const VAddr hi = std::min<VAddr>(address + size, HotHi);
+        if (address < lo) {
+            ProtectNow(address, lo - address, perms);
+        }
+        ProtectNow(lo, hi - lo, Core::MemoryPermission::ReadWrite);
+        if (hi < address + size) {
+            ProtectNow(hi, address + size - hi, perms);
+        }
+        return true;
     }
 
     /// INFAMOUS_PROTECT_TALLY=1: the GPU-side thread's protection changes by what it was doing

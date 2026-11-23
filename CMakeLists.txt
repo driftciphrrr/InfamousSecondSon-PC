@@ -763,6 +763,10 @@ if (ARCHITECTURE STREQUAL "x86_64")
              src/core/mouse_aim.cpp
              src/core/mouse_aim.h
              src/core/cutscene_skip.cpp
+             src/core/draw_list_census.cpp
+             src/core/draw_list_census.h
+             src/core/native_draws.cpp
+             src/core/native_draws.h
              src/core/native_shadows.cpp
              src/core/native_shadows.h
              src/core/cutscene_skip.h
@@ -928,6 +932,8 @@ set(VIDEO_CORE src/render/amdgpu/cb_db_extent.h
                src/render/vulkan/vk_compute_pipeline.h
                src/render/vulkan/vk_graphics_pipeline.cpp
                src/render/vulkan/vk_graphics_pipeline.h
+               src/render/vulkan/vk_host_import.cpp
+               src/render/vulkan/vk_host_import.h
                src/render/vulkan/vk_instance.cpp
                src/render/vulkan/vk_instance.h
                src/render/vulkan/vk_pipeline_cache.cpp

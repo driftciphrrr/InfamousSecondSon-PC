@@ -15,6 +15,7 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/game_waits.h"
+#include "core/native_draws.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/videoout/driver.h"
 #include "core/memory.h"
@@ -267,6 +268,9 @@ void Liverpool::ProcessCommands(bool top_level) {
 
 void Liverpool::NotePendingWrite(VAddr addr, u32 value, bool known, PendingKind kind) {
     Core::GameWaits::TraceDecoded(addr);
+    if (known) {
+        Core::GameWaits::EarlyParticleLabel(addr, value);
+    }
     std::erase_if(pending_writes, [&](const PendingWrite& write) {
         return write.addr == addr || rasterizer->DrawPipeReached(write.position);
     });
@@ -1209,6 +1213,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 pipe_dirty.MarkDrawField(regs, regs.draw_initiator);
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
+                }
+                if (Core::NativeDraws::Active()) [[unlikely]] {
+                    Core::NativeDraws::OnDecodedDraw(
+                        reinterpret_cast<VAddr>(header), regs.index_base_address.Address(),
+                        regs.num_indices, regs.num_instances.NumInstances(),
+                        regs.vs_program.Address<VAddr>(), regs.ps_program.Address<VAddr>());
                 }
                 if (!rasterizer) {
                     break;

@@ -237,9 +237,17 @@ struct FieldStats {
 };
 
 /// Native draws by marker address, then retired once made.
-std::map<VAddr, std::unique_ptr<NativeDraw>> g_draws;
-/// Their order, oldest first: markers never reached (a dropped command buffer) don't pile up.
-std::deque<VAddr> g_draw_order;
+struct PendingDraw {
+    std::unique_ptr<NativeDraw> draw;
+    u64 seq{};
+};
+std::map<VAddr, PendingDraw> g_draws;
+/// Their order, oldest first, so markers never reached (a dropped command buffer) don't pile
+/// up. An entry only goes if the draw at its address is still the one it names: command buffer
+/// memory comes round every few frames, and a newer draw at the same address must stay, as its
+/// packets are hidden and the marker is all that's left of it.
+std::deque<std::pair<VAddr, u64>> g_draw_order;
+u64 g_draw_seq{};
 std::deque<std::unique_ptr<NativeDraw>> g_retired;
 /// The shader prefetch's destination, skipped by the decoder (liverpool.cpp SkippedDmaData).
 constexpr u32 SkippedDmaDestination = 0x3022c;
@@ -654,11 +662,16 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
             }
         }
         ++g_stats.converted;
-        g_draws[marker] = std::move(draw);
-        g_draw_order.push_back(marker);
+        const u64 seq = ++g_draw_seq;
+        g_draws[marker] = {std::move(draw), seq};
+        g_draw_order.emplace_back(marker, seq);
         while (g_draw_order.size() > 65536) {
-            g_draws.erase(g_draw_order.front()); // gone already if it was made
+            const auto [old_marker, old_seq] = g_draw_order.front();
             g_draw_order.pop_front();
+            if (const auto it = g_draws.find(old_marker);
+                it != g_draws.end() && it->second.seq == old_seq) {
+                g_draws.erase(it);
+            }
         }
     }
     if (redirect.active) {
@@ -783,7 +796,7 @@ const NativeDraw* TakeNativeDraw(VAddr marker) {
         return nullptr;
     }
     ++g_stats.replayed;
-    auto draw = std::move(it->second);
+    auto draw = std::move(it->second.draw);
     g_draws.erase(it);
     const NativeDraw* const made = draw.get();
     // Kept a while after it is made, as the caller reads it.

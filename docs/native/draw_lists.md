@@ -331,6 +331,14 @@ the game's command buffer is spared. Building the user data without that code st
 rest of the commit decoded: the VS fetch shader and vertex table (binder +0xc0c8 / +0xc0d0,
 0x639450, 0x61e330, slot map +0x108), and the ES/GS and LS/HS paths.
 
+**First `=2` run (11-23): crashed** ~50 frames into the first window that took draws, aborting
+in shader translation (`EmitGetAttribute`, a PS variant never seen before). The cause found:
+waiting native draws were evicted by marker address once 65536 were stored. Command buffer
+memory comes round every few frames, so an old entry's address could name a newer draw still
+waiting, which was then erased. Its marker found nothing, and with its packets hidden its
+state (a PS change, the interpolant count) was lost, so later draws ran with stale state.
+Eviction now checks a sequence number, as the step 1 captures do. Not yet rerun.
+
 None of steps 2-4c has been seen working in game. Check `=2` first (it covers steps 2, 3, 4a
 and 4b), and `=3` only once that is clean. The ring takes 96 MB of the game's direct memory
 (logged with the total), so watch for the game's own allocations failing.

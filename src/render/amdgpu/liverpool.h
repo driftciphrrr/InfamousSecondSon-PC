@@ -21,6 +21,10 @@
 #include "render/amdgpu/cb_db_extent.h"
 #include "render/amdgpu/regs.h"
 
+namespace Core::NativeDraws {
+struct NativeDraw;
+}
+
 namespace Render::Vk {
 class Rasterizer;
 }
@@ -34,6 +38,8 @@ namespace AmdGpu {
 struct PM4CmdWaitRegMem;
 struct PM4CmdWriteData;
 struct PM4DmaData;
+union PM4Header;
+struct PM4CmdDrawIndex2;
 enum class DataSelect : u32;
 
 struct Liverpool {
@@ -275,6 +281,18 @@ private:
     using CmdBuffer = std::pair<std::span<const u32>, std::span<const u32>>;
     CmdBuffer CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb);
     Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb);
+    /// The graphics packet handlers ProcessGraphics and native draws (core/native_draws.h)
+    /// share: register writes, index setup and the indexed draw.
+    void ApplyShRegs(u32 reg_offset, const u32* values, u32 n);
+    void ApplyUconfigRegs(u32 reg_offset, const u32* values, u32 n);
+    void ApplyContextRegs(u32 reg_offset, const u32* payload, u32 n, const PM4Header* header);
+    void ApplyIndexType(u32 raw);
+    void ApplyNumInstances(u32 num_instances);
+    void ApplyIndexBase(u32 addr_lo, u32 addr_hi);
+    void ApplyIndexBufferSize(u32 num_indices);
+    void ApplyDrawIndex2(const PM4CmdDrawIndex2& draw, uintptr_t base_addr);
+    /// A native draw's register writes, then its draw.
+    void MakeNativeDraw(const Core::NativeDraws::NativeDraw& draw, uintptr_t base_addr);
     /// Tells the rasterizer, before it gets there, which compute shaders the dispatches of a
     /// command buffer will run, starting from the compute state `state`, so their translation
     /// and pipelines are started ahead (Rasterizer::PrefetchCompute).

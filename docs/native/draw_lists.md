@@ -268,8 +268,19 @@ Fixes from the first runs, each of which took no draws:
 
 Not yet seen working in game.
 
-The capture still holds the game's own packets for the user data; replacing them with data
-built from the binder's tables is the step after.
+## Native draws, step 3: a structured draw (11-23, built, not checked in game)
+
+The capture is now a `NativeDraw`, not packets: the register writes in order (SH user data and
+shader registers, context and uconfig registers), index type, instances, index base and size,
+and the DRAW_INDEX_2 parameters. The commit's shader prefetch (DMA_DATA to 0x3022c, which the
+decoder skips) is dropped; any other DMA leaves the draw as the game wrote it. At the marker,
+the GPU command thread applies the writes through `Liverpool::Apply*`, the handlers the
+decoder's own SET_*_REG, INDEX_* and DRAW_INDEX_2 cases now call, then draws. Nothing about
+the draw is decoded from PM4 any more.
+
+Next: fill the NativeDraw from the engine's own data (program, binder tables, mesh part,
+instance data) at 0x43d480's entry instead of from the packets the call writes. Then the
+game's Gnm calls for these draws can be skipped, not just hidden.
 
 ## Next
 

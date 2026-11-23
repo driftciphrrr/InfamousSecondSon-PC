@@ -927,6 +927,215 @@ void Liverpool::PrefetchCompute(std::span<const u32> cb, const ComputeProgram& s
     }
 }
 
+void Liverpool::ApplyShRegs(u32 reg_offset, const u32* values, u32 n) {
+    const auto set_size = n * sizeof(u32);
+    if (reg_offset >= 0x200 && reg_offset <= (0x200 + sizeof(ComputeProgram) / 4)) {
+        ASSERT(set_size <= sizeof(ComputeProgram));
+        auto* addr = reinterpret_cast<u32*>(&mapped_queues[GfxQueueId].cs_state) +
+                     (reg_offset - 0x200);
+        std::memcpy(addr, values, set_size);
+    } else {
+        std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + reg_offset], values, set_size);
+        pipe_dirty.Mark(Regs::ShRegWordOffset + reg_offset, n);
+    }
+}
+
+void Liverpool::ApplyUconfigRegs(u32 reg_offset, const u32* values, u32 n) {
+    u32* const dst = &regs.reg_array[Regs::UconfigRegWordOffset + reg_offset];
+    const bool changed = std::memcmp(dst, values, n * sizeof(u32)) != 0;
+    std::memcpy(dst, values, n * sizeof(u32));
+    pipe_dirty.Mark(Regs::UconfigRegWordOffset + reg_offset, n, changed);
+}
+
+/// `header`: the SET_CONTEXT_REG packet, whose trailing NOP hints the render and depth target
+/// setup reads; null for a native draw.
+void Liverpool::ApplyContextRegs(u32 reg_offset, const u32* payload, u32 n,
+                                 const PM4Header* header) {
+    const auto reg_addr = Regs::ContextRegWordOffset + reg_offset;
+
+    const bool changed = std::memcmp(&regs.reg_array[reg_addr], payload,
+                                     (n) * sizeof(u32)) != 0;
+    // Write masks changing with the same targets written to (~40 a frame): a run
+    // of draws goes on with another pipeline. INFAMOUS_MASK_KEEP_RUN=0 off.
+    static const bool mask_keep_run = [] {
+        const char* env = std::getenv("INFAMOUS_MASK_KEEP_RUN");
+        return !(env && env[0] == '0');
+    }();
+    const bool keeps_targets =
+        mask_keep_run && reg_addr >> 1 == RegDirty::TargetMaskWord >> 1 &&
+        RegDirty::KeepsTargets(reg_addr, n,
+                               regs.reg_array[RegDirty::TargetMaskWord], payload);
+    std::memcpy(&regs.reg_array[reg_addr], payload, (n) * sizeof(u32));
+    // VGT_INDX_OFFSET (the base vertex) set alone is per draw: nothing worked out
+    // from the state serial reads it (GetDrawOffsets reads it for each draw), and
+    // objects drawn one after another mostly differ by it alone.
+    static constexpr u32 IndexOffsetWord =
+        static_cast<u32>(offsetof(Regs, index_offset) / sizeof(u32));
+    if (n == 1 && reg_addr == IndexOffsetWord) {
+        pipe_dirty.MarkBlocks(reg_addr, 1);
+    } else if (keeps_targets) {
+        pipe_dirty.MarkPipelineOnly(reg_addr, n, changed);
+    } else {
+        pipe_dirty.Mark(reg_addr, n, changed);
+    }
+
+    // In the case of HW, render target memory has alignment as color block operates on
+    // tiles. There is no information of actual resource extents stored in CB context
+    // regs, so any deduction of it from slices/pitch will lead to a larger surface
+    // created. The same applies to the depth targets. Fortunately, the guest always
+    // sends a trailing NOP packet right after the context regs setup, so we can use the
+    // heuristic below and extract the hint to determine actual resource dims.
+
+    // Without the packet (a native draw) there are no hints to read; those registers stay in
+    // the stream (core/native_draws.cpp).
+    if (header == nullptr) {
+        return;
+    }
+    switch (reg_addr) {
+    case ContextRegs::CbColor0Base:
+    case ContextRegs::CbColor1Base:
+    case ContextRegs::CbColor2Base:
+    case ContextRegs::CbColor3Base:
+    case ContextRegs::CbColor4Base:
+    case ContextRegs::CbColor5Base:
+    case ContextRegs::CbColor6Base:
+    case ContextRegs::CbColor7Base: {
+        const auto col_buf_id = (reg_addr - ContextRegs::CbColor0Base) /
+                                (ContextRegs::CbColor1Base - ContextRegs::CbColor0Base);
+        ASSERT(col_buf_id < NUM_COLOR_BUFFERS);
+
+        const auto nop_offset = header->type3.count;
+        if (nop_offset == 0x0e || nop_offset == 0x0d || nop_offset == 0x0b) {
+            ASSERT_MSG(payload[nop_offset] == 0xc0001000,
+                       "NOP hint is missing in CB setup sequence");
+            last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
+        } else {
+            last_cb_extent[col_buf_id].raw = 0;
+        }
+        break;
+    }
+    case ContextRegs::CbColor0Cmask:
+    case ContextRegs::CbColor1Cmask:
+    case ContextRegs::CbColor2Cmask:
+    case ContextRegs::CbColor3Cmask:
+    case ContextRegs::CbColor4Cmask:
+    case ContextRegs::CbColor5Cmask:
+    case ContextRegs::CbColor6Cmask:
+    case ContextRegs::CbColor7Cmask: {
+        const auto col_buf_id =
+            (reg_addr - ContextRegs::CbColor0Cmask) /
+            (ContextRegs::CbColor1Cmask - ContextRegs::CbColor0Cmask);
+        ASSERT(col_buf_id < NUM_COLOR_BUFFERS);
+
+        const auto nop_offset = header->type3.count;
+        if (nop_offset == 0x04) {
+            ASSERT_MSG(payload[nop_offset] == 0xc0001000,
+                       "NOP hint is missing in CB setup sequence");
+            last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
+        }
+        break;
+    }
+    case ContextRegs::DbZInfo: {
+        if (header->type3.count == 8) {
+            ASSERT_MSG(payload[20] == 0xc0001000,
+                       "NOP hint is missing in DB setup sequence");
+            last_db_extent.raw = payload[21];
+        } else {
+            last_db_extent.raw = 0;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void Liverpool::ApplyIndexType(u32 raw) {
+    if (regs.index_buffer_type.raw != raw) {
+        regs.index_buffer_type.raw = raw;
+        pipe_dirty.MarkField(regs, regs.index_buffer_type);
+    } else {
+        pipe_dirty.MarkDrawField(regs, regs.index_buffer_type);
+    }
+}
+
+void Liverpool::ApplyNumInstances(u32 num_instances) {
+    regs.num_instances.num_instances = num_instances;
+    pipe_dirty.MarkDrawField(regs, regs.num_instances);
+}
+
+void Liverpool::ApplyIndexBase(u32 addr_lo, u32 addr_hi) {
+    regs.index_base_address.base_addr_lo = addr_lo;
+    regs.index_base_address.base_addr_hi = addr_hi;
+    pipe_dirty.MarkDrawField(regs, regs.index_base_address);
+}
+
+void Liverpool::ApplyIndexBufferSize(u32 num_indices) {
+    regs.num_indices = num_indices;
+    pipe_dirty.MarkDrawField(regs, regs.num_indices);
+}
+
+void Liverpool::MakeNativeDraw(const Core::NativeDraws::NativeDraw& draw, uintptr_t base_addr) {
+    using Kind = Core::NativeDraws::NativeDraw::Kind;
+    for (const auto& write : draw.writes) {
+        const u32* const values = draw.values.data() + write.first;
+        switch (write.kind) {
+        case Kind::Sh:
+            ApplyShRegs(write.offset, values, write.count);
+            break;
+        case Kind::Context:
+            ApplyContextRegs(write.offset, values, write.count, nullptr);
+            break;
+        case Kind::Uconfig:
+            ApplyUconfigRegs(write.offset, values, write.count);
+            break;
+        case Kind::IndexType:
+            ApplyIndexType(values[0]);
+            break;
+        case Kind::NumInstances:
+            ApplyNumInstances(values[0]);
+            break;
+        case Kind::IndexBase:
+            ApplyIndexBase(values[0], values[1]);
+            break;
+        case Kind::IndexBufferSize:
+            ApplyIndexBufferSize(values[0]);
+            break;
+        }
+    }
+    ApplyDrawIndex2(*reinterpret_cast<const PM4CmdDrawIndex2*>(draw.draw.data()), base_addr);
+}
+
+/// `draw` is the packet in the stream, or a native draw's copy of one.
+void Liverpool::ApplyDrawIndex2(const PM4CmdDrawIndex2& draw, uintptr_t base_addr) {
+    const auto* draw_index = &draw;
+    const auto* header = reinterpret_cast<const PM4Header*>(&draw);
+    regs.max_index_size = draw_index->max_size;
+    regs.index_base_address.base_addr_lo = draw_index->index_base_lo;
+    regs.index_base_address.base_addr_hi = draw_index->index_base_hi;
+    regs.num_indices = draw_index->index_count;
+    regs.draw_initiator = draw_index->draw_initiator;
+    pipe_dirty.MarkDrawField(regs, regs.max_index_size);
+    pipe_dirty.MarkDrawField(regs, regs.index_base_address);
+    pipe_dirty.MarkDrawField(regs, regs.num_indices);
+    pipe_dirty.MarkDrawField(regs, regs.draw_initiator);
+    if (DebugState.DumpingCurrentReg()) {
+        DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
+    }
+    if (Core::NativeDraws::Active()) [[unlikely]] {
+        Core::NativeDraws::OnDecodedDraw(
+            reinterpret_cast<VAddr>(header), regs.index_base_address.Address(),
+            regs.num_indices, regs.num_instances.NumInstances(),
+            regs.vs_program.Address<VAddr>(), regs.ps_program.Address<VAddr>());
+    }
+    if (!rasterizer) {
+        return;
+    }
+    const auto cmd_address = reinterpret_cast<const void*>(header);
+    rasterizer->ScopeMarker("gfx:{}:DrawIndex2", fmt::make_format_args(cmd_address),
+                            [&] { rasterizer->Draw(true); });
+}
+
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb) {
     FIBER_ENTER(dcb_task_name);
     // The CPU may have written for a new submission since the last one (hot pages). Indirect
@@ -993,23 +1202,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (nop->header.count.Value() == 0) {
                     break;
                 }
-                // A draw made from its capture (core/native_draws.h): its packets run here as an
-                // indirect buffer would, through the same handlers.
+                // A native draw (core/native_draws.h): its register writes and draw, made through
+                // the handlers the packets would have gone to.
                 if (nop->data_block[0] == Core::NativeDraws::MarkerMagic &&
                     Core::NativeDraws::Active()) [[unlikely]] {
-                    const auto packets =
-                        Core::NativeDraws::TakeReplay(reinterpret_cast<VAddr>(header));
-                    if (!packets.empty()) {
-                        // A nested ProcessGraphics resets the CE/DE counters; the stream's are kept.
-                        const ConstantEngine saved_cblock = cblock;
-                        entering_indirect_buffer = true;
-                        auto task = ProcessGraphics(packets, {});
-                        RESUME_GFX(task);
-                        while (!task.handle.done()) {
-                            YIELD_GFX();
-                            RESUME_GFX(task);
-                        }
-                        cblock = saved_cblock;
+                    if (const auto* draw =
+                            Core::NativeDraws::TakeNativeDraw(reinterpret_cast<VAddr>(header))) {
+                        MakeNativeDraw(*draw, base_addr);
                     }
                     break;
                 }
@@ -1085,125 +1284,20 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::SetContextReg: {
                 const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-                const auto reg_addr = Regs::ContextRegWordOffset + set_data->reg_offset;
-                const auto* payload = reinterpret_cast<const u32*>(header + 2);
-
-                const bool changed = std::memcmp(&regs.reg_array[reg_addr], payload,
-                                                 (count - 1) * sizeof(u32)) != 0;
-                // Write masks changing with the same targets written to (~40 a frame): a run
-                // of draws goes on with another pipeline. INFAMOUS_MASK_KEEP_RUN=0 off.
-                static const bool mask_keep_run = [] {
-                    const char* env = std::getenv("INFAMOUS_MASK_KEEP_RUN");
-                    return !(env && env[0] == '0');
-                }();
-                const bool keeps_targets =
-                    mask_keep_run && reg_addr >> 1 == RegDirty::TargetMaskWord >> 1 &&
-                    RegDirty::KeepsTargets(reg_addr, count - 1,
-                                           regs.reg_array[RegDirty::TargetMaskWord], payload);
-                std::memcpy(&regs.reg_array[reg_addr], payload, (count - 1) * sizeof(u32));
-                // VGT_INDX_OFFSET (the base vertex) set alone is per draw: nothing worked out
-                // from the state serial reads it (GetDrawOffsets reads it for each draw), and
-                // objects drawn one after another mostly differ by it alone.
-                static constexpr u32 IndexOffsetWord =
-                    static_cast<u32>(offsetof(Regs, index_offset) / sizeof(u32));
-                if (count - 1 == 1 && reg_addr == IndexOffsetWord) {
-                    pipe_dirty.MarkBlocks(reg_addr, 1);
-                } else if (keeps_targets) {
-                    pipe_dirty.MarkPipelineOnly(reg_addr, count - 1, changed);
-                } else {
-                    pipe_dirty.Mark(reg_addr, count - 1, changed);
-                }
-
-                // In the case of HW, render target memory has alignment as color block operates on
-                // tiles. There is no information of actual resource extents stored in CB context
-                // regs, so any deduction of it from slices/pitch will lead to a larger surface
-                // created. The same applies to the depth targets. Fortunately, the guest always
-                // sends a trailing NOP packet right after the context regs setup, so we can use the
-                // heuristic below and extract the hint to determine actual resource dims.
-
-                switch (reg_addr) {
-                case ContextRegs::CbColor0Base:
-                case ContextRegs::CbColor1Base:
-                case ContextRegs::CbColor2Base:
-                case ContextRegs::CbColor3Base:
-                case ContextRegs::CbColor4Base:
-                case ContextRegs::CbColor5Base:
-                case ContextRegs::CbColor6Base:
-                case ContextRegs::CbColor7Base: {
-                    const auto col_buf_id = (reg_addr - ContextRegs::CbColor0Base) /
-                                            (ContextRegs::CbColor1Base - ContextRegs::CbColor0Base);
-                    ASSERT(col_buf_id < NUM_COLOR_BUFFERS);
-
-                    const auto nop_offset = header->type3.count;
-                    if (nop_offset == 0x0e || nop_offset == 0x0d || nop_offset == 0x0b) {
-                        ASSERT_MSG(payload[nop_offset] == 0xc0001000,
-                                   "NOP hint is missing in CB setup sequence");
-                        last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
-                    } else {
-                        last_cb_extent[col_buf_id].raw = 0;
-                    }
-                    break;
-                }
-                case ContextRegs::CbColor0Cmask:
-                case ContextRegs::CbColor1Cmask:
-                case ContextRegs::CbColor2Cmask:
-                case ContextRegs::CbColor3Cmask:
-                case ContextRegs::CbColor4Cmask:
-                case ContextRegs::CbColor5Cmask:
-                case ContextRegs::CbColor6Cmask:
-                case ContextRegs::CbColor7Cmask: {
-                    const auto col_buf_id =
-                        (reg_addr - ContextRegs::CbColor0Cmask) /
-                        (ContextRegs::CbColor1Cmask - ContextRegs::CbColor0Cmask);
-                    ASSERT(col_buf_id < NUM_COLOR_BUFFERS);
-
-                    const auto nop_offset = header->type3.count;
-                    if (nop_offset == 0x04) {
-                        ASSERT_MSG(payload[nop_offset] == 0xc0001000,
-                                   "NOP hint is missing in CB setup sequence");
-                        last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
-                    }
-                    break;
-                }
-                case ContextRegs::DbZInfo: {
-                    if (header->type3.count == 8) {
-                        ASSERT_MSG(payload[20] == 0xc0001000,
-                                   "NOP hint is missing in DB setup sequence");
-                        last_db_extent.raw = payload[21];
-                    } else {
-                        last_db_extent.raw = 0;
-                    }
-                    break;
-                }
-                default:
-                    break;
-                }
+                ApplyContextRegs(set_data->reg_offset, reinterpret_cast<const u32*>(header + 2),
+                                 count - 1, header);
                 break;
             }
             case PM4ItOpcode::SetShReg: {
                 const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-                const auto set_size = (count - 1) * sizeof(u32);
-
-                if (set_data->reg_offset >= 0x200 &&
-                    set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4)) {
-                    ASSERT(set_size <= sizeof(ComputeProgram));
-                    auto* addr = reinterpret_cast<u32*>(&mapped_queues[GfxQueueId].cs_state) +
-                                 (set_data->reg_offset - 0x200);
-                    std::memcpy(addr, header + 2, set_size);
-                } else {
-                    std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
-                                header + 2, set_size);
-                    pipe_dirty.Mark(Regs::ShRegWordOffset + set_data->reg_offset, count - 1);
-                }
+                ApplyShRegs(set_data->reg_offset, reinterpret_cast<const u32*>(header + 2),
+                            count - 1);
                 break;
             }
             case PM4ItOpcode::SetUconfigReg: {
                 const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-                u32* const dst = &regs.reg_array[Regs::UconfigRegWordOffset + set_data->reg_offset];
-                const bool changed = std::memcmp(dst, header + 2, (count - 1) * sizeof(u32)) != 0;
-                std::memcpy(dst, header + 2, (count - 1) * sizeof(u32));
-                pipe_dirty.Mark(Regs::UconfigRegWordOffset + set_data->reg_offset, count - 1,
-                                changed);
+                ApplyUconfigRegs(set_data->reg_offset, reinterpret_cast<const u32*>(header + 2),
+                                 count - 1);
                 break;
             }
             case PM4ItOpcode::SetPredication: {
@@ -1211,41 +1305,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::IndexType: {
-                const auto* index_type = reinterpret_cast<const PM4CmdDrawIndexType*>(header);
-                if (regs.index_buffer_type.raw != index_type->raw) {
-                    regs.index_buffer_type.raw = index_type->raw;
-                    pipe_dirty.MarkField(regs, regs.index_buffer_type);
-                } else {
-                    pipe_dirty.MarkDrawField(regs, regs.index_buffer_type);
-                }
+                ApplyIndexType(reinterpret_cast<const PM4CmdDrawIndexType*>(header)->raw);
                 break;
             }
             case PM4ItOpcode::DrawIndex2: {
-                const auto* draw_index = reinterpret_cast<const PM4CmdDrawIndex2*>(header);
-                regs.max_index_size = draw_index->max_size;
-                regs.index_base_address.base_addr_lo = draw_index->index_base_lo;
-                regs.index_base_address.base_addr_hi = draw_index->index_base_hi;
-                regs.num_indices = draw_index->index_count;
-                regs.draw_initiator = draw_index->draw_initiator;
-                pipe_dirty.MarkDrawField(regs, regs.max_index_size);
-                pipe_dirty.MarkDrawField(regs, regs.index_base_address);
-                pipe_dirty.MarkDrawField(regs, regs.num_indices);
-                pipe_dirty.MarkDrawField(regs, regs.draw_initiator);
-                if (DebugState.DumpingCurrentReg()) {
-                    DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
-                }
-                if (Core::NativeDraws::Active()) [[unlikely]] {
-                    Core::NativeDraws::OnDecodedDraw(
-                        reinterpret_cast<VAddr>(header), regs.index_base_address.Address(),
-                        regs.num_indices, regs.num_instances.NumInstances(),
-                        regs.vs_program.Address<VAddr>(), regs.ps_program.Address<VAddr>());
-                }
-                if (!rasterizer) {
-                    break;
-                }
-                const auto cmd_address = reinterpret_cast<const void*>(header);
-                rasterizer->ScopeMarker("gfx:{}:DrawIndex2", fmt::make_format_args(cmd_address),
-                                        [&] { rasterizer->Draw(true); });
+                ApplyDrawIndex2(*reinterpret_cast<const PM4CmdDrawIndex2*>(header), base_addr);
                 break;
             }
             case PM4ItOpcode::DrawIndexOffset2: {
@@ -1427,22 +1491,18 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::NumInstances: {
-                const auto* num_instances = reinterpret_cast<const PM4CmdDrawNumInstances*>(header);
-                regs.num_instances.num_instances = num_instances->num_instances;
-                pipe_dirty.MarkDrawField(regs, regs.num_instances);
+                ApplyNumInstances(
+                    reinterpret_cast<const PM4CmdDrawNumInstances*>(header)->num_instances);
                 break;
             }
             case PM4ItOpcode::IndexBase: {
                 const auto* index_base = reinterpret_cast<const PM4CmdDrawIndexBase*>(header);
-                regs.index_base_address.base_addr_lo = index_base->addr_lo;
-                regs.index_base_address.base_addr_hi = index_base->addr_hi;
-                pipe_dirty.MarkDrawField(regs, regs.index_base_address);
+                ApplyIndexBase(index_base->addr_lo, index_base->addr_hi);
                 break;
             }
             case PM4ItOpcode::IndexBufferSize: {
-                const auto* index_size = reinterpret_cast<const PM4CmdDrawIndexBufferSize*>(header);
-                regs.num_indices = index_size->num_indices;
-                pipe_dirty.MarkDrawField(regs, regs.num_indices);
+                ApplyIndexBufferSize(
+                    reinterpret_cast<const PM4CmdDrawIndexBufferSize*>(header)->num_indices);
                 break;
             }
             case PM4ItOpcode::SetBase: {

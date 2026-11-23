@@ -3,7 +3,8 @@
 
 #pragma once
 
-#include <span>
+#include <array>
+#include <vector>
 #include "common/types.h"
 
 /// Native renderer groundwork: draws taken from the engine above Gnm (docs/native/draw_lists.md).
@@ -18,10 +19,16 @@
 ///
 /// Step 2, the draw from its capture. At 0x43d480's end (after its draw call, 0x43d562) the
 /// packets it wrote are checked: contiguous, only register sets, index setup, embedded data
-/// (NOPs), the commit's shader prefetches (DMA_DATA) and a last DRAW_INDEX_2. Then the non-NOP packets move into the capture and each
-/// becomes a NOP of its own length; the draw's NOP is the marker (MarkerMagic in its first
-/// data dword). The embedded constants stay where they are, as the V#s point at them. The GPU command thread, at the marker, runs
-/// the capture's packets as an indirect buffer: the same handlers, in stream order.
+/// (NOPs), the commit's shader prefetch (DMA_DATA) and a DRAW_INDEX_2, after which the check
+/// stops. Each packet taken becomes a NOP of its own length, and the draw's is the marker
+/// (MarkerMagic in its first data dword). The embedded constants stay where they are, as the
+/// V#s point at them.
+///
+/// Step 3, a native draw. The capture is no longer packets but a NativeDraw: the register
+/// writes (SH user data and shader registers, context and uconfig registers), index setup and
+/// the draw's parameters. The commit's shader prefetch (DMA_DATA to 0x3022c, which the decoder
+/// skips) is dropped. At the marker, the GPU command thread applies them through the handlers
+/// the decoder uses (Liverpool::Apply*) and draws, in stream order.
 ///
 /// INFAMOUS_NATIVE_DRAWS=1 turns step 1 on, =2 steps 1 and 2. With =2 and
 /// INFAMOUS_AB=native_draws, step 2 is off in every other 10 s window.
@@ -39,8 +46,22 @@ bool Active();
 /// First data dword of a step 2 marker NOP.
 constexpr u32 MarkerMagic = 0x4e445257; // "WRDN"
 
-/// GPU command thread, at a marker NOP: the capture's packets to run in its place (empty if
-/// none). Valid until a later call retires it, long after the indirect buffer ran.
-std::span<const u32> TakeReplay(VAddr marker);
+/// A draw as the engine described it: register writes in order, then the indexed draw.
+struct NativeDraw {
+    enum class Kind : u8 { Sh, Context, Uconfig, IndexType, NumInstances, IndexBase, IndexBufferSize };
+    struct Write {
+        Kind kind;
+        u16 count;   ///< values
+        u32 offset;  ///< register offset in its space (SET_*_REG), else unused
+        u32 first;   ///< index of its first value
+    };
+    std::vector<Write> writes;
+    std::vector<u32> values;
+    std::array<u32, 6> draw{}; ///< the DRAW_INDEX_2 packet
+};
+
+/// GPU command thread, at a marker NOP: the draw to make in its place (null if none). Valid
+/// until a later call retires it, long after it was made.
+const NativeDraw* TakeNativeDraw(VAddr marker);
 
 } // namespace Core::NativeDraws

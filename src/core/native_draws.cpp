@@ -65,12 +65,11 @@ constexpr u32 OpNop = 0x10, OpIndexBase = 0x26, OpDrawIndex2 = 0x27, OpIndexType
 /// The draw being made on this thread: where its packets begin (0 when not converted).
 thread_local VAddr t_begin{};
 
-struct Replay {
-    std::vector<u32> packets;
-};
-/// Step 2 captures by marker address, then retired after their replay.
-std::map<VAddr, std::unique_ptr<Replay>> g_replays;
-std::deque<std::unique_ptr<Replay>> g_retired;
+/// Native draws by marker address, then retired once made.
+std::map<VAddr, std::unique_ptr<NativeDraw>> g_draws;
+std::deque<std::unique_ptr<NativeDraw>> g_retired;
+/// The shader prefetch's destination, skipped by the decoder (liverpool.cpp SkippedDmaData).
+constexpr u32 SkippedDmaDestination = 0x3022c;
 std::mutex g_mutex;
 /// By where their packets begin. Taken out when matched; old ones dropped as the map grows.
 std::map<VAddr, Capture> g_captures;
@@ -171,8 +170,12 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
         return;
     }
     auto* const dwords = reinterpret_cast<u32*>(begin);
-    auto replay = std::make_unique<Replay>();
-    replay->packets.reserve(words);
+    auto draw = std::make_unique<NativeDraw>();
+    const auto add = [&](NativeDraw::Kind kind, u32 offset, const u32* values, u32 count) {
+        draw->writes.push_back({kind, static_cast<u16>(count), offset,
+                                static_cast<u32>(draw->values.size())});
+        draw->values.insert(draw->values.end(), values, values + count);
+    };
     u64 at = 0;
     bool ok = true;
     bool drew = false;
@@ -199,25 +202,51 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
             why = 0x101;
             break;
         }
+        const u32* const body = dwords + at + 1;
         switch (opcode) {
         case OpNop:
             break;
         case OpSetContextReg:
-            if (length < 3 || HintedContextReg(dwords[at + 1] & 0xffff, length - 2)) {
+            if (length < 3 || HintedContextReg(body[0] & 0xffff, length - 2)) {
                 ok = false;
                 why = 0x100;
+                break;
             }
+            add(NativeDraw::Kind::Context, body[0] & 0xffff, body + 1, length - 2);
             break;
         case OpSetShReg:
+            add(NativeDraw::Kind::Sh, body[0] & 0xffff, body + 1, length - 2);
+            break;
         case OpSetUconfigReg:
+            add(NativeDraw::Kind::Uconfig, body[0] & 0xffff, body + 1, length - 2);
+            break;
         case OpIndexType:
+            add(NativeDraw::Kind::IndexType, 0, body, 1);
+            break;
         case OpNumInstances:
+            add(NativeDraw::Kind::NumInstances, 0, body, 1);
+            break;
         case OpIndexBase:
+            add(NativeDraw::Kind::IndexBase, 0, body, 2);
+            break;
         case OpIndexBufferSize:
-        // The binder's commit prefetches the shaders' code with it (0x623630, 0xc0055000).
+            add(NativeDraw::Kind::IndexBufferSize, 0, body, 1);
+            break;
         case OpDmaData:
+            // The binder's commit prefetches the shaders' code (0x623630): skipped by the
+            // decoder, so dropped. Any other DMA leaves the draw as written.
+            if (length != 7 || body[3] != SkippedDmaDestination) {
+                ok = false;
+                why = opcode;
+            }
             break;
         case OpDrawIndex2:
+            if (length != 6) {
+                ok = false;
+                why = opcode;
+                break;
+            }
+            std::copy(dwords + at, dwords + at + 6, draw->draw.begin());
             drew = true;
             draw_at = at;
             break;
@@ -229,7 +258,6 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
             break;
         }
         if (opcode != OpNop) {
-            replay->packets.insert(replay->packets.end(), dwords + at, dwords + at + length);
             hidden.push_back(at);
         }
         at += length;
@@ -248,7 +276,7 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
     {
         std::scoped_lock lock{g_mutex};
         ++g_stats.converted;
-        g_replays[marker] = std::move(replay);
+        g_draws[marker] = std::move(draw);
     }
     // Each packet taken becomes a NOP of its own length, so the embedded data between them is
     // never touched. The draw becomes the marker: its first data dword (max_size, kept in the
@@ -321,7 +349,7 @@ void Report() {
     if (g_replace) {
         LOG_INFO(Core,
                  "Native draws (10 s): {} made into markers, {} left as written (A/B), {} not "
-                 "contiguous, {} with packets not taken; {} markers replayed, {} without capture",
+                 "contiguous, {} with packets not taken; {} native draws made, {} markers without one",
                  stats.converted, stats.left, stats.rejected_span, stats.rejected_packet,
                  stats.replayed, stats.marker_missing);
         std::string why;
@@ -338,23 +366,23 @@ void Report() {
 
 } // Anonymous namespace
 
-std::span<const u32> TakeReplay(VAddr marker) {
+const NativeDraw* TakeNativeDraw(VAddr marker) {
     std::scoped_lock lock{g_mutex};
-    const auto it = g_replays.find(marker);
-    if (it == g_replays.end()) {
+    const auto it = g_draws.find(marker);
+    if (it == g_draws.end()) {
         ++g_stats.marker_missing;
-        return {};
+        return nullptr;
     }
     ++g_stats.replayed;
-    auto replay = std::move(it->second);
-    g_replays.erase(it);
-    const std::span<const u32> packets{replay->packets};
-    // Kept a while: the indirect buffer may be read until its draws are handed over.
-    g_retired.push_back(std::move(replay));
+    auto draw = std::move(it->second);
+    g_draws.erase(it);
+    const NativeDraw* const made = draw.get();
+    // Kept a while after it is made, as the caller reads it.
+    g_retired.push_back(std::move(draw));
     while (g_retired.size() > 16384) {
         g_retired.pop_front();
     }
-    return packets;
+    return made;
 }
 
 bool Active() {

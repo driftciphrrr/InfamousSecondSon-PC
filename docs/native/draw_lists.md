@@ -247,6 +247,23 @@ Step 2 is to issue the captured draws instead of the game's packets. That still 
 - in the stream, one marker packet per captured draw (in place of its user data, index
   buffer and draw packets) that hands the capture to the rasterizer in order.
 
+## Native draws, step 2: drawn from the capture (11-23, built, not yet checked in game)
+
+`INFAMOUS_NATIVE_DRAWS=2`. A second hook, after 0x43d480's draw call (0x43d562), takes the
+packets the call wrote ([dc +0x18 at entry, cb +0x10 now)). If they are contiguous and only
+register sets, index setup, embedded-data NOPs, the binder's shader prefetches (DMA_DATA,
+from 0x623630) and a last DRAW_INDEX_2, the non-NOP packets move into the capture. The range
+then becomes one NOP whose first data dword is the marker (0x4e445257). The embedded
+constants stay in place, as the V#s point at them. At the marker, the GPU command thread runs
+the capture's packets as a nested indirect buffer (CE/DE counters kept). With
+`INFAMOUS_AB=native_draws` step 2 is off in every other window.
+
+The first run took none: every draw also carried the commit's DMA_DATA prefetch, which the
+check didn't accept until now.
+
+The capture still holds the game's own packets for the user data; replacing them with data
+built from the binder's tables is the step after.
+
 ## Next
 
 1. The rest of the constants: the 0x80 block (0x11cde0), and the slot numbers the globals

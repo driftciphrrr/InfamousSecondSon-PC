@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <span>
 #include "common/types.h"
 
 /// Native renderer groundwork: draws taken from the engine above Gnm (docs/native/draw_lists.md).
@@ -15,10 +16,15 @@
 /// thread decodes an indexed draw, it looks for the capture whose packets it is in and checks
 /// that both describe the same draw. Counts are logged every 10 s. Rendering is unchanged.
 ///
-/// Step 2 (not done) drops the game's packets for captured draws and gives the captures to the
-/// rasterizer in their place, in stream order.
+/// Step 2, the draw from its capture. At 0x43d480's end (after its draw call, 0x43d562) the
+/// packets it wrote are checked: contiguous, only register sets, index setup, embedded data
+/// (NOPs), the commit's shader prefetches (DMA_DATA) and a last DRAW_INDEX_2. Then the non-NOP packets move into the capture, and the
+/// range becomes one NOP marker (MarkerMagic in its first data dword). The embedded constants
+/// stay where they are, as the V#s point at them. The GPU command thread, at the marker, runs
+/// the capture's packets as an indirect buffer: the same handlers, in stream order.
 ///
-/// INFAMOUS_NATIVE_DRAWS=1 turns step 1 on.
+/// INFAMOUS_NATIVE_DRAWS=1 turns step 1 on, =2 steps 1 and 2. With =2 and
+/// INFAMOUS_AB=native_draws, step 2 is off in every other 10 s window.
 namespace Core::NativeDraws {
 
 void Install(VAddr eboot_base, u64 eboot_size);
@@ -29,5 +35,12 @@ void OnDecodedDraw(VAddr packet, VAddr index_address, u32 index_count, u32 insta
 
 /// Whether step 1 is on (cheap; for the decoder to skip the call otherwise).
 bool Active();
+
+/// First data dword of a step 2 marker NOP.
+constexpr u32 MarkerMagic = 0x4e445257; // "WRDN"
+
+/// GPU command thread, at a marker NOP: the capture's packets to run in its place (empty if
+/// none). Valid until a later call retires it, long after the indirect buffer ran.
+std::span<const u32> TakeReplay(VAddr marker);
 
 } // namespace Core::NativeDraws

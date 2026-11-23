@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -9,10 +10,13 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 #include <fmt/format.h>
 #include <windows.h>
 #include <xbyak/xbyak.h>
+#include "common/ab_test.h"
 #include "common/logging/log.h"
 #include "core/cpu_patches.h"
 #include "core/native_draws.h"
@@ -21,6 +25,12 @@ namespace Core::NativeDraws {
 namespace {
 
 constexpr u64 InstancedDraw = 0x43d480;
+/// In 0x43d480, right after its draw call (0x623c60): mov rax, [rip + 0x960897] (the stack
+/// guard's address, 0xd9de00), 7 bytes; r12 = the command buffer (dc +0x8).
+constexpr u64 DrawReturn = 0x43d562;
+constexpr u8 DrawReturnBytes[] = {0x48, 0x8b, 0x05, 0x97, 0x08, 0x96, 0x00};
+constexpr u64 StackGuardPointer = 0xd9de00;
+constexpr u64 CbWritePointer = 0x10; ///< in the command buffer (dc +0x8)
 /// push rbp; mov rbp, rsp; push r15 - relocated into the cave.
 constexpr u8 Prologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
 
@@ -44,6 +54,23 @@ struct Capture {
 };
 
 std::atomic<bool> g_active{};
+bool g_replace{};
+VAddr g_base{};
+
+/// PM4 type 3 opcodes (render/amdgpu/pm4_opcodes.h).
+constexpr u32 OpNop = 0x10, OpIndexBase = 0x26, OpDrawIndex2 = 0x27, OpIndexType = 0x2a,
+              OpNumInstances = 0x2f, OpIndexBufferSize = 0x13, OpSetContextReg = 0x69,
+              OpSetShReg = 0x76, OpSetUconfigReg = 0x79, OpDmaData = 0x50;
+
+/// The draw being made on this thread: where its packets begin (0 when not converted).
+thread_local VAddr t_begin{};
+
+struct Replay {
+    std::vector<u32> packets;
+};
+/// Step 2 captures by marker address, then retired after their replay.
+std::map<VAddr, std::unique_ptr<Replay>> g_replays;
+std::deque<std::unique_ptr<Replay>> g_retired;
 std::mutex g_mutex;
 /// By where their packets begin. Taken out when matched; old ones dropped as the map grows.
 std::map<VAddr, Capture> g_captures;
@@ -59,6 +86,15 @@ struct Stats {
     u64 index_differs{};    ///< the nearest capture before it has another index buffer
     u64 dropped{};          ///< captures never matched
     u64 diff_count{}, diff_instances{}, diff_vs{}, diff_ps{};
+    u64 converted{};        ///< step 2: made into a marker
+    u64 left{};             ///< step 2: left as the game wrote them (A/B off half)
+    u64 rejected_span{};    ///< not contiguous (another command buffer chunk) or too long
+    u64 rejected_packet{};  ///< a packet step 2 doesn't take, or no draw last
+    u64 replayed{};         ///< markers the GPU command thread ran
+    u64 marker_missing{};   ///< a marker without its capture
+    /// Step 2 rejections by the packet's opcode (0x100: a hinted context register, 0x101: NOP
+    /// first, 0x102: not type 3, 0x103: runs past the end or after the draw, 0x104: no draw).
+    std::array<u64, 0x105> rejected_by{};
 };
 Stats g_stats;
 std::jthread g_reporter;
@@ -87,6 +123,7 @@ void PS4_SYSV_ABI OnInstancedDraw(u64 object, u64 dc, u64 /*instance_data*/, u64
         .vs_code = program ? ShaderCode(*reinterpret_cast<const VAddr*>(program + ProgramVs)) : 0,
         .ps_code = program ? ShaderCode(*reinterpret_cast<const VAddr*>(program + ProgramPs)) : 0,
     };
+    t_begin = begin;
     std::scoped_lock lock{g_mutex};
     ++g_stats.captured;
     capture.seq = ++g_seq;
@@ -104,6 +141,132 @@ void PS4_SYSV_ABI OnInstancedDraw(u64 object, u64 dc, u64 /*instance_data*/, u64
         }
     }
 }
+
+/// Whether a context register write is one the decoder reads hints after (render target and
+/// depth target setup, ContextRegs::CbColor*Base / Cmask, DbZInfo): those stay in the stream.
+bool HintedContextReg(u32 offset, u32 count) {
+    const u32 end = offset + count;
+    const auto overlaps = [&](u32 lo, u32 hi) { return offset < hi && end > lo; };
+    return overlaps(0x318, 0x390) || overlaps(0x10, 0x18);
+}
+
+/// At 0x43d480's end, after its draw call, on the game's render threads: the packets the call
+/// wrote, [t_begin, the write pointer), become a marker and a capture.
+void PS4_SYSV_ABI OnDrawMade(u64 cb) {
+    const VAddr begin = std::exchange(t_begin, 0);
+    if (!g_replace || begin == 0 || cb == 0) {
+        return;
+    }
+    if (!AB_TEST_ON("native_draws")) {
+        std::scoped_lock lock{g_mutex};
+        ++g_stats.left;
+        return;
+    }
+    const VAddr end = *reinterpret_cast<const VAddr*>(cb + CbWritePointer);
+    const u64 words = (end - begin) / 4;
+    // A new chunk (the write pointer jumped), or more than one NOP can hold.
+    if (end <= begin || (end - begin) % 4 != 0 || words < 4 || words > 0x3000) {
+        std::scoped_lock lock{g_mutex};
+        ++g_stats.rejected_span;
+        return;
+    }
+    auto* const dwords = reinterpret_cast<u32*>(begin);
+    auto replay = std::make_unique<Replay>();
+    replay->packets.reserve(words);
+    u64 at = 0;
+    bool ok = true;
+    bool drew = false;
+    u32 why = 0x104;
+    while (at < words) {
+        const u32 header = dwords[at];
+        if ((header >> 30) != 3) {
+            ok = false;
+            why = 0x102;
+            break;
+        }
+        const u32 length = ((header >> 16) & 0x3fff) + 2;
+        const u32 opcode = (header >> 8) & 0xff;
+        if (at + length > words || drew) {
+            ok = false;
+            why = 0x103;
+            break;
+        }
+        if (at == 0 && opcode == OpNop) {
+            ok = false; // its first data dword would be overwritten by the magic
+            why = 0x101;
+            break;
+        }
+        switch (opcode) {
+        case OpNop:
+            break;
+        case OpSetContextReg:
+            if (length < 3 || HintedContextReg(dwords[at + 1] & 0xffff, length - 2)) {
+                ok = false;
+                why = 0x100;
+            }
+            break;
+        case OpSetShReg:
+        case OpSetUconfigReg:
+        case OpIndexType:
+        case OpNumInstances:
+        case OpIndexBase:
+        case OpIndexBufferSize:
+        // The binder's commit prefetches the shaders' code with it (0x623630, 0xc0055000).
+        case OpDmaData:
+            break;
+        case OpDrawIndex2:
+            drew = true;
+            break;
+        default:
+            ok = false;
+            why = opcode;
+        }
+        if (!ok) {
+            break;
+        }
+        if (opcode != OpNop) {
+            replay->packets.insert(replay->packets.end(), dwords + at, dwords + at + length);
+        }
+        at += length;
+    }
+    if (!ok || !drew || at != words) {
+        std::scoped_lock lock{g_mutex};
+        ++g_stats.rejected_packet;
+        ++g_stats.rejected_by[why];
+        return;
+    }
+    {
+        std::scoped_lock lock{g_mutex};
+        ++g_stats.converted;
+        g_replays[begin] = std::move(replay);
+    }
+    // One NOP over the whole range, its first data dword the marker. Written after the capture
+    // is in, header last: nothing reads the range before the game submits it.
+    dwords[1] = MarkerMagic;
+    dwords[0] = (3u << 30) | ((static_cast<u32>(words) - 2) << 16) | (OpNop << 8);
+}
+
+class ExitCave : public Xbyak::CodeGenerator {
+public:
+    ExitCave(u8* code, size_t size, VAddr guard_pointer, const u8* return_to)
+        : Xbyak::CodeGenerator(size, code) {
+        // Mid-function: rsp is 16-aligned here (the function's frame), so an odd number of
+        // pushes would misalign it. Ten pushes keep it aligned for the call.
+        for (const auto& reg : {rdi, rsi, rdx, rcx, r8, r9, rax, r10, r11, r12}) {
+            push(reg);
+        }
+        mov(rdi, r12);
+        mov(rax, reinterpret_cast<u64>(&OnDrawMade));
+        call(rax);
+        for (const auto& reg : {r12, r11, r10, rax, r9, r8, rcx, rdx, rsi, rdi}) {
+            pop(reg);
+        }
+        // The relocated instruction: mov rax, [rip + disp] with its target made absolute.
+        mov(rax, guard_pointer);
+        mov(rax, qword[rax]);
+        jmp(return_to, T_NEAR);
+    }
+};
 
 class EntryCave : public Xbyak::CodeGenerator {
 public:
@@ -141,9 +304,44 @@ void Report() {
              stats.captured, stats.decoded, stats.matched, stats.mismatched, stats.diff_count,
              stats.diff_instances, stats.diff_vs, stats.diff_ps, stats.index_differs,
              stats.dropped, pending);
+    if (g_replace) {
+        LOG_INFO(Core,
+                 "Native draws (10 s): {} made into markers, {} left as written (A/B), {} not "
+                 "contiguous, {} with packets not taken; {} markers replayed, {} without capture",
+                 stats.converted, stats.left, stats.rejected_span, stats.rejected_packet,
+                 stats.replayed, stats.marker_missing);
+        std::string why;
+        for (u32 i = 0; i < stats.rejected_by.size(); ++i) {
+            if (stats.rejected_by[i] != 0) {
+                why += fmt::format("{}{:#x}: {}", why.empty() ? "" : ", ", i, stats.rejected_by[i]);
+            }
+        }
+        if (!why.empty()) {
+            LOG_INFO(Core, "Native draws: not taken, by opcode: {}", why);
+        }
+    }
 }
 
 } // Anonymous namespace
+
+std::span<const u32> TakeReplay(VAddr marker) {
+    std::scoped_lock lock{g_mutex};
+    const auto it = g_replays.find(marker);
+    if (it == g_replays.end()) {
+        ++g_stats.marker_missing;
+        return {};
+    }
+    ++g_stats.replayed;
+    auto replay = std::move(it->second);
+    g_replays.erase(it);
+    const std::span<const u32> packets{replay->packets};
+    // Kept a while: the indirect buffer may be read until its draws are handed over.
+    g_retired.push_back(std::move(replay));
+    while (g_retired.size() > 16384) {
+        g_retired.pop_front();
+    }
+    return packets;
+}
 
 bool Active() {
     return g_active.load(std::memory_order_relaxed);
@@ -184,7 +382,7 @@ void OnDecodedDraw(VAddr packet, VAddr index_address, u32 index_count, u32 insta
 
 void Install(VAddr eboot_base, u64 eboot_size) {
     const char* env = std::getenv("INFAMOUS_NATIVE_DRAWS");
-    if (!env || env[0] != '1' || Active()) {
+    if (!env || (env[0] != '1' && env[0] != '2') || Active()) {
         return;
     }
     u8* const site = reinterpret_cast<u8*>(eboot_base + InstancedDraw);
@@ -221,8 +419,42 @@ void Install(VAddr eboot_base, u64 eboot_size) {
     std::memcpy(site, patch, sizeof(patch));
     VirtualProtect(site, sizeof(patch), old_protect, &old_protect);
     FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
+    g_replace = env[0] == '2';
+    if (g_replace) {
+        u8* const exit_site = reinterpret_cast<u8*>(eboot_base + DrawReturn);
+        u8* const exit_cave = AllocateTrampolineSpace(exit_site, CaveSize);
+        bool hooked = false;
+        if (std::memcmp(exit_site, DrawReturnBytes, sizeof(DrawReturnBytes)) == 0 && exit_cave) {
+            try {
+                ExitCave gen(exit_cave, CaveSize, eboot_base + StackGuardPointer,
+                             exit_site + sizeof(DrawReturnBytes));
+                const s64 exit_rel =
+                    reinterpret_cast<s64>(exit_cave) - reinterpret_cast<s64>(exit_site + 5);
+                if (exit_rel >= INT32_MIN && exit_rel <= INT32_MAX) {
+                    u8 jump[sizeof(DrawReturnBytes)] = {0xe9, 0, 0, 0, 0, 0x90, 0x90};
+                    const s32 exit_rel32 = static_cast<s32>(exit_rel);
+                    std::memcpy(jump + 1, &exit_rel32, sizeof(exit_rel32));
+                    DWORD exit_protect = 0;
+                    if (VirtualProtect(exit_site, sizeof(jump), PAGE_EXECUTE_READWRITE,
+                                       &exit_protect)) {
+                        std::memcpy(exit_site, jump, sizeof(jump));
+                        VirtualProtect(exit_site, sizeof(jump), exit_protect, &exit_protect);
+                        FlushInstructionCache(GetCurrentProcess(), exit_site, sizeof(jump));
+                        hooked = true;
+                    }
+                }
+            } catch (const Xbyak::Error&) {
+            }
+        }
+        if (!hooked) {
+            LOG_WARNING(Core, "Native draws: the draw's end not hooked, step 2 off");
+            g_replace = false;
+        }
+    }
+    g_base = eboot_base;
     g_active.store(true, std::memory_order_relaxed);
-    LOG_INFO(Core, "Native draws: capturing the instanced draw at {:#x}", eboot_base + InstancedDraw);
+    LOG_INFO(Core, "Native draws: capturing the instanced draw at {:#x}{}",
+             eboot_base + InstancedDraw, g_replace ? ", drawn from its capture (step 2)" : "");
     g_reporter = std::jthread{[](std::stop_token token) {
         while (!token.stop_requested()) {
             std::this_thread::sleep_for(std::chrono::seconds{10});

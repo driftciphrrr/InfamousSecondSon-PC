@@ -363,9 +363,9 @@ bool HintedContextReg(u32 offset, u32 count) {
 /// wrote, [t_begin, the write pointer), become a marker and a capture.
 /// Step 4c: puts the game's command buffer back and writes, at its write pointer, the native
 /// draw's marker (`native`) or a raw marker naming the window's packets [window, used_end).
-void EndRedirect(const Redirect& redirect, VAddr used_end, bool native, VAddr native_draw) {
+void EndRedirect(const Redirect& redirect, VAddr used_end, bool native) {
     auto* const out = reinterpret_cast<u32*>(redirect.cur);
-    const VAddr address = native ? native_draw : redirect.window;
+    const VAddr address = redirect.window;
     out[0] = (3u << 30) | ((MarkerWords - 2) << 16) | (OpNop << 8);
     out[1] = native ? MarkerMagic : MarkerMagicRaw;
     out[2] = static_cast<u32>(address);
@@ -385,7 +385,6 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
     // Mode 3: the command buffer is the game's again whatever happens below; until a native
     // draw is stored, the window's packets are what the stream runs (a raw marker).
     bool native = false;
-    VAddr native_draw = 0;
     VAddr used_end = 0;
     if (redirect.active) {
         used_end = *reinterpret_cast<const VAddr*>(redirect.cb + CbWritePointer);
@@ -410,13 +409,12 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
         const Redirect& redirect;
         const VAddr& end;
         const bool& native;
-        const VAddr& native_draw;
         ~Finish() {
             if (redirect.active) {
-                EndRedirect(redirect, end, native && !redirect.raw_only, native_draw);
+                EndRedirect(redirect, end, native && !redirect.raw_only);
             }
         }
-    } finish{redirect, used_end, native, native_draw};
+    } finish{redirect, used_end, native};
     if (!g_replace || begin == 0 || cb == 0) {
         return;
     }
@@ -435,18 +433,23 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
         return;
     }
     auto* const dwords = reinterpret_cast<u32*>(begin);
-    auto draw = std::make_unique<NativeDraw>();
-    const auto add = [&](NativeDraw::Kind kind, u32 offset, const u32* values, u32 count) {
-        draw->writes.push_back({kind, static_cast<u16>(count), offset,
-                                static_cast<u32>(draw->values.size())});
-        draw->values.insert(draw->values.end(), values, values + count);
+    // The checks read the draw as a NativeDraw; the draw itself needs none (see the marker).
+    auto draw = g_check ? std::make_unique<NativeDraw>() : nullptr;
+    u32 kind = 0; // the packet's HiddenKind
+    const auto add = [&](NativeDraw::Kind k, u32 offset, const u32* values, u32 count) {
+        kind = static_cast<u32>(k);
+        if (draw) {
+            draw->writes.push_back({k, static_cast<u16>(count), offset,
+                                    static_cast<u32>(draw->values.size())});
+            draw->values.insert(draw->values.end(), values, values + count);
+        }
     };
     u64 at = 0;
     bool ok = true;
     bool drew = false;
     u32 why = 0x104;
     u64 draw_at = 0;
-    std::vector<u64> hidden; ///< the packets taken, by dword offset
+    std::vector<std::pair<u64, u32>> hidden; ///< the packets taken: dword offset, HiddenKind
     while (at < words) {
         const u32 header = dwords[at];
         if ((header >> 30) != 3) {
@@ -504,6 +507,7 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
                 ok = false;
                 why = opcode;
             }
+            kind = HiddenDmaSkip;
             break;
         case OpDrawIndex2:
             if (length != 6) {
@@ -511,7 +515,10 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
                 why = opcode;
                 break;
             }
-            std::copy(dwords + at, dwords + at + 6, draw->draw.begin());
+            if (draw) {
+                std::copy(dwords + at, dwords + at + 6, draw->draw.begin());
+            }
+            kind = HiddenDraw;
             drew = true;
             draw_at = at;
             break;
@@ -523,13 +530,22 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
             break;
         }
         if (opcode != OpNop) {
-            hidden.push_back(at);
+            hidden.emplace_back(at, kind);
         }
         at += length;
         // What the call writes after its draw stays in the stream, after the marker.
         if (drew) {
             break;
         }
+    }
+    // The marker is the draw's trailing NOP (HLE sceGnmDrawIndex always writes one, 4 dwords):
+    // in mode 2 it must be there.
+    const bool trailing_nop = at + 4 <= words && (dwords[at] >> 30) == 3 &&
+                              ((dwords[at] >> 8) & 0xff) == OpNop &&
+                              ((dwords[at] >> 16) & 0x3fff) >= 2;
+    if (ok && drew && !redirect.active && !trailing_nop) {
+        ok = false;
+        why = 0x104;
     }
     // In the window nothing runs but the native draw: what follows its draw must be NOPs.
     if (ok && drew && redirect.active) {
@@ -658,22 +674,23 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
         }
     }
     g_converted.fetch_add(1, std::memory_order_relaxed);
-    // The marker carries the draw: the GPU command thread takes it from there and frees it.
-    native_draw = reinterpret_cast<VAddr>(draw.release());
+    // Each packet taken becomes a NOP of its own length, its kind tagged in the header's
+    // reserved bits; its body stays where it is, as does the embedded data between them. The
+    // marker names where they begin, and the GPU command thread makes the draw from them there:
+    // nothing is kept outside the command buffer, so a command buffer run twice works too.
+    for (const auto& [at_packet, packet_kind] : hidden) {
+        const u32 header = dwords[at_packet];
+        dwords[at_packet] = (header & 0xffff0000u) | (OpNop << 8) | HiddenFlag |
+                            (packet_kind << HiddenKindShift);
+    }
     if (redirect.active) {
         native = true; // the marker, written as the command buffer is put back
         return;
     }
-    // Each packet taken becomes a NOP of its own length, so the embedded data between them is
-    // never touched. The draw becomes the marker: its first data dword (max_size, kept in the
-    // capture) the magic. Nothing reads the range before the game submits it.
-    for (const u64 at_packet : hidden) {
-        const u32 header = dwords[at_packet];
-        dwords[at_packet] = (header & 0xffff0000u) | (OpNop << 8);
-    }
-    dwords[draw_at + 1] = MarkerMagic;
-    dwords[draw_at + 2] = static_cast<u32>(native_draw);
-    dwords[draw_at + 3] = static_cast<u32>(native_draw >> 32);
+    auto* const marker = dwords + at; // the trailing NOP
+    marker[1] = MarkerMagic;
+    marker[2] = static_cast<u32>(begin);
+    marker[3] = static_cast<u32>(begin >> 32);
 }
 
 class ExitCave : public Xbyak::CodeGenerator {
@@ -776,10 +793,8 @@ void Report() {
 
 } // Anonymous namespace
 
-std::unique_ptr<NativeDraw> TakeNativeDraw(u32 address_lo, u32 address_hi) {
+void CountMade() {
     g_made.fetch_add(1, std::memory_order_relaxed);
-    return std::unique_ptr<NativeDraw>{
-        reinterpret_cast<NativeDraw*>(VAddr{address_lo} | (VAddr{address_hi} << 32))};
 }
 
 bool Checking() {

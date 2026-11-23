@@ -70,9 +70,17 @@ struct NativeDraw {
     std::array<u32, 6> draw{}; ///< the DRAW_INDEX_2 packet
 };
 
-/// GPU command thread, at a marker NOP: the draw it carries (data dwords 1-2), now the
-/// caller's.
-std::unique_ptr<NativeDraw> TakeNativeDraw(u32 address_lo, u32 address_hi);
+/// A packet a native draw took: its header is a NOP with HiddenFlag and its kind (a
+/// NativeDraw::Kind, HiddenDmaSkip or HiddenDraw) at HiddenKindShift; its body is untouched.
+/// The marker (a NOP: MarkerMagic, then the address its packets begin at) has the GPU command
+/// thread walk them from there, apply the hidden ones and draw at the HiddenDraw.
+constexpr u32 HiddenFlag = 0x80;
+constexpr u32 HiddenKindShift = 3;
+constexpr u32 HiddenDmaSkip = 7;
+constexpr u32 HiddenDraw = 8;
+
+/// GPU command thread: a native draw was made (counted for the log).
+void CountMade();
 
 /// Whether the per-draw checks run (steps 1, 4a, 4b: INFAMOUS_NATIVE_DRAWS_CHECK=1, or =1).
 bool Checking();

@@ -1075,35 +1075,58 @@ void Liverpool::ApplyIndexBufferSize(u32 num_indices) {
     pipe_dirty.MarkDrawField(regs, regs.num_indices);
 }
 
-void Liverpool::MakeNativeDraw(const Core::NativeDraws::NativeDraw& draw, uintptr_t base_addr) {
-    using Kind = Core::NativeDraws::NativeDraw::Kind;
-    for (const auto& write : draw.writes) {
-        const u32* const values = draw.values.data() + write.first;
-        switch (write.kind) {
-        case Kind::Sh:
-            ApplyShRegs(write.offset, values, write.count);
-            break;
-        case Kind::Context:
-            ApplyContextRegs(write.offset, values, write.count, nullptr);
-            break;
-        case Kind::Uconfig:
-            ApplyUconfigRegs(write.offset, values, write.count);
-            break;
-        case Kind::IndexType:
-            ApplyIndexType(values[0]);
-            break;
-        case Kind::NumInstances:
-            ApplyNumInstances(values[0]);
-            break;
-        case Kind::IndexBase:
-            ApplyIndexBase(values[0], values[1]);
-            break;
-        case Kind::IndexBufferSize:
-            ApplyIndexBufferSize(values[0]);
-            break;
+void Liverpool::MakeNativeDraw(const u32* packets, uintptr_t base_addr) {
+    namespace ND = Core::NativeDraws;
+    using Kind = ND::NativeDraw::Kind;
+    // The call's packets as written, the ones taken hidden as tagged NOPs, up to its draw.
+    for (u32 walked = 0; walked < 0x3000;) {
+        const u32 header = packets[0];
+        if ((header >> 30) != 3) {
+            LOG_ERROR(Render, "Native draw: not a type 3 packet at {}", fmt::ptr(packets));
+            return;
         }
+        const u32 length = ((header >> 16) & 0x3fff) + 2;
+        const u32 opcode = (header >> 8) & 0xff;
+        if (opcode == static_cast<u32>(PM4ItOpcode::Nop) && (header & ND::HiddenFlag) != 0) {
+            const u32* const body = packets + 1;
+            const u32 values = length - 2;
+            switch ((header >> ND::HiddenKindShift) & 0xf) {
+            case static_cast<u32>(Kind::Sh):
+                ApplyShRegs(body[0] & 0xffff, body + 1, values);
+                break;
+            case static_cast<u32>(Kind::Context):
+                ApplyContextRegs(body[0] & 0xffff, body + 1, values, nullptr);
+                break;
+            case static_cast<u32>(Kind::Uconfig):
+                ApplyUconfigRegs(body[0] & 0xffff, body + 1, values);
+                break;
+            case static_cast<u32>(Kind::IndexType):
+                ApplyIndexType(body[0]);
+                break;
+            case static_cast<u32>(Kind::NumInstances):
+                ApplyNumInstances(body[0]);
+                break;
+            case static_cast<u32>(Kind::IndexBase):
+                ApplyIndexBase(body[0], body[1]);
+                break;
+            case static_cast<u32>(Kind::IndexBufferSize):
+                ApplyIndexBufferSize(body[0]);
+                break;
+            case ND::HiddenDmaSkip:
+                break;
+            case ND::HiddenDraw:
+                ND::CountMade();
+                ApplyDrawIndex2(*reinterpret_cast<const PM4CmdDrawIndex2*>(packets), base_addr);
+                return;
+            default:
+                LOG_ERROR(Render, "Native draw: unknown hidden packet at {}", fmt::ptr(packets));
+                return;
+            }
+        }
+        packets += length;
+        walked += length;
     }
-    ApplyDrawIndex2(*reinterpret_cast<const PM4CmdDrawIndex2*>(draw.draw.data()), base_addr);
+    LOG_ERROR(Render, "Native draw: no draw found");
 }
 
 /// `draw` is the packet in the stream, or a native draw's copy of one.
@@ -1206,10 +1229,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // the handlers the packets would have gone to.
                 if (nop->data_block[0] == Core::NativeDraws::MarkerMagic &&
                     Core::NativeDraws::Active()) [[unlikely]] {
-                    if (const auto draw = Core::NativeDraws::TakeNativeDraw(nop->data_block[1],
-                                                                          nop->data_block[2])) {
-                        MakeNativeDraw(*draw, base_addr);
-                    }
+                    MakeNativeDraw(reinterpret_cast<const u32*>(
+                                       u64{nop->data_block[1]} | (u64{nop->data_block[2]} << 32)),
+                                   base_addr);
                     break;
                 }
                 // Packets the native draw path left in its ring: run as an indirect buffer,

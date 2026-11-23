@@ -352,9 +352,23 @@ checks. Now:
   marker and frees it;
 - counters are atomics.
 
-Not yet rerun.
+**Third `=2` run (11-23): fps fixed, then a crash.** With native draws 76.2 / 74.7 fps against
+77.7 / 76.3 without: the overhead is gone. About a minute in, the GPU command thread hit a
+type 0 packet (garbage). The marker carried a heap pointer that the GPU command thread freed
+once it made the draw. A command buffer run twice then followed a freed pointer.
 
-Steps 4c (`=3`) is still unrun. Check `=2` first (it covers steps 2, 3, 4a
+Now nothing lives outside the command buffer. Each packet taken becomes a NOP tagged in its
+header's reserved bits 2-7 (bit 7 hidden, bits 3-6 its kind); its body stays in place,
+the DRAW_INDEX_2 included. The marker is the draw's trailing NOP (HLE sceGnmDrawIndex always
+writes one): MarkerMagic, then the address the call's packets begin at. At the marker the
+GPU command thread walks from there, applies the tagged packets and draws
+(`Liverpool::MakeNativeDraw`). A command buffer run twice draws twice, and no draw allocates
+anything. In mode 3 the window's packets are tagged the same way, and the marker names the
+window. Not yet rerun.
+
+Step 4c (`=3`) is still unrun. Its window is reused after 4 frames, so a command buffer run
+again after that would read other packets: mode 3 isn't safe for command buffers the game
+keeps and runs again. Check `=2` first (it covers steps 2, 3, 4a
 and 4b), and `=3` only once that is clean. The ring takes 96 MB of the game's direct memory
 (logged with the total), so watch for the game's own allocations failing.
 

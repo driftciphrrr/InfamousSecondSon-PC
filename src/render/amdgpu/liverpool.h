@@ -291,8 +291,8 @@ private:
     void ApplyIndexBase(u32 addr_lo, u32 addr_hi);
     void ApplyIndexBufferSize(u32 num_indices);
     void ApplyDrawIndex2(const PM4CmdDrawIndex2& draw, uintptr_t base_addr);
-    /// A native draw's register writes, then its draw.
-    void MakeNativeDraw(const Core::NativeDraws::NativeDraw& draw, uintptr_t base_addr);
+    /// A native draw from the packets it hid in place, starting at `packets` (core/native_draws.h).
+    void MakeNativeDraw(const u32* packets, uintptr_t base_addr);
     /// Tells the rasterizer, before it gets there, which compute shaders the dispatches of a
     /// command buffer will run, starting from the compute state `state`, so their translation
     /// and pipelines are started ahead (Rasterizer::PrefetchCompute).

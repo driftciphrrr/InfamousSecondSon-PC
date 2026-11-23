@@ -278,9 +278,26 @@ the GPU command thread applies the writes through `Liverpool::Apply*`, the handl
 decoder's own SET_*_REG, INDEX_* and DRAW_INDEX_2 cases now call, then draws. Nothing about
 the draw is decoded from PM4 any more.
 
-Next: fill the NativeDraw from the engine's own data (program, binder tables, mesh part,
-instance data) at 0x43d480's entry instead of from the packets the call writes. Then the
-game's Gnm calls for these draws can be skipped, not just hidden.
+## Native draws, step 4a: the draw from the engine's data, checked field by field (11-23, built)
+
+Skipping the game's Gnm calls needs every field built from engine data to be proven equal to
+what the call writes. With `INFAMOUS_NATIVE_DRAWS=2`, 0x43d480's entry now builds, from the
+program's Gnmx structs, the mesh part and the arguments:
+
+- VS: SPI_SHADER_PGM_LO/HI_VS, RSRC1/2 (struct words 2-5), SPI_VS_OUT_CONFIG, SPI_SHADER_POS_FORMAT, PA_CL_VS_OUT_CNTL (words 6-8);
+- PS: SPI_SHADER_PGM_LO/HI_PS, RSRC1/2, SPI_SHADER_Z_FORMAT, SPI_SHADER_COL_FORMAT, SPI_PS_INPUT_ENA/ADDR, SPI_PS_IN_CONTROL, SPI_BARYC_CNTL, DB_SHADER_CONTROL, CB_SHADER_MASK (words 2-13; the Gnmx PsStageRegisters order, not yet confirmed past word 7);
+- VGT_PRIMITIVE_TYPE = 4 (0x623740(cb, 4)), the instance count, the index buffer and count.
+
+At the end, each field is compared with what the call's packets wrote, and logged every 10 s
+as equal / different / not written by the call. A shader register is only written on a
+group's first draw, when the binder's commit finds it dirty. A field that is always equal
+when written can be built from engine data; one that differs shows a wrong assumption (word
+order, or the emulator's shader patching).
+
+**4b**, after: the user data. The direct SGPR values and flat tables come from the binder's
+offset tables and the bound resources (material block, mesh part V#s, the constant blocks).
+The constant blocks need guest memory the GPU can read, as the game takes them from its
+command buffer. Then 0x43d480 can return without calling Gnm at all.
 
 ## Next
 

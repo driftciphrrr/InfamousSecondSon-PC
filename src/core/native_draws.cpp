@@ -9,6 +9,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <optional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -65,6 +66,69 @@ constexpr u32 OpNop = 0x10, OpIndexBase = 0x26, OpDrawIndex2 = 0x27, OpIndexType
 /// The draw being made on this thread: where its packets begin (0 when not converted).
 thread_local VAddr t_begin{};
 
+/// Step 4a: a register as the engine's data says the draw sets it, built at 0x43d480's entry
+/// and compared at its end with what the call's packets wrote.
+struct Expected {
+    NativeDraw::Kind kind;
+    u32 offset;
+    u32 value;
+};
+/// Gnmx VsShader / PsShader register words (after common data and a reserved dword) and the
+/// registers they go to: SH offsets from 0x2c00, context from 0xa000.
+struct ShaderField {
+    const char* name;
+    NativeDraw::Kind kind;
+    u32 offset;
+    u32 word;
+};
+constexpr ShaderField VsFields[] = {
+    {"VS PGM_LO", NativeDraw::Kind::Sh, 0x48, 2},
+    {"VS PGM_HI", NativeDraw::Kind::Sh, 0x49, 3},
+    {"VS RSRC1", NativeDraw::Kind::Sh, 0x4a, 4},
+    {"VS RSRC2", NativeDraw::Kind::Sh, 0x4b, 5},
+    {"SPI_VS_OUT_CONFIG", NativeDraw::Kind::Context, 0x1b1, 6},
+    {"SPI_SHADER_POS_FORMAT", NativeDraw::Kind::Context, 0x1c3, 7},
+    {"PA_CL_VS_OUT_CNTL", NativeDraw::Kind::Context, 0x207, 8},
+};
+constexpr ShaderField PsFields[] = {
+    {"PS PGM_LO", NativeDraw::Kind::Sh, 0x08, 2},
+    {"PS PGM_HI", NativeDraw::Kind::Sh, 0x09, 3},
+    {"PS RSRC1", NativeDraw::Kind::Sh, 0x0a, 4},
+    {"PS RSRC2", NativeDraw::Kind::Sh, 0x0b, 5},
+    {"SPI_SHADER_Z_FORMAT", NativeDraw::Kind::Context, 0x1c4, 6},
+    {"SPI_SHADER_COL_FORMAT", NativeDraw::Kind::Context, 0x1c5, 7},
+    {"SPI_PS_INPUT_ENA", NativeDraw::Kind::Context, 0x1b3, 8},
+    {"SPI_PS_INPUT_ADDR", NativeDraw::Kind::Context, 0x1b4, 9},
+    {"SPI_PS_IN_CONTROL", NativeDraw::Kind::Context, 0x1b6, 10},
+    {"SPI_BARYC_CNTL", NativeDraw::Kind::Context, 0x1b8, 11},
+    {"DB_SHADER_CONTROL", NativeDraw::Kind::Context, 0x203, 12},
+    {"CB_SHADER_MASK", NativeDraw::Kind::Context, 0x08f, 13},
+};
+/// The other fields compared: the primitive type 0x43d480 sets (0x623740(cb, 4): a triangle
+/// list to VGT_PRIMITIVE_TYPE), the instance count, and the draw's index buffer and count.
+enum ExtraField : u32 { PrimType, Instances, IndexAddress, IndexCount, NumExtra };
+constexpr const char* ExtraNames[] = {"VGT_PRIMITIVE_TYPE", "instances", "index address",
+                                      "index count"};
+constexpr size_t NumFields = std::size(VsFields) + std::size(PsFields) + NumExtra;
+
+struct ExpectedDraw {
+    bool valid{};
+    std::array<u32, std::size(VsFields)> vs{};
+    std::array<u32, std::size(PsFields)> ps{};
+    u32 instances{};
+    VAddr index_address{};
+    u32 index_count{};
+};
+thread_local ExpectedDraw t_expected{};
+
+/// Per field: written by the call and equal, written and different, not written by the call
+/// (set before it, by an earlier draw of the group).
+struct FieldStats {
+    u64 equal{};
+    u64 differ{};
+    u64 absent{};
+};
+
 /// Native draws by marker address, then retired once made.
 std::map<VAddr, std::unique_ptr<NativeDraw>> g_draws;
 std::deque<std::unique_ptr<NativeDraw>> g_retired;
@@ -91,6 +155,7 @@ struct Stats {
     u64 rejected_packet{};  ///< a packet step 2 doesn't take, or no draw last
     u64 replayed{};         ///< markers the GPU command thread ran
     u64 marker_missing{};   ///< a marker without its capture
+    std::array<FieldStats, NumFields> fields{};
     /// Step 2 rejections by the packet's opcode (0x100: a hinted context register, 0x101: a body
     /// reading as a NOP payload, 0x102: not type 3, 0x103: runs past the write pointer, 0x104: no draw).
     std::array<u64, 0x105> rejected_by{};
@@ -123,6 +188,23 @@ void PS4_SYSV_ABI OnInstancedDraw(u64 object, u64 dc, u64 /*instance_data*/, u64
         .ps_code = program ? ShaderCode(*reinterpret_cast<const VAddr*>(program + ProgramPs)) : 0,
     };
     t_begin = begin;
+    t_expected = {};
+    if (g_replace && program != 0) {
+        const VAddr vs = *reinterpret_cast<const VAddr*>(program + ProgramVs);
+        const VAddr ps = *reinterpret_cast<const VAddr*>(program + ProgramPs);
+        if (vs != 0 && ps != 0) {
+            t_expected.valid = true;
+            for (size_t i = 0; i < std::size(VsFields); ++i) {
+                t_expected.vs[i] = reinterpret_cast<const u32*>(vs)[VsFields[i].word];
+            }
+            for (size_t i = 0; i < std::size(PsFields); ++i) {
+                t_expected.ps[i] = reinterpret_cast<const u32*>(ps)[PsFields[i].word];
+            }
+            t_expected.instances = capture.instances;
+            t_expected.index_address = capture.index_address;
+            t_expected.index_count = capture.index_count;
+        }
+    }
     std::scoped_lock lock{g_mutex};
     ++g_stats.captured;
     capture.seq = ++g_seq;
@@ -273,8 +355,46 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
         return;
     }
     const VAddr marker = begin + draw_at * 4;
+    // Step 4a: what the engine's data says against what the call wrote, field by field.
+    std::array<int, NumFields> verdict{}; // 0 absent, 1 equal, 2 differ
+    const ExpectedDraw expected = std::exchange(t_expected, {});
+    if (expected.valid) {
+        const auto written = [&](NativeDraw::Kind kind, u32 offset) -> std::optional<u32> {
+            std::optional<u32> last;
+            for (const auto& write : draw->writes) {
+                if (write.kind == kind && offset >= write.offset &&
+                    offset < write.offset + write.count) {
+                    last = draw->values[write.first + (offset - write.offset)];
+                }
+            }
+            return last;
+        };
+        const auto judge = [](std::optional<u32> got, u32 want) {
+            return !got ? 0 : *got == want ? 1 : 2;
+        };
+        size_t f = 0;
+        for (size_t i = 0; i < std::size(VsFields); ++i, ++f) {
+            verdict[f] = judge(written(VsFields[i].kind, VsFields[i].offset), expected.vs[i]);
+        }
+        for (size_t i = 0; i < std::size(PsFields); ++i, ++f) {
+            verdict[f] = judge(written(PsFields[i].kind, PsFields[i].offset), expected.ps[i]);
+        }
+        verdict[f + PrimType] = judge(written(NativeDraw::Kind::Uconfig, 0x242), 4);
+        verdict[f + Instances] =
+            judge(written(NativeDraw::Kind::NumInstances, 0), expected.instances);
+        const VAddr index_address =
+            (VAddr{draw->draw[2]} & ~VAddr{1}) | (VAddr{draw->draw[3] & 0xff} << 32);
+        verdict[f + IndexAddress] = index_address == expected.index_address ? 1 : 2;
+        verdict[f + IndexCount] = draw->draw[4] == expected.index_count ? 1 : 2;
+    }
     {
         std::scoped_lock lock{g_mutex};
+        if (expected.valid) {
+            for (size_t i = 0; i < NumFields; ++i) {
+                auto& field = g_stats.fields[i];
+                (verdict[i] == 0 ? field.absent : verdict[i] == 1 ? field.equal : field.differ)++;
+            }
+        }
         ++g_stats.converted;
         g_draws[marker] = std::move(draw);
     }
@@ -361,6 +481,19 @@ void Report() {
         if (!why.empty()) {
             LOG_INFO(Core, "Native draws: not taken, by opcode: {}", why);
         }
+        std::string fields;
+        for (size_t i = 0; i < NumFields; ++i) {
+            const char* name = i < std::size(VsFields) ? VsFields[i].name
+                               : i < std::size(VsFields) + std::size(PsFields)
+                                   ? PsFields[i - std::size(VsFields)].name
+                                   : ExtraNames[i - std::size(VsFields) - std::size(PsFields)];
+            const auto& field = stats.fields[i];
+            fields += fmt::format("{}{} {}/{}/{}", i ? ", " : "", name, field.equal, field.differ,
+                                  field.absent);
+        }
+        LOG_INFO(Core, "Native draws: from the engine's data against the call's packets "
+                       "(equal/different/not written by the call): {}",
+                 fields);
     }
 }
 

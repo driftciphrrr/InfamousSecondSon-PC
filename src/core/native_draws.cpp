@@ -20,6 +20,8 @@
 #include "common/ab_test.h"
 #include "common/logging/log.h"
 #include "core/cpu_patches.h"
+#include "common/perf_profiler.h"
+#include "core/memory.h"
 #include "core/native_draws.h"
 
 namespace Core::NativeDraws {
@@ -56,6 +58,89 @@ struct Capture {
 
 std::atomic<bool> g_active{};
 bool g_replace{};
+/// Step 4c (mode 3): the call writes into a ring of guest memory, not the game's command buffer.
+bool g_redirect{};
+
+/// Step 4c: guest memory the GPU reads, one slot a game render thread. A call's packets,
+/// embedded constants and binder tables land in a 64 KB window of its thread's slot; the
+/// game's command buffer gets a 5-dword marker: a native draw's, or a raw one naming the
+/// window's packets for the decoder to run there.
+constexpr u64 RingSlots = 12;
+constexpr u64 SlotSize = 8_MB;
+constexpr u64 WindowSize = 64_KB;
+/// A slot isn't reused within this many frames of its last use from its start.
+constexpr u64 MinFramesPerWrap = 4;
+std::once_flag g_ring_once;
+VAddr g_ring{};
+std::atomic<u32> g_next_slot{};
+struct Slot {
+    u32 index = ~0u;
+    u64 offset{};
+    u64 wrap_frame{};
+};
+thread_local Slot t_slot{};
+struct Redirect {
+    bool active{};
+    VAddr cb{};
+    VAddr cur{};       ///< the game's write pointer at entry
+    VAddr end{};       ///< the game's end pointer at entry
+    VAddr window{};
+    u64 window_reserved{}; ///< set when the whole window must stay reserved
+    bool raw_only{};       ///< the window's packets run as written
+};
+thread_local Redirect t_redirect{};
+constexpr u64 CbEndPointer = 0x8; ///< in the command buffer (dc +0x8)
+constexpr u64 BinderCb = 0xc090;  ///< the binder's command buffer
+constexpr u32 MarkerWords = 5;
+
+void MapRing() {
+    auto* memory = Core::Memory::Instance();
+    const u64 size = RingSlots * SlotSize;
+    // From the game's own direct memory: 96 MB fewer for it. Logged, so a later allocation
+    // failure of the game's can be told apart.
+    const PAddr phys = memory->Allocate(0, memory->GetTotalDirectSize(), size, 64_KB, 0);
+    LOG_INFO(Core, "Native draws: {} MB of the game's {} MB of direct memory for the ring",
+             size >> 20, memory->GetTotalDirectSize() >> 20);
+    if (phys == static_cast<PAddr>(-1)) {
+        LOG_WARNING(Core, "Native draws: no direct memory for the ring, step 4c off");
+        return;
+    }
+    void* addr = nullptr;
+    if (memory->MapMemory(&addr, 0, size,
+                          Core::MemoryProt::CpuReadWrite | Core::MemoryProt::GpuRead,
+                          Core::MemoryMapFlags::NoFlags, Core::VMAType::Direct,
+                          "native draws ring", false, phys, 64_KB) != 0 ||
+        addr == nullptr) {
+        LOG_WARNING(Core, "Native draws: the ring not mapped, step 4c off");
+        return;
+    }
+    g_ring = reinterpret_cast<VAddr>(addr);
+    LOG_INFO(Core, "Native draws: ring of {} MB at {:#x}", size >> 20, g_ring);
+}
+
+/// A window in this thread's slot, or 0 (no slot, or it would wrap too soon).
+VAddr TakeWindow() {
+    std::call_once(g_ring_once, MapRing);
+    if (g_ring == 0) {
+        return 0;
+    }
+    if (t_slot.index == ~0u) {
+        t_slot.index = g_next_slot.fetch_add(1);
+        t_slot.wrap_frame = Common::Perf::FrameNumber();
+    }
+    if (t_slot.index >= RingSlots) {
+        return 0;
+    }
+    if (t_slot.offset + WindowSize > SlotSize) {
+        const u64 frame = Common::Perf::FrameNumber();
+        if (frame < t_slot.wrap_frame + MinFramesPerWrap) {
+            return 0;
+        }
+        t_slot.offset = 0;
+        t_slot.wrap_frame = frame;
+    }
+    return g_ring + t_slot.index * SlotSize + t_slot.offset;
+}
 VAddr g_base{};
 
 /// PM4 type 3 opcodes (render/amdgpu/pm4_opcodes.h).
@@ -153,6 +238,8 @@ struct FieldStats {
 
 /// Native draws by marker address, then retired once made.
 std::map<VAddr, std::unique_ptr<NativeDraw>> g_draws;
+/// Their order, oldest first: markers never reached (a dropped command buffer) don't pile up.
+std::deque<VAddr> g_draw_order;
 std::deque<std::unique_ptr<NativeDraw>> g_retired;
 /// The shader prefetch's destination, skipped by the decoder (liverpool.cpp SkippedDmaData).
 constexpr u32 SkippedDmaDestination = 0x3022c;
@@ -211,6 +298,21 @@ void PS4_SYSV_ABI OnInstancedDraw(u64 object, u64 dc, u64 /*instance_data*/, u64
         .ps_code = program ? ShaderCode(*reinterpret_cast<const VAddr*>(program + ProgramPs)) : 0,
     };
     t_begin = begin;
+    t_redirect = {};
+    if (g_redirect && g_replace && AB_TEST_ON("native_draws")) {
+        const VAddr cb = dc + 0x8;
+        const VAddr binder_cb = *reinterpret_cast<const VAddr*>(cb + BinderInCb + BinderCb);
+        const VAddr end = *reinterpret_cast<const VAddr*>(cb + CbEndPointer);
+        // The binder must write to this command buffer, and the marker must fit in it.
+        if (binder_cb == cb && end >= begin + MarkerWords * 4) {
+            if (const VAddr window = TakeWindow()) {
+                t_redirect = {true, cb, begin, end, window};
+                *reinterpret_cast<VAddr*>(cb + CbWritePointer) = window;
+                *reinterpret_cast<VAddr*>(cb + CbEndPointer) = window + WindowSize;
+                t_begin = window;
+            }
+        }
+    }
     t_expected = {};
     if (g_replace && program != 0) {
         const VAddr vs = *reinterpret_cast<const VAddr*>(program + ProgramVs);
@@ -256,17 +358,71 @@ bool HintedContextReg(u32 offset, u32 count) {
 
 /// At 0x43d480's end, after its draw call, on the game's render threads: the packets the call
 /// wrote, [t_begin, the write pointer), become a marker and a capture.
+/// Step 4c: puts the game's command buffer back and writes, at its write pointer, the native
+/// draw's marker (`native`) or a raw marker naming the window's packets [window, used_end).
+void EndRedirect(const Redirect& redirect, VAddr used_end, bool native) {
+    auto* const out = reinterpret_cast<u32*>(redirect.cur);
+    out[0] = (3u << 30) | ((MarkerWords - 2) << 16) | (OpNop << 8);
+    out[1] = native ? MarkerMagic : MarkerMagicRaw;
+    out[2] = static_cast<u32>(redirect.window);
+    out[3] = static_cast<u32>(redirect.window >> 32);
+    out[4] = native ? 0 : static_cast<u32>((used_end - redirect.window) / 4);
+    *reinterpret_cast<VAddr*>(redirect.cb + CbWritePointer) = redirect.cur + MarkerWords * 4;
+    *reinterpret_cast<VAddr*>(redirect.cb + CbEndPointer) = redirect.end;
+    // What the call used of the window stays until the slot comes round again.
+    t_slot.offset += redirect.window_reserved != 0
+                         ? redirect.window_reserved
+                         : (used_end - redirect.window + 255) & ~u64{255};
+}
+
 void PS4_SYSV_ABI OnDrawMade(u64 cb) {
     const VAddr begin = std::exchange(t_begin, 0);
+    Redirect redirect = std::exchange(t_redirect, {});
+    // Mode 3: the command buffer is the game's again whatever happens below; until a native
+    // draw is stored, the window's packets are what the stream runs (a raw marker).
+    bool native = false;
+    VAddr used_end = 0;
+    if (redirect.active) {
+        used_end = *reinterpret_cast<const VAddr*>(redirect.cb + CbWritePointer);
+        const VAddr window_end = *reinterpret_cast<const VAddr*>(redirect.cb + CbEndPointer);
+        if (used_end < redirect.window || used_end > redirect.window + WindowSize) {
+            // The out-of-space callback ran on the window: the game's command buffer can't be
+            // trusted to be ours to put back. Mode 3 goes off for good.
+            LOG_CRITICAL(Core, "Native draws: the write pointer left the ring window ({:#x}, "
+                               "window {:#x}); step 4c off",
+                         used_end, redirect.window);
+            g_redirect = false;
+            used_end = redirect.window;
+        } else if (window_end != redirect.window + WindowSize) {
+            // Data was taken from the window's end: all of it stays reserved, and the packets
+            // run as written.
+            used_end = std::max(used_end, redirect.window);
+            redirect.window_reserved = WindowSize;
+            redirect.raw_only = true;
+        }
+    }
+    struct Finish {
+        const Redirect& redirect;
+        const VAddr& end;
+        const bool& native;
+        ~Finish() {
+            if (redirect.active) {
+                EndRedirect(redirect, end, native && !redirect.raw_only);
+            }
+        }
+    } finish{redirect, used_end, native};
     if (!g_replace || begin == 0 || cb == 0) {
         return;
     }
-    if (!AB_TEST_ON("native_draws")) {
+    const VAddr end = redirect.active ? used_end : *reinterpret_cast<const VAddr*>(cb + CbWritePointer);
+    if (redirect.raw_only) {
+        return;
+    }
+    if (!redirect.active && !AB_TEST_ON("native_draws")) {
         std::scoped_lock lock{g_mutex};
         ++g_stats.left;
         return;
     }
-    const VAddr end = *reinterpret_cast<const VAddr*>(cb + CbWritePointer);
     const u64 words = (end - begin) / 4;
     // A new chunk (the write pointer jumped), or more than one NOP can hold.
     if (end <= begin || (end - begin) % 4 != 0 || words < 4 || words > 0x3000) {
@@ -371,13 +527,26 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
             break;
         }
     }
+    // In the window nothing runs but the native draw: what follows its draw must be NOPs.
+    if (ok && drew && redirect.active) {
+        for (u64 rest = at; rest < words;) {
+            const u32 header = dwords[rest];
+            if ((header >> 30) != 3 || ((header >> 8) & 0xff) != OpNop) {
+                ok = false;
+                why = 0x103;
+                break;
+            }
+            rest += ((header >> 16) & 0x3fff) + 2;
+        }
+    }
     if (!ok || !drew) {
         std::scoped_lock lock{g_mutex};
         ++g_stats.rejected_packet;
         ++g_stats.rejected_by[why];
         return;
     }
-    const VAddr marker = begin + draw_at * 4;
+    // Mode 3: the marker is in the game's command buffer, where the call's packets would be.
+    const VAddr marker = redirect.active ? redirect.cur : begin + draw_at * 4;
     // Step 4a: what the engine's data says against what the call wrote, field by field.
     std::array<int, NumFields> verdict{}; // 0 absent, 1 equal, 2 differ
     const ExpectedDraw expected = std::exchange(t_expected, {});
@@ -486,6 +655,15 @@ void PS4_SYSV_ABI OnDrawMade(u64 cb) {
         }
         ++g_stats.converted;
         g_draws[marker] = std::move(draw);
+        g_draw_order.push_back(marker);
+        while (g_draw_order.size() > 65536) {
+            g_draws.erase(g_draw_order.front()); // gone already if it was made
+            g_draw_order.pop_front();
+        }
+    }
+    if (redirect.active) {
+        native = true; // the marker, written as the command buffer is put back
+        return;
     }
     // Each packet taken becomes a NOP of its own length, so the embedded data between them is
     // never touched. The draw becomes the marker: its first data dword (max_size, kept in the
@@ -655,7 +833,7 @@ void OnDecodedDraw(VAddr packet, VAddr index_address, u32 index_count, u32 insta
 
 void Install(VAddr eboot_base, u64 eboot_size) {
     const char* env = std::getenv("INFAMOUS_NATIVE_DRAWS");
-    if (!env || (env[0] != '1' && env[0] != '2') || Active()) {
+    if (!env || env[0] < '1' || env[0] > '3' || Active()) {
         return;
     }
     u8* const site = reinterpret_cast<u8*>(eboot_base + InstancedDraw);
@@ -692,7 +870,8 @@ void Install(VAddr eboot_base, u64 eboot_size) {
     std::memcpy(site, patch, sizeof(patch));
     VirtualProtect(site, sizeof(patch), old_protect, &old_protect);
     FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
-    g_replace = env[0] == '2';
+    g_replace = env[0] == '2' || env[0] == '3';
+    g_redirect = env[0] == '3';
     if (g_replace) {
         u8* const exit_site = reinterpret_cast<u8*>(eboot_base + DrawReturn);
         u8* const exit_cave = AllocateTrampolineSpace(exit_site, CaveSize);
@@ -722,6 +901,7 @@ void Install(VAddr eboot_base, u64 eboot_size) {
         if (!hooked) {
             LOG_WARNING(Core, "Native draws: the draw's end not hooked, step 2 off");
             g_replace = false;
+            g_redirect = false;
         }
     }
     g_base = eboot_base;

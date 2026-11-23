@@ -312,7 +312,30 @@ With `INFAMOUS_NATIVE_DRAWS=2`, each taken draw checks this model for VS (stage 
 from SH 0x4c) and PS (stage 1, 0x0c): the table pointer written, the table's memory equal to
 the binder's staging, and the pointers into it equal to base + offset. Logged every 10 s.
 
-**4c**, after: produce the user data. That means copying the staging into guest memory the GPU
+## Native draws, step 4c: the call writes into a ring, not the game's command buffer (11-23, built)
+
+`INFAMOUS_NATIVE_DRAWS=3`. For each call to 0x43d480 the Gnm command buffer is pointed at a
+64 KB window of a 96 MB guest direct-memory ring: one 8 MB slot per game render thread, a slot
+reused at most every 4 frames. The call's packets, embedded constants (0x120280: the object's
+block, slot 12 of VS and PS) and the binder's tables land there. At the end the command buffer
+is put back and gets one 5-dword marker: the native draw's, or a raw one naming the window's
+packets. The decoder runs those as an indirect buffer, keeping the CE/DE counters. The
+redirect is guarded:
+- only when the binder writes to the same command buffer and the marker fits;
+- the write pointer must stay in the window, or mode 3 turns itself off (logged as critical);
+- if data was taken from the window's end, the whole window stays reserved and the packets run
+  as written.
+
+What 4c doesn't do: the game's Gnm and binder code still runs, writing into the ring, and only
+the game's command buffer is spared. Building the user data without that code still needs the
+rest of the commit decoded: the VS fetch shader and vertex table (binder +0xc0c8 / +0xc0d0,
+0x639450, 0x61e330, slot map +0x108), and the ES/GS and LS/HS paths.
+
+None of steps 2-4c has been seen working in game. Check `=2` first (it covers steps 2, 3, 4a
+and 4b), and `=3` only once that is clean. The ring takes 96 MB of the game's direct memory
+(logged with the total), so watch for the game's own allocations failing.
+
+**Later**: produce the user data. That means copying the staging into guest memory the GPU
 can read (the game takes it from its command buffer) and writing the pointers from the model,
 for the stages this check confirms. Then 0x43d480 can return without calling Gnm. The direct SGPR values and flat tables come from the binder's
 offset tables and the bound resources (material block, mesh part V#s, the constant blocks).

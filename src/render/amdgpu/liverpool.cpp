@@ -1212,6 +1212,23 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     }
                     break;
                 }
+                // Packets the native draw path left in its ring: run as an indirect buffer,
+                // keeping the stream's CE/DE counters (a nested ProcessGraphics resets them).
+                if (nop->data_block[0] == Core::NativeDraws::MarkerMagicRaw &&
+                    Core::NativeDraws::Active() && nop->header.count.Value() >= 3) [[unlikely]] {
+                    const auto* packets = reinterpret_cast<const u32*>(
+                        u64{nop->data_block[1]} | (u64{nop->data_block[2]} << 32));
+                    const ConstantEngine saved_cblock = cblock;
+                    entering_indirect_buffer = true;
+                    auto task = ProcessGraphics({packets, nop->data_block[3]}, {});
+                    RESUME_GFX(task);
+                    while (!task.handle.done()) {
+                        YIELD_GFX();
+                        RESUME_GFX(task);
+                    }
+                    cblock = saved_cblock;
+                    break;
+                }
 
                 switch (nop->data_block[0]) {
                 case PM4CmdNop::PayloadType::PatchedFlip: {

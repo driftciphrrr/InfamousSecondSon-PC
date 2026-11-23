@@ -30,7 +30,13 @@
 /// skips) is dropped. At the marker, the GPU command thread applies them through the handlers
 /// the decoder uses (Liverpool::Apply*) and draws, in stream order.
 ///
-/// INFAMOUS_NATIVE_DRAWS=1 turns step 1 on, =2 steps 1 and 2. With =2 and
+/// Step 4c (=3): the call writes into a ring of guest memory (the command buffer is pointed at
+/// a 64 KB window for the call), not the game's command buffer, which gets only a 5-dword
+/// marker: the native draw's, or a raw one naming the window's packets when they aren't
+/// taken. The game's Gnm calls still run, into the ring; building the user data without them
+/// needs the rest of the commit (the VS fetch shader and vertex table, ES/GS and LS/HS paths).
+///
+/// INFAMOUS_NATIVE_DRAWS=1 turns step 1 on, =2 steps 1 and 2, =3 4c. With =2 and
 /// INFAMOUS_AB=native_draws, step 2 is off in every other 10 s window.
 namespace Core::NativeDraws {
 
@@ -45,6 +51,9 @@ bool Active();
 
 /// First data dword of a step 2 marker NOP.
 constexpr u32 MarkerMagic = 0x4e445257; // "WRDN"
+/// Step 4c: a marker whose data dwords 1-3 name packets in the ring (address lo, hi, dwords)
+/// for the decoder to run in its place, as an indirect buffer but keeping the CE/DE counters.
+constexpr u32 MarkerMagicRaw = 0x4e445258;
 
 /// A draw as the engine described it: register writes in order, then the indexed draw.
 struct NativeDraw {

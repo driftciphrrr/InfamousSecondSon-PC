@@ -1215,6 +1215,7 @@ void Instance::CreateAllocator() {
                       void*) { Render::VramBlocks::OnFree(memory); },
         .pUserData = nullptr,
     };
+    LogVramAt("device made");
     const VmaAllocatorCreateInfo allocator_info = {
         .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
         .physicalDevice = physical_device,
@@ -1373,6 +1374,12 @@ u64 Instance::GetDeviceMemoryUsage() const {
         total_usage += memory_budget_props.heapUsage[heap];
     }
     return total_usage;
+}
+
+void Instance::LogVramAt(std::string_view step) const {
+    if (supports_memory_budget) {
+        LOG_INFO(Render_Vulkan, "VRAM at start, {}: {} MB", step, GetDeviceMemoryUsage() >> 20);
+    }
 }
 
 u64 Instance::GetLiveMemoryBudget() const {

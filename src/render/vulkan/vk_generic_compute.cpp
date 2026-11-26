@@ -24,6 +24,8 @@
 #include <functional>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_video.h>
 
@@ -51,11 +53,14 @@ constexpr u32 StoreMagic = 0x53534347; // "GCSS"
 constexpr u32 StoreVersion = 9; // 9: v_cvt_pkrtz clamps finite only
 constexpr std::string_view IndexFileName = "generic_compute_index.bin";
 constexpr std::string_view StoreFileName = "generic_compute.bin";
+constexpr std::string_view UsedFileName = "generic_compute_used.txt";
 /// Keeps the pipeline keys of generic shaders apart from those of their permutations.
 constexpr u64 GenericKeySalt = 0x47454e4552494300ULL;
 /// BinaryInfo::type of compute shaders.
 constexpr u32 ComputeShaderType = 4;
 constexpr u32 SEndPgm = 0xBF810000;
+/// Video memory from which all of them are built (about 200 MB).
+constexpr u64 MinAheadMemory = 6ull << 30;
 
 /// An archive of the game files, to tell when they changed.
 struct ArchiveFile {
@@ -387,7 +392,10 @@ void PipelineCache::PrepareGenericCompute() {
     // Builds the pipeline of a generic shader; the module goes once the pipeline has it.
     const auto build_pipeline = [&](Built& b) {
         b.generic->key = ComputePipelineKey{b.generic->hash ^ GenericKeySalt};
-        b.generic->module = CompileSPV(b.spv, device);
+        // Ours in its place where we have one; the store keeps the translation.
+        const auto native = GetGameShader(b.generic->hash, Shader::HwStage::Compute, b.spv);
+        b.generic->module =
+            CompileSPV(native ? std::span<const u32>{*native} : std::span<const u32>{b.spv}, device);
         ComputePipeline::SerializationSupport sdata{};
         b.pipeline = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
                                                        *pipeline_cache, b.generic->key,
@@ -399,6 +407,22 @@ void PipelineCache::PrepareGenericCompute() {
 
     // From the store of an earlier launch, if the game files, recompiler and GPU are the same.
     const auto store_path = shader_dir / StoreFileName;
+    generic_store_path = store_path;
+    generic_used_path = shader_dir / UsedFileName;
+    // The shaders of earlier sessions; without the list (the first launch) all of them are built,
+    // which puts them in the driver's cache, from where the others take about a millisecond each
+    // when first used.
+    std::unordered_set<u64> used;
+    {
+        std::ifstream in{generic_used_path};
+        for (std::string line; std::getline(in, line);) {
+            used.insert(std::strtoull(line.c_str(), nullptr, 16));
+        }
+    }
+    const char* all_env = std::getenv("INFAMOUS_GENERIC_COMPUTE_ALL");
+    // Without the driver's cache each would take much longer: all are built, which fills it.
+    const bool only_used =
+        !used.empty() && driver_cache_saved_size != 0 && !(all_env && all_env[0] == '1');
     bool loaded = false;
     {
         std::ifstream in{store_path, std::ios::binary};
@@ -430,6 +454,13 @@ void PipelineCache::PrepareGenericCompute() {
                     ok = false;
                     break;
                 }
+                b.generic->noted = used.contains(b.generic->hash);
+                if (only_used && !b.generic->noted) {
+                    b.generic->spv_offset = static_cast<u64>(in.tellg());
+                    b.generic->spv_words = spv_words;
+                    in.seekg(spv_words * sizeof(u32), std::ios::cur);
+                    continue;
+                }
                 b.spv.resize(spv_words);
                 if (!in.read(reinterpret_cast<char*>(b.spv.data()), spv_words * sizeof(u32))) {
                     ok = false;
@@ -443,9 +474,14 @@ void PipelineCache::PrepareGenericCompute() {
                     try {
                         Serialization::Archive ar{std::vector<u8>(b.info_blob)};
                         b.generic->info.Deserialize(ar);
-                        build_pipeline(b);
+                        if (b.generic->spv_words == 0) {
+                            build_pipeline(b);
+                        } else {
+                            b.generic->key = ComputePipelineKey{b.generic->hash ^ GenericKeySalt};
+                        }
                     } catch (const Common::AssertFailure&) {
                         b.pipeline.reset();
+                        b.generic->spv_words = 0;
                     }
                     Common::SetAssertThrows(false);
                 });
@@ -616,25 +652,65 @@ void PipelineCache::PrepareGenericCompute() {
     u32 ready = 0;
     u32 with_format_loads = 0;
     u32 with_format_stores = 0;
+    u32 left = 0;
     for (auto& b : built) {
-        if (!b.generic || !b.pipeline) {
+        if (!b.generic || (!b.pipeline && b.generic->spv_words == 0)) {
             continue;
         }
         with_format_loads += b.generic->format_loads != 0;
         with_format_stores += b.generic->format_stores != 0;
-        compute_pipelines.emplace(b.generic->key, std::move(b.pipeline));
+        if (b.pipeline) {
+            compute_pipelines.emplace(b.generic->key, std::move(b.pipeline));
+        } else {
+            ++left;
+        }
         const u64 hash = b.generic->hash;
         generic_compute.emplace(hash, std::move(b.generic));
         ++ready;
     }
     LOG_INFO(Render_Vulkan,
-             "Generic compute shaders: {} ready in {:.1f} s ({}), {} left to the usual way as "
+             "Generic compute shaders: {} ready in {:.1f} s ({}), {} of them built when used "
+             "first, {} left to the usual way as "
              "they use images, {} failed to translate; {} read and {} write formatted buffers "
              "of a format known only when they run",
              ready,
              std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count(),
-             loaded ? "from the store" : "made from the game files", rejected, failed,
+             loaded ? "from the store" : "made from the game files", left, rejected, failed,
              with_format_loads, with_format_stores);
+    // Up to 75 a second were first used in a new area, 1.5 ms each on the GPU command thread
+    // (frames of 50 ms, 2026-11-25). With video memory to spare the rest are built meanwhile, the
+    // driver's cache having them; otherwise each once its dispatch is seen ahead (PrefetchCompute).
+    if (left != 0 && instance.GetTotalMemoryBudget() >= MinAheadMemory) {
+        for (auto& [hash, generic] : generic_compute) {
+            if (generic->spv_words != 0) {
+                StartGenericBuild(*generic, false);
+            }
+        }
+    }
+}
+
+void PipelineCache::BuildGeneric(GenericCompute& generic) {
+    std::vector<u32> spv(generic.spv_words);
+    std::ifstream in{generic_store_path, std::ios::binary};
+    in.seekg(static_cast<std::streamoff>(generic.spv_offset));
+    if (!in.read(reinterpret_cast<char*>(spv.data()), spv.size() * sizeof(u32))) {
+        return;
+    }
+    const auto device = instance.GetDevice();
+    const auto native = GetGameShader(generic.hash, Shader::HwStage::Compute, spv);
+    const auto module = CompileSPV(
+        native ? std::span<const u32>{*native} : std::span<const u32>{spv}, device);
+    ComputePipeline::SerializationSupport sdata{};
+    generic.built = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
+                                                      *pipeline_cache, generic.key, generic.info,
+                                                      module, sdata, true, nullptr);
+    device.destroyShaderModule(module);
+}
+
+void PipelineCache::StartGenericBuild(GenericCompute& generic, bool urgent) {
+    if (!generic.build) {
+        generic.build = compiler->Submit([this, &generic] { BuildGeneric(generic); }, urgent);
+    }
 }
 
 std::optional<PipelineCache::Result> PipelineCache::GetGenericCompute(
@@ -709,6 +785,26 @@ std::optional<PipelineCache::Result> PipelineCache::GetGenericCompute(
             }
             return std::nullopt;
         }
+    }
+    if (!generic.noted) [[unlikely]] {
+        generic.noted = true;
+        std::ofstream{generic_used_path, std::ios::app} << fmt::format("{:x}\n", generic.hash);
+    }
+    if (generic.spv_words != 0) [[unlikely]] {
+        // Not used before: built by a compiler thread ahead of it, or waited for here.
+        StartGenericBuild(generic, true);
+        if (!generic.build->IsDone()) {
+            ++generic_stats.not_built;
+            generic.build->Wait();
+        }
+        generic.build.reset();
+        generic.spv_words = 0;
+        if (!generic.built) {
+            LOG_ERROR(Render_Vulkan, "Couldn't read compute shader {:#x} from the store", generic.hash);
+            generic_compute.erase(it);
+            return std::nullopt;
+        }
+        compute_pipelines.insert_or_assign(generic.key, std::move(generic.built));
     }
     ++generic_stats.used;
     info.AddBindings(binding);

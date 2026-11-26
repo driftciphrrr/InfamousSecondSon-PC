@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <chrono>
 #include <string_view>
 #include <SDL3/SDL_events.h>
@@ -297,13 +298,20 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     if (spv.empty()) {
         return false;
     }
-    // INFAMOUS_DUMP_SHADER=<hash>: writes that shader's cached SPIR-V to shader/dumps, for
+    // INFAMOUS_DUMP_SHADER=<hash>,<hash>: writes those shaders' cached SPIR-V to shader/dumps, for
     // looking into a costly shader without translating everything again.
-    static const u64 dump_hash = [] {
+    static const std::vector<u64> dump_hashes = [] {
+        std::vector<u64> hashes;
         const char* env = std::getenv("INFAMOUS_DUMP_SHADER");
-        return env ? std::strtoull(env, nullptr, 16) : 0ull;
+        while (env && *env) {
+            char* end = nullptr;
+            hashes.push_back(std::strtoull(env, &end, 16));
+            env = *end == ',' ? end + 1 : nullptr;
+        }
+        return hashes;
     }();
-    if (dump_hash != 0 && program->info.pgm_hash == dump_hash) {
+    const u64 dump_hash = program->info.pgm_hash;
+    if (std::ranges::find(dump_hashes, dump_hash) != dump_hashes.end()) {
         const auto dir = Common::FS::GetUserPath(Common::FS::PathType::ShaderDir) / "dumps";
         std::filesystem::create_directories(dir);
         Common::FS::IOFile file{dir / fmt::format("{:#018x}_{}_{}.spv", dump_hash, perm_idx,
@@ -449,6 +457,7 @@ void PipelineCache::WarmUp() {
             }
         });
 
+    instance.LogVramAt("pipelines preloaded");
     LOG_INFO(Render, "Preloaded {} pipelines in {:.1f} s", num_pipelines,
              std::chrono::duration<double>(std::chrono::steady_clock::now() - preload_start)
                  .count());

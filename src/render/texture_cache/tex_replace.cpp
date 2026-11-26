@@ -40,7 +40,7 @@ const bool g_auto = [] {
     const char* v = std::getenv("INFAMOUS_TEX_REPLACE_AUTO");
     return !(v && v[0] == '0');
 }();
-std::atomic<bool> g_gamepad{false};
+std::atomic<u8> g_device{static_cast<u8>(InputDevice::KeyboardMouse)};
 std::mutex g_seen_mutex;
 std::vector<std::pair<VAddr, u32>> g_seen; ///< guest ranges of matched textures
 
@@ -90,7 +90,9 @@ void Load() {
     }
     std::string line;
     u32 line_no = 0;
-    u32 loaded = 0;
+    std::array<u32, NumGlyphSets> loaded{};
+    // Lines before any section header are keyboard / mouse pictures; [xbox] starts the Xbox ones.
+    GlyphSet set = GlyphSet::KeyboardMouse;
     while (std::getline(in, line)) {
         ++line_no;
         if (const auto hash = line.find('#'); hash != std::string::npos) {
@@ -101,6 +103,17 @@ void Load() {
         u32 tex_w = 0, tex_h = 0, x = 0, y = 0;
         if (!(ls >> key_str)) {
             continue; // blank or comment
+        }
+        if (key_str.front() == '[') {
+            if (key_str == "[kbm]") {
+                set = GlyphSet::KeyboardMouse;
+            } else if (key_str == "[xbox]") {
+                set = GlyphSet::Xbox;
+            } else {
+                LOG_WARNING(Render_Vulkan, "TexReplace: line {}: unknown section {}", line_no,
+                            key_str);
+            }
+            continue;
         }
         if (!(ls >> tex_w >> tex_h >> x >> y >> file)) {
             LOG_WARNING(Render_Vulkan, "TexReplace: line {} not understood", line_no);
@@ -143,11 +156,12 @@ void Load() {
         if (!target) {
             target = &g_targets.emplace_back(Target{key, tex_w, tex_h, {}});
         }
-        target->patches.push_back(std::move(patch));
-        ++loaded;
+        target->sets[static_cast<size_t>(set)].push_back(std::move(patch));
+        ++loaded[static_cast<size_t>(set)];
     }
-    LOG_INFO(Render_Vulkan, "TexReplace: {} pictures for {} textures from {}", loaded,
-             g_targets.size(), manifest.string());
+    LOG_INFO(Render_Vulkan,
+             "TexReplace: {} keyboard / mouse and {} Xbox pictures for {} textures from {}",
+             loaded[0], loaded[1], g_targets.size(), manifest.string());
 }
 
 } // Anonymous namespace
@@ -181,44 +195,66 @@ const Target* Find(const ImageInfo& info) {
         }
     }
     if (found) {
-        std::scoped_lock lk{g_seen_mutex};
-        const std::pair<VAddr, u32> range{info.guest_address, info.guest_size};
-        if (std::find(g_seen.begin(), g_seen.end(), range) == g_seen.end()) {
-            g_seen.push_back(range);
-        }
+        RememberSwitchable(info.guest_address, static_cast<u32>(info.guest_size));
     }
     if (g_logged.fetch_add(1, std::memory_order_relaxed) < 32) {
         LOG_INFO(Render_Vulkan, "TexReplace: {}x{} texture at {:#x} ({} bytes, vk format {}) key {:016x}: {}",
                  info.size.width, info.size.height, info.guest_address, info.guest_size,
                  static_cast<u32>(info.pixel_format), key,
-                 found ? fmt::format("{} pictures applied", found->patches.size()) : "no match");
+                 found ? fmt::format("{} + {} pictures", found->sets[0].size(),
+                                     found->sets[1].size())
+                       : "no match");
     }
     return found;
 }
 
 bool AutoSwitch() {
-    return g_flag && g_auto;
+    return g_auto;
+}
+
+InputDevice ActiveDevice() {
+    return static_cast<InputDevice>(g_device.load(std::memory_order_relaxed));
 }
 
 bool PicturesActive() {
-    return !g_gamepad.load(std::memory_order_relaxed);
+    return ActiveDevice() == InputDevice::KeyboardMouse;
 }
 
-void NoteInputDevice(bool gamepad) {
-    if (g_gamepad.load(std::memory_order_relaxed) == gamepad ||
-        g_gamepad.exchange(gamepad, std::memory_order_relaxed) == gamepad) {
+const std::vector<Patch>* ActivePatches(const Target& target) {
+    switch (ActiveDevice()) {
+    case InputDevice::KeyboardMouse:
+        return &target.sets[static_cast<size_t>(GlyphSet::KeyboardMouse)];
+    case InputDevice::Xbox:
+        return &target.sets[static_cast<size_t>(GlyphSet::Xbox)];
+    default:
+        return nullptr; // a PlayStation pad: the game's own glyphs
+    }
+}
+
+void RememberSwitchable(VAddr address, u32 size) {
+    if (address == 0 || size == 0) {
         return;
     }
+    std::scoped_lock lk{g_seen_mutex};
+    const std::pair<VAddr, u32> range{address, size};
+    if (std::find(g_seen.begin(), g_seen.end(), range) == g_seen.end()) {
+        g_seen.push_back(range);
+    }
+}
+
+namespace {
+std::atomic<bool> g_spraying{false};
+
+/// Re-uploads the textures that differ; returns how many.
+size_t ReuploadSwitchable() {
     std::vector<std::pair<VAddr, u32>> ranges;
     {
         std::scoped_lock lk{g_seen_mutex};
         ranges = g_seen;
     }
-    LOG_INFO(Render_Vulkan, "TexReplace: {} input - {} glyphs ({} textures re-uploaded)",
-             gamepad ? "pad" : "keyboard / mouse", gamepad ? "game's own" : "replaced",
-             ranges.size());
-    if (ranges.empty()) {
-        return;
+    const size_t count = ranges.size();
+    if (count == 0) {
+        return 0;
     }
     // On a thread of its own, like a game thread's CPU write (Opus review 10-18): the invalidation
     // may wait on the command processor (a GPU-written range), and the caller is the SDL thread,
@@ -228,6 +264,31 @@ void NoteInputDevice(bool gamepad) {
             Core::Memory::Instance()->InvalidateMemory(addr, size);
         }
     }).detach();
+    return count;
+}
+} // namespace
+
+void SetSpraying(bool spraying) {
+    if (g_spraying.load(std::memory_order_relaxed) != spraying &&
+        g_spraying.exchange(spraying, std::memory_order_relaxed) != spraying) {
+        LOG_INFO(Render_Vulkan, "TexReplace: graffiti {} ({} textures re-uploaded)",
+                 spraying ? "on" : "off", ReuploadSwitchable());
+    }
+}
+
+bool Spraying() {
+    return g_spraying.load(std::memory_order_relaxed);
+}
+
+void NoteInputDevice(InputDevice device, const char* what) {
+    const u8 value = static_cast<u8>(device);
+    if (g_device.load(std::memory_order_relaxed) == value ||
+        g_device.exchange(value, std::memory_order_relaxed) == value) {
+        return;
+    }
+    static constexpr const char* names[] = {"keyboard / mouse", "PlayStation", "Xbox"};
+    LOG_INFO(Render_Vulkan, "TexReplace: prompts now {} ({}; {} textures re-uploaded)",
+             names[value], what ? what : names[value], ReuploadSwitchable());
 }
 
 bool SwapRedBlue(const ImageInfo& info) {

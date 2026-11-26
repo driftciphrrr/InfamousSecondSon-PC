@@ -179,3 +179,29 @@ above), ranked by `INFAMOUS_GPU_PROFILE`. The draw-list path (draw_lists.md) is 
 it removes the game's Gnm writing and the PM4 decoding, but not GPU work, so it raises fps
 only on machines where the CPU side is the limit. Its fps gain also needs batching, which
 needs per-instance shaders.
+
+## GPU profile, RTX 5060 (11-23, `INFAMOUS_GPU_PROFILE=1`)
+
+The profiler halves fps (37-40), so read these as shares. Per frame, over ~390 frames per
+window: **draws 5.2 ms (~7500), dispatches 0.5 ms (~700), and 5.3 ms between them** (barriers
+~9 us each, render pass changes, copies). Shader work itself is about half of the GPU's time.
+The costliest entries:
+
+| shader | ms a frame | count | each | before each | what |
+| --- | --- | --- | --- | --- | --- |
+| cs 0xc73c37c1 | 1.39 | 14.7 | 1.1 us | 93 us (12 copies) | the time is the copies before it, not the shader |
+| ps 0x1318ddd4 | 1.22 | 2220 | 0.5 us | | shadow depth (P402-P437): the count is the cost |
+| ps 0xfa2ea78e | 0.84 | 21 | 21 us | 19 us (pass end/begin, layout change) | full-screen colour fills, already a host pass |
+| ps 0xbb06bcb3 | 0.63 | 9 | 4.7 us | 63 us | |
+| ps 0x6353e48b | 0.58 | 1062 | 0.3 us | | the scene pass P451 |
+| ps 0x9dc08a71 | 0.33 | 2 | 128 us | 39 us | after the shadow passes |
+| cs 0xa16fa93a | 0.33 | 9 | 0.9 us | 36 us | |
+| ps 0x24dad4be | 0.29 | 1 | 282 us | | one full-screen pass |
+| cs 0xce1675e0 | 0.19 | 1 | 188 us | | tiled lighting, already a host pass |
+
+So the heavy single shaders are small (0x24dad4be 0.28 ms, 0x9dc08a71 0.26 ms, lighting
+0.19 ms). A native rewrite of all of them would save well under a millisecond. The larger
+costs are what the emulator puts around the work: the 12 copies before each 0xc73c37c1
+dispatch (~1.4 ms), barriers and render-pass breaks (5.3 ms between work in all), and ~3300
+tiny draws (shadow depth and scene, ~1.8 ms), whose GPU cost is per draw. Batching those draws
+(draw_lists.md) cuts GPU time as well as CPU time.

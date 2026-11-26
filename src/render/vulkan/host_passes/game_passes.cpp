@@ -40,6 +40,13 @@
 #include "render/host_shaders/ssr_trace_frag.h"
 #include "render/host_shaders/sun_shafts_frag.h"
 #include "render/host_shaders/quarter_fog_frag.h"
+#include "render/host_shaders/power_lights_comp.h"
+#include "render/host_shaders/power_lights_frag.h"
+#include "render/host_shaders/rain_frag.h"
+#include "render/host_shaders/sparks_comp.h"
+#include "render/host_shaders/sparks_frag.h"
+#include "render/host_shaders/sparks_vert.h"
+#include "render/host_shaders/volumetric_frag.h"
 #include "render/host_shaders/scene_fog_frag.h"
 #include "render/host_shaders/aa_blend_frag.h"
 #include "render/host_shaders/aa_edges_frag.h"
@@ -57,6 +64,7 @@
 #include "render/host_shaders/post_blur7_frag.h"
 #include "render/texture_cache/image_view.h"
 #include "render/texture_cache/texture_cache.h"
+#include "render/vulkan/host_passes/game_textures.h"
 #include "render/vulkan/host_passes/pass_replace.h"
 #include "render/vulkan/vk_dlss.h"
 #include "render/vulkan/vk_instance.h"
@@ -1044,7 +1052,7 @@ bool RunBloomAdd(Host& host, const Draw& draw) {
 
 bool RunTonemap(Host& host, const Draw& draw) {
     struct Push {
-        float f[25];
+        float f[26];
     };
     static_assert(sizeof(Push) <= 128);
     using S = FullscreenPass::Sampling;
@@ -1087,6 +1095,7 @@ bool RunTonemap(Host& host, const Draw& draw) {
     push.f[3] = noise_scale[0];
     push.f[4] = noise_scale[1];
     std::memcpy(&push.f[5], c.data(), sizeof(c));
+    push.f[25] = EffectsQuality() == 1 ? 1.0f : 0.0f;
     const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
     LogOnce(logged, "tonemap", draw, *dst, map,
             fmt::format(", exposure {}, threshold {}, toe {} {}, shoulder {} {}, LUT {}x{}x{}",
@@ -1100,7 +1109,7 @@ bool RunTonemap(Host& host, const Draw& draw) {
 
 bool RunBloomBright(Host& host, const Draw& draw) {
     struct Push {
-        float f[26];
+        float f[27];
     };
     static_assert(sizeof(Push) <= 128);
     using S = FullscreenPass::Sampling;
@@ -1156,6 +1165,7 @@ bool RunBloomBright(Host& host, const Draw& draw) {
         push.f[12 + 3 * row] = c[17 + 4 * row];
         push.f[13 + 3 * row] = c[18 + 4 * row];
     }
+    push.f[26] = EffectsQuality() == 1 ? 1.0f : 0.0f;
     const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
     LogOnce(logged, "bloom_bright", draw, *dst, map,
             fmt::format(", taps ({} {}) .., rows ({} {} {}) .. ({} {} {}), compare {}", c[0], c[1],
@@ -1169,7 +1179,7 @@ bool RunBloomBright(Host& host, const Draw& draw) {
 
 bool RunBloomCombine(Host& host, const Draw& draw) {
     struct Push {
-        float f[8];
+        float f[9];
     };
     static FullscreenPass& pass = *[&] {
         auto* p = new FullscreenPass;
@@ -1214,6 +1224,7 @@ bool RunBloomCombine(Host& host, const Draw& draw) {
     push.f[5] = c[24];
     push.f[6] = c[28];
     push.f[7] = c[29];
+    push.f[8] = EffectsQuality() == 1 ? 1.0f : 0.0f;
     const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
     LogOnce(logged, "bloom_combine", draw, *dst, map,
             fmt::format(", weights {} {} {} {}, alpha {}", c[16], c[20], c[24], c[28], c[29]));
@@ -1778,7 +1789,7 @@ bool RunSsrTrace(Host& host, const Draw& draw) {
 
 bool RunSunShafts(Host& host, const Draw& draw) {
     struct Push {
-        float f[11];
+        float f[12];
     };
     // Point or bilinear, as the game's sampler for the depth is.
     static std::array<FullscreenPass*, 2>& passes = *[&] {
@@ -1820,6 +1831,7 @@ bool RunSunShafts(Host& host, const Draw& draw) {
     const u32 map = PackedExportMap(draw);
     std::memcpy(&push.f[2], &map, 4);
     std::memcpy(&push.f[3], c.data(), sizeof(c));
+    push.f[11] = EffectsQuality() == 1 ? 1.0f : 0.0f;
     const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
     LogOnce(logged, "sun_shafts", draw, *dst, map,
             fmt::format(", depth {}x{} {}, sun {} {}, depth bias {} scale {}",
@@ -2065,9 +2077,858 @@ bool RunQuarterFog(Host& host, const Draw& draw) {
     return true;
 }
 
-bool RunSceneFog(Host& host, const Draw& draw) {
+namespace {
+
+/// What the rain is drawn with, noted as the game's frame goes by; taken once a frame.
+struct RainFrame {
+    bool map = false;
+    bool scene = false;
+    Input depth{};
+    Input rain_map{};
+    Input sky{};
+    Render::Image* target = nullptr;
+    Render::ImageViewInfo target_view{};
+    u32 export_map = 0;
+    std::array<float, 24> f{}; ///< Push constants 0-23 (rain.frag).
+} rain_frame;
+
+bool RainOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("INFAMOUS_HOST_PASSES");
+        const std::string_view list{env ? env : ""};
+        return EffectsQuality() == 1 &&
+               (list == "all" || list.find("rain") != std::string_view::npos);
+    }();
+    return on;
+}
+
+} // Anonymous namespace
+
+static bool GameViewport(const Host& host, vk::Viewport& out);
+
+namespace {
+
+/// The frame's albedo and normals, from the lighting dispatch on to the powers' lights.
+struct GBuffer {
+    bool noted = false;
+    std::array<Render::ImageId, 2> ids{};
+    std::array<vk::ImageView, 2> views{};
+} gbuffer;
+
+constexpr u32 LightBins = 1024, MostLights = 64, LitSprites = 8192; // power_lights.comp.
+constexpr u64 LightBinsBytes = u64{LightBins} * 56;
+constexpr u64 LightsBytes = 32 + u64{MostLights} * 32;
+
+} // Anonymous namespace
+
+void NoteGBuffer(const Shader::Info& cs, Render::TextureCache& texture_cache) {
+    gbuffer.noted = false;
+    static u32 told = 0;
+    const auto tell = [&](const char* why) {
+        if (told++ < 3) {
+            LOG_INFO(Render_Vulkan, "Power lights: no G-buffer ({}, {} images)", why, cs.images.size());
+        }
+    };
+    if (EffectsQuality() != 1 || cs.images.size() < 3) {
+        tell("quality or images");
+        return;
+    }
+    for (u32 i = 0; i < 2; ++i) {
+        const auto& image_desc = cs.images[1 + i];
+        const auto tsharp = image_desc.GetSharp(cs);
+        if (tsharp.Address() == 0 || image_desc.is_written) {
+            tell(tsharp.Address() == 0 ? "no address" : "written");
+            return;
+        }
+        Render::TextureCache::ImageDesc desc{tsharp, image_desc};
+        gbuffer.ids[i] = texture_cache.FindImage(desc);
+        if (!gbuffer.ids[i]) {
+            tell("not found");
+            return;
+        }
+        gbuffer.views[i] = *texture_cache.FindTexture(gbuffer.ids[i], desc).image_view;
+    }
+    gbuffer.noted = true;
+}
+
+namespace {
+
+/// Sparks of our own off the game's particles (sparks.comp), moved, made and drawn before the
+/// game's particle draw, and before them the sprites' light on the scene (power_lights.comp).
+/// INFAMOUS_SPARKS=0: no sparks. INFAMOUS_POWER_LIGHTS: how strong the lights are (1), 0: none.
+void DrawSparks(Host& host, const Draw& draw) {
+    static const bool off = [] {
+        const char* env = std::getenv("INFAMOUS_SPARKS");
+        return env && env[0] == '0';
+    }();
+    static const float lights_gain = [] {
+        const char* env = std::getenv("INFAMOUS_POWER_LIGHTS");
+        return env ? static_cast<float>(std::atof(env)) : 1.0f;
+    }();
+    const vk::ImageView sprites = GameTextures::Sprites();
+    // Once a frame.
+    const bool want_lights = std::exchange(gbuffer.noted, false) && lights_gain > 0.0f;
+    if ((off && !want_lights) || !sprites || !host.indirect_args || host.vs.pgm_hash != 0xbbd2d927) {
+        return;
+    }
+    constexpr u32 Count = 16384, Made = 1024; // sparks.comp: kCount.
+    constexpr u64 StateBytes = u64{Count} * 48;
     struct Push {
-        float f[39];
+        float time, dt;
+        u32 mode, base, view_at, particles_at, list_at, materials_at, args_at, per_particle, seed,
+            export_map;
+        float depth_bias, depth_scale, target[2], sun[4];
+    };
+    static_assert(sizeof(Push) <= 128);
+    static u32 refused = 0, logged = 0;
+    const auto& regs = draw.regs;
+    Render::Image* dst = host.color_target(host, 0);
+    Input depth{};
+    depth.image = SampledImage(host, 0, depth.view);
+    vk::Viewport vp{};
+    std::array<float, 2> depths{};
+    std::array<float, 3> sun{};
+    float per_particle_bits = 0.0f;
+    if (!dst || !depth.image || !depth.IsDepth() || !SameSize(*dst, *depth.image) ||
+        dst->info.num_samples != 1 || !GameViewport(host, vp) || host.vs.buffers.size() < 15 ||
+        !ReadConstants(host.ps, 1, 8, depths) || !ReadConstants(host.ps, 2, 24, sun) ||
+        !ReadConstants(host.vs, 0, 11, std::span{&per_particle_bits, 1})) {
+        LeftToGame(refused, "sparks", "draw not as expected");
+        return;
+    }
+    const u32 per_particle = std::bit_cast<u32>(per_particle_bits);
+    // The game's buffers, as its vertex shader binds them: the view, the sprites, their order and
+    // their materials, and the draw's arguments. Aligned down, the rest passed on as an offset.
+    struct Source {
+        u32 index;
+        u64 least;
+    };
+    static constexpr std::array Sources{Source{14, 160}, Source{3, 96}, Source{1, 8}, Source{5, 52}};
+    struct Bound {
+        const Render::Buffer* buffer = nullptr;
+        u64 offset = 0;
+        u64 size = 0;
+        u32 at = 0;
+    };
+    auto& cache = host.rasterizer.GetBufferCache();
+    const u64 align = std::max<u64>(host.instance.StorageMinAlignment(), 4);
+    const auto bind = [&](VAddr address, u64 size) {
+        const auto [buffer, offset] = cache.ObtainBuffer(address, static_cast<u32>(size), false);
+        const u64 start = offset / align * align;
+        return Bound{buffer, start, size + (offset - start), static_cast<u32>(offset - start) / 4};
+    };
+    std::array<Bound, 5> bound{};
+    for (u32 i = 0; i < Sources.size(); ++i) {
+        const auto sharp = host.vs.buffers[Sources[i].index].GetSharp(host.vs);
+        if (sharp.base_address == 0 || sharp.GetSize() < Sources[i].least || per_particle == 0 ||
+            per_particle > 64) {
+            LeftToGame(refused, "sparks", "buffer {} of {} bytes, {} vertices a sprite",
+                       Sources[i].index, sharp.GetSize(), per_particle);
+            return;
+        }
+        bound[i] = bind(sharp.base_address, sharp.GetSize());
+    }
+    bound[4] = bind(host.indirect_args, 16);
+
+    static auto& state = *[&] {
+        struct State {
+            std::unique_ptr<Render::Buffer> sparks;
+            vk::UniqueDescriptorSetLayout set_layout;
+            vk::UniquePipelineLayout layout;
+            vk::UniqueSampler sampler;
+            vk::UniquePipeline compute;
+            std::unordered_map<u32, vk::UniquePipeline> draws;
+            std::unique_ptr<Render::Buffer> bins;
+            std::unique_ptr<Render::Buffer> lights;
+            vk::UniqueDescriptorSetLayout lights_set_layout;
+            vk::UniquePipelineLayout lights_layout;
+            vk::UniquePipeline lights_compute;
+            std::unordered_map<u32, vk::UniquePipeline> lights_draws;
+            float last = -1.0f;
+            u32 base = 0, seed = 1;
+            bool cleared = false;
+        };
+        auto* s = new State;
+        const vk::Device device = host.instance.GetDevice();
+        s->sparks = std::make_unique<Render::Buffer>(host.instance, 0, StateBytes,
+                                                     Render::MemoryType::DeviceLocal);
+        constexpr auto stages = vk::ShaderStageFlagBits::eCompute |
+                                vk::ShaderStageFlagBits::eVertex |
+                                vk::ShaderStageFlagBits::eFragment;
+        s->bins = std::make_unique<Render::Buffer>(host.instance, 0, LightBinsBytes,
+                                                   Render::MemoryType::DeviceLocal);
+        s->lights = std::make_unique<Render::Buffer>(host.instance, 0, LightsBytes,
+                                                     Render::MemoryType::DeviceLocal);
+        // Sparks: bindings 0-7. Lights: 0 the bins, 1-7 the same, 8 the lights, 9-10 the G-buffer.
+        std::array<vk::DescriptorSetLayoutBinding, 11> bindings{};
+        for (u32 i = 0; i < bindings.size(); ++i) {
+            bindings[i] = {.binding = i,
+                           .descriptorType = i < 6 || i == 8
+                                                   ? vk::DescriptorType::eStorageBuffer
+                                                   : vk::DescriptorType::eCombinedImageSampler,
+                           .descriptorCount = 1,
+                           .stageFlags = stages};
+        }
+        s->set_layout =
+            Check<"create sparks set layout">(device.createDescriptorSetLayoutUnique({
+                .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+                .bindingCount = 8,
+                .pBindings = bindings.data(),
+            }));
+        s->lights_set_layout =
+            Check<"create power lights set layout">(device.createDescriptorSetLayoutUnique({
+                .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+                .bindingCount = static_cast<u32>(bindings.size()),
+                .pBindings = bindings.data(),
+            }));
+        const vk::PushConstantRange range{.stageFlags = stages, .offset = 0, .size = sizeof(Push)};
+        s->layout = Check<"create sparks layout">(device.createPipelineLayoutUnique({
+            .setLayoutCount = 1,
+            .pSetLayouts = &*s->set_layout,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &range,
+        }));
+        s->lights_layout =
+            Check<"create power lights layout">(device.createPipelineLayoutUnique({
+                .setLayoutCount = 1,
+                .pSetLayouts = &*s->lights_set_layout,
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &range,
+            }));
+        s->sampler = Check<"create sparks sampler">(device.createSamplerUnique({
+            .magFilter = vk::Filter::eNearest,
+            .minFilter = vk::Filter::eNearest,
+            .mipmapMode = vk::SamplerMipmapMode::eNearest,
+            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+            .maxLod = 0.0f,
+        }));
+        const auto make = [&](std::span<const u32> spv, vk::PipelineLayout layout) {
+            const vk::ShaderModule cs = CompileSPV(spv, device);
+            ASSERT(cs);
+            auto made = Check<"create sparks pipeline">(device.createComputePipelineUnique(
+                {}, vk::ComputePipelineCreateInfo{
+                        .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                                  .module = cs,
+                                  .pName = "main"},
+                        .layout = layout,
+                    }));
+            device.destroyShaderModule(cs);
+            return made;
+        };
+        s->compute = make(SPARKS_COMP, *s->layout);
+        s->lights_compute = make(POWER_LIGHTS_COMP, *s->lights_layout);
+        return s;
+    }();
+    const Render::ImageViewInfo view{regs.color_buffers[0]};
+    const auto make_draw = [&](vk::UniquePipeline& pipeline, std::span<const u32> vert,
+                               std::span<const u32> frag, vk::PipelineLayout layout) {
+        if (pipeline) {
+            return;
+        }
+        const vk::Device device = host.instance.GetDevice();
+        const vk::ShaderModule vs = CompileSPV(vert, device);
+        const vk::ShaderModule fs = CompileSPV(frag, device);
+        ASSERT(vs && fs);
+        const std::array stages{
+            vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eVertex, .module = vs, .pName = "main"},
+            vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eFragment, .module = fs, .pName = "main"},
+        };
+        const vk::PipelineRenderingCreateInfo rendering{
+            .colorAttachmentCount = 1,
+            .pColorAttachmentFormats = &view.format,
+        };
+        const vk::PipelineVertexInputStateCreateInfo vertex_input{};
+        const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
+            .topology = vk::PrimitiveTopology::eTriangleList,
+        };
+        const vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
+        const vk::PipelineRasterizationStateCreateInfo raster{
+            .polygonMode = vk::PolygonMode::eFill,
+            .cullMode = vk::CullModeFlagBits::eNone,
+            .lineWidth = 1.0f,
+        };
+        const vk::PipelineMultisampleStateCreateInfo multisample{
+            .rasterizationSamples = vk::SampleCountFlagBits::e1,
+        };
+        const vk::PipelineDepthStencilStateCreateInfo depth_state{};
+        // As the sprites, what they cover kept: only light is added.
+        const vk::PipelineColorBlendAttachmentState attachment{
+            .blendEnable = true,
+            .srcColorBlendFactor = vk::BlendFactor::eOne,
+            .dstColorBlendFactor = vk::BlendFactor::eOne,
+            .colorBlendOp = vk::BlendOp::eAdd,
+            .srcAlphaBlendFactor = vk::BlendFactor::eZero,
+            .dstAlphaBlendFactor = vk::BlendFactor::eOne,
+            .alphaBlendOp = vk::BlendOp::eAdd,
+            .colorWriteMask = vk::ColorComponentFlags{0xfu},
+        };
+        const vk::PipelineColorBlendStateCreateInfo blend{
+            .attachmentCount = 1,
+            .pAttachments = &attachment,
+        };
+        const std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+        const vk::PipelineDynamicStateCreateInfo dynamic{
+            .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
+            .pDynamicStates = dynamic_states.data(),
+        };
+        pipeline = Check<"create sparks draw pipeline">(device.createGraphicsPipelineUnique(
+            {}, vk::GraphicsPipelineCreateInfo{
+                    .pNext = &rendering,
+                    .stageCount = static_cast<u32>(stages.size()),
+                    .pStages = stages.data(),
+                    .pVertexInputState = &vertex_input,
+                    .pInputAssemblyState = &input_assembly,
+                    .pViewportState = &viewport,
+                    .pRasterizationState = &raster,
+                    .pMultisampleState = &multisample,
+                    .pDepthStencilState = &depth_state,
+                    .pColorBlendState = &blend,
+                    .pDynamicState = &dynamic,
+                    .layout = layout,
+                }));
+        device.destroyShaderModule(vs);
+        device.destroyShaderModule(fs);
+    };
+    auto& pipeline = state.draws[static_cast<u32>(view.format)];
+    auto& lights_pipeline = state.lights_draws[static_cast<u32>(view.format)];
+    make_draw(pipeline, SPARKS_VERT, SPARKS_FRAG, *state.layout);
+    make_draw(lights_pipeline, FS_TRI_VERT, POWER_LIGHTS_FRAG, *state.lights_layout);
+    std::array<Input, 2> lit{};
+    bool lights = want_lights;
+    for (u32 i = 0; lights && i < 2; ++i) {
+        lit[i] = {&host.texture_cache.GetImage(gbuffer.ids[i]), gbuffer.views[i]};
+        lights = !lit[i].IsDepth() &&
+                 lit[i].image->info.size.width * dst->info.size.height ==
+                     lit[i].image->info.size.height * dst->info.size.width;
+    }
+
+
+    const float now = g_effects_time.load(std::memory_order_relaxed);
+    const bool step = now != state.last;
+    Push push{
+        .time = now,
+        .dt = state.last < 0.0f || now < state.last ? 0.0f : std::min(now - state.last, 0.05f),
+        .base = state.base,
+        .view_at = bound[0].at,
+        .particles_at = bound[1].at,
+        .list_at = bound[2].at,
+        .materials_at = bound[3].at,
+        .args_at = bound[4].at,
+        .per_particle = per_particle,
+        .seed = state.seed,
+        .export_map = PackedExportMap(draw),
+        .depth_bias = depths[0],
+        .depth_scale = depths[1],
+        .target = {static_cast<float>(dst->info.size.width),
+                   static_cast<float>(dst->info.size.height)},
+        .sun = {sun[0], sun[1], sun[2], lights_gain},
+    };
+    state.last = now;
+    state.base = (state.base + Made) % Count;
+    state.seed = state.seed * 1664525u + 1013904223u;
+    LogOnce(logged, "sparks", draw, *dst, push.export_map,
+            fmt::format(", {} vertices a sprite, depth {} {}, viewport {} {} {}x{}", per_particle,
+                        depths[0], depths[1], vp.x, vp.y, vp.width, vp.height));
+
+    using PS = vk::PipelineStageFlagBits2;
+    using AF = vk::AccessFlagBits2;
+    host.scheduler.EndRendering();
+    host.runtime.Transit(depth.image, depth.Layout(), PS::eFragmentShader | PS::eComputeShader,
+                         AF::eShaderRead);
+    if (lights) {
+        for (const Input& input : lit) {
+            host.runtime.Transit(input.image, input.Layout(), PS::eFragmentShader,
+                                 AF::eShaderRead);
+        }
+    }
+    host.runtime.Transit(dst, vk::ImageLayout::eColorAttachmentOptimal,
+                         PS::eColorAttachmentOutput,
+                         AF::eColorAttachmentWrite | AF::eColorAttachmentRead);
+    // With it the game's writes to the sprites so far.
+    host.runtime.FlushBarriers();
+    const auto cmdbuf = host.scheduler.CommandBuffer();
+    const auto barrier = [&](vk::PipelineStageFlags2 src, vk::AccessFlags2 src_access,
+                             vk::PipelineStageFlags2 to, vk::AccessFlags2 to_access) {
+        const vk::MemoryBarrier2 memory{.srcStageMask = src,
+                                        .srcAccessMask = src_access,
+                                        .dstStageMask = to,
+                                        .dstAccessMask = to_access};
+        cmdbuf.pipelineBarrier2(
+            vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &memory});
+    };
+    if (!std::exchange(state.cleared, true)) {
+        cmdbuf.fillBuffer(state.sparks->Handle(), 0, StateBytes, 0);
+        cmdbuf.fillBuffer(state.bins->Handle(), 0, LightBinsBytes, 0);
+        barrier(PS::eAllTransfer, AF::eTransferWrite, PS::eComputeShader | PS::eVertexShader,
+                AF::eShaderRead | AF::eShaderWrite);
+    }
+    std::array<vk::DescriptorBufferInfo, 6> buffers{};
+    buffers[0] = {.buffer = state.sparks->Handle(), .offset = 0, .range = StateBytes};
+    for (u32 i = 0; i < bound.size(); ++i) {
+        buffers[i + 1] = {.buffer = bound[i].buffer->Handle(),
+                          .offset = bound[i].offset,
+                          .range = bound[i].size};
+    }
+    const std::array images{
+        vk::DescriptorImageInfo{.sampler = *state.sampler,
+                                .imageView = depth.view,
+                                .imageLayout = depth.Layout()},
+        vk::DescriptorImageInfo{.sampler = *state.sampler,
+                                .imageView = sprites,
+                                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal},
+    };
+    std::array<vk::WriteDescriptorSet, 8> writes{};
+    for (u32 i = 0; i < writes.size(); ++i) {
+        writes[i] = {.dstBinding = i, .descriptorCount = 1};
+        if (i < 6) {
+            writes[i].descriptorType = vk::DescriptorType::eStorageBuffer;
+            writes[i].pBufferInfo = &buffers[i];
+        } else {
+            writes[i].descriptorType = vk::DescriptorType::eCombinedImageSampler;
+            writes[i].pImageInfo = &images[i - 6];
+        }
+    }
+    constexpr auto all_stages = vk::ShaderStageFlagBits::eCompute |
+                                vk::ShaderStageFlagBits::eVertex |
+                                vk::ShaderStageFlagBits::eFragment;
+    const vk::RenderingAttachmentInfo attachment{
+        .imageView = *dst->FindView(view).image_view,
+        .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+        .loadOp = vk::AttachmentLoadOp::eLoad,
+        .storeOp = vk::AttachmentStoreOp::eStore,
+    };
+    const vk::Rect2D whole{.extent = {dst->info.size.width, dst->info.size.height}};
+    const vk::RenderingInfo rendering{
+        .renderArea = whole,
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &attachment,
+    };
+    if (lights) {
+        const vk::DescriptorBufferInfo bins{
+            .buffer = state.bins->Handle(), .offset = 0, .range = LightBinsBytes};
+        const vk::DescriptorBufferInfo made{
+            .buffer = state.lights->Handle(), .offset = 0, .range = LightsBytes};
+        std::array<vk::DescriptorImageInfo, 2> lit_images{};
+        std::array<vk::WriteDescriptorSet, 11> lit_writes{};
+        std::copy(writes.begin(), writes.end(), lit_writes.begin());
+        lit_writes[0].pBufferInfo = &bins;
+        lit_writes[8] = {.dstBinding = 8,
+                         .descriptorCount = 1,
+                         .descriptorType = vk::DescriptorType::eStorageBuffer,
+                         .pBufferInfo = &made};
+        for (u32 i = 0; i < 2; ++i) {
+            lit_images[i] = {.sampler = *state.sampler,
+                             .imageView = lit[i].view,
+                             .imageLayout = lit[i].Layout()};
+            lit_writes[9 + i] = {.dstBinding = 9 + i,
+                                 .descriptorCount = 1,
+                                 .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                                 .pImageInfo = &lit_images[i]};
+        }
+        // The draw's arguments and how many lights there are.
+        constexpr std::array<u32, 8> none{0, 1, 0, 0, 0, 0, 0, 0};
+        barrier(PS::eComputeShader | PS::eFragmentShader | PS::eDrawIndirect, AF::eShaderWrite,
+                PS::eAllTransfer | PS::eComputeShader,
+                AF::eTransferWrite | AF::eShaderRead | AF::eShaderWrite);
+        cmdbuf.updateBuffer(state.lights->Handle(), 0, sizeof(none), none.data());
+        barrier(PS::eAllTransfer, AF::eTransferWrite, PS::eComputeShader,
+                AF::eShaderRead | AF::eShaderWrite);
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *state.lights_compute);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *state.lights_layout, 0,
+                                    lit_writes);
+        for (const u32 mode : {0u, 1u}) {
+            push.mode = mode;
+            cmdbuf.pushConstants(*state.lights_layout, all_stages, 0, sizeof(push), &push);
+            cmdbuf.dispatch((mode == 0 ? LitSprites : LightBins) / 64, 1, 1);
+            barrier(PS::eComputeShader, AF::eShaderWrite,
+                    PS::eComputeShader | PS::eFragmentShader | PS::eDrawIndirect,
+                    AF::eShaderRead | AF::eShaderWrite | AF::eIndirectCommandRead);
+        }
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *lights_pipeline);
+        cmdbuf.setViewport(0, vk::Viewport{.width = static_cast<float>(whole.extent.width),
+                                           .height = static_cast<float>(whole.extent.height),
+                                           .maxDepth = 1.0f});
+        cmdbuf.setScissor(0, whole);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *state.lights_layout, 0,
+                                    lit_writes);
+        cmdbuf.pushConstants(*state.lights_layout, all_stages, 0, sizeof(push), &push);
+        cmdbuf.beginRendering(rendering);
+        cmdbuf.drawIndirect(state.lights->Handle(), 0, 1, 16);
+        cmdbuf.endRendering();
+        barrier(PS::eColorAttachmentOutput, AF::eColorAttachmentWrite, PS::eColorAttachmentOutput,
+                AF::eColorAttachmentWrite | AF::eColorAttachmentRead);
+    }
+    if (step && !off) {
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *state.compute);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *state.layout, 0, writes);
+        for (const u32 mode : {0u, 1u}) {
+            // After the draw of the frame before, and the move before the making.
+            barrier(PS::eComputeShader | PS::eVertexShader, AF::eShaderWrite, PS::eComputeShader,
+                    AF::eShaderRead | AF::eShaderWrite);
+            push.mode = mode;
+            cmdbuf.pushConstants(*state.layout, all_stages, 0, sizeof(push), &push);
+            cmdbuf.dispatch((mode == 0 ? Count : Made) / 64, 1, 1);
+        }
+        barrier(PS::eComputeShader, AF::eShaderWrite, PS::eVertexShader, AF::eShaderRead);
+    }
+    if (!off) {
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+        vp.minDepth = 0.0f;
+        vp.maxDepth = 1.0f;
+        cmdbuf.setViewport(0, vp);
+        cmdbuf.setScissor(0, whole);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *state.layout, 0, writes);
+        cmdbuf.pushConstants(*state.layout, all_stages, 0, sizeof(push), &push);
+        cmdbuf.beginRendering(rendering);
+        cmdbuf.draw(Count * 6, 1, 0, 0);
+        cmdbuf.endRendering();
+    }
+    host.scheduler.GetDynamicState().Invalidate();
+    const Render::Buffer* stream = &cache.GetStreamBuffer();
+    for (const Bound& b : bound) {
+        if (b.buffer != stream) {
+            host.runtime.AccessBuffer(b.buffer, b.offset, b.size,
+                                      PS::eComputeShader | PS::eVertexShader, AF::eShaderRead);
+        }
+    }
+    dst->flags |= Render::ImageFlagBits::GpuModified;
+    dst->flags &= ~Render::ImageFlagBits::Dirty;
+}
+
+} // Anonymous namespace
+
+bool ReadySprites(Host& host, const Draw& draw) {
+    if (EffectsQuality() != 1) {
+        return false;
+    }
+    std::array<Render::Image*, GameTextures::SpriteKinds> arrays{};
+    for (u32 kind = 0; kind < GameTextures::SpriteKinds; ++kind) {
+        vk::ImageView view;
+        arrays[kind] = SampledImage(host, GameTextures::SpriteBindings[kind], view);
+        if (!arrays[kind]) {
+            return false;
+        }
+    }
+    GameTextures::UpdateSprites(host.instance, host.scheduler, host.runtime, arrays);
+    DrawSparks(host, draw);
+    return false;
+}
+
+bool ReadyWater(Host& host, const Draw&) {
+    if (EffectsQuality() == 1) {
+        GameTextures::EnsureWaves(host.instance, host.scheduler, host.runtime);
+    }
+    return false;
+}
+
+namespace {
+
+/// The far sun shadow map as the last cascade's mask read it, for the volumetric fog.
+struct SunShadow {
+    bool noted = false;
+    Input map{};
+    std::array<float, 16> to_map{};
+    bool has_camera = false;
+    std::array<float, 3> camera{};
+} sun_shadow;
+
+} // Anonymous namespace
+
+bool NoteSunShadow(Host& host, const Draw&) {
+    sun_shadow.noted = false;
+    if (EffectsQuality() != 1 || !ReadConstants(host.ps, 1, 32, sun_shadow.to_map)) {
+        return false;
+    }
+    // A plain placing: scaled, turned and moved.
+    const auto& m = sun_shadow.to_map;
+    if (m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f || m[15] != 1.0f) {
+        return false;
+    }
+    sun_shadow.map.image = SampledImage(host, 3, sun_shadow.map.view);
+    sun_shadow.noted = sun_shadow.map.image && sun_shadow.map.IsDepth();
+    return false;
+}
+
+bool NoteRainMap(Host& host, const Draw& draw) {
+    rain_frame.map = rain_frame.scene = false;
+    sun_shadow.has_camera = ReadConstants(host.ps, 3, 48, sun_shadow.camera);
+    if (!RainOn()) {
+        return false;
+    }
+    std::array<float, 16> view{};  // Buffer 0, dwords 16-31.
+    std::array<float, 16> to_map{}; // Buffer 1, dwords 32-47.
+    std::array<float, 2> ripple{}; // Buffer 2, dwords 5, 6: 0 when it isn't raining.
+    std::array<float, 3> camera{}; // Buffer 3, dwords 48-50.
+    if (!ReadConstants(host.ps, 0, 16, view) || !ReadConstants(host.ps, 1, 32, to_map) ||
+        !ReadConstants(host.ps, 2, 5, ripple) || !ReadConstants(host.ps, 3, 48, camera)) {
+        return false;
+    }
+    const float strength = std::clamp(ripple[0] * 10.0f, 0.0f, 1.5f);
+    static int logged = -1;
+    if (const int now = strength > 0.0f; now != std::exchange(logged, now)) {
+        LOG_INFO(Render_Vulkan, "Rain: strength {} (ripples {} {})", strength, ripple[0], ripple[1]);
+    }
+    if (!(strength > 0.0f) || draw.rt0_width == 0 || draw.rt0_height == 0) {
+        return false;
+    }
+    // The rain falls straight down the map's z: its matrix only scales and moves.
+    for (const u32 i : {1u, 2u, 3u, 4u, 6u, 7u, 8u, 9u, 11u}) {
+        if (to_map[i] != 0.0f) {
+            return false;
+        }
+    }
+    rain_frame.depth.image = SampledImage(host, 1, rain_frame.depth.view);
+    rain_frame.rain_map.image = SampledImage(host, 2, rain_frame.rain_map.view);
+    if (!rain_frame.depth.image || !rain_frame.rain_map.image || !rain_frame.depth.IsDepth() ||
+        !rain_frame.rain_map.IsDepth()) {
+        return false;
+    }
+    auto& f = rain_frame.f;
+    f[0] = 1.0f / draw.rt0_width;
+    f[1] = 1.0f / draw.rt0_height;
+    for (u32 i = 0; i < 3; ++i) {
+        f[2 + i] = view[12 + i];
+        f[5 + i] = view[i];
+        f[8 + i] = view[4 + i];
+        f[13 + i] = to_map[i * 5];
+        f[16 + i] = to_map[12 + i];
+        f[21 + i] = camera[i];
+    }
+    f[11] = view[15];
+    f[12] = view[11];
+    f[19] = strength;
+    f[20] = g_effects_time.load(std::memory_order_relaxed);
+    rain_frame.map = true;
+    return false;
+}
+
+bool NoteRainScene(Host& host, const Draw& draw) {
+    if (!rain_frame.map || rain_frame.scene) {
+        return false;
+    }
+    Render::Image* target = host.color_target(host, 0);
+    rain_frame.sky.image = SampledImage(host, 2, rain_frame.sky.view);
+    if (!target || !rain_frame.sky.image || rain_frame.sky.image->info.resources.layers < 6 ||
+        target->info.size.width != draw.rt0_width ||
+        target->info.size.height != draw.rt0_height ||
+        rain_frame.depth.image->info.size.width != draw.rt0_width ||
+        rain_frame.depth.image->info.size.height != draw.rt0_height) {
+        return false;
+    }
+    rain_frame.target = target;
+    rain_frame.target_view = Render::ImageViewInfo{draw.regs.color_buffers[0]};
+    rain_frame.export_map = PackedExportMap(draw);
+    rain_frame.scene = true;
+    return false;
+}
+
+bool RunRain(Host& host, const Draw&) {
+    if (!rain_frame.map || !rain_frame.scene) {
+        return false;
+    }
+    rain_frame.map = rain_frame.scene = false;
+    struct Push {
+        float f[25];
+    };
+    static_assert(sizeof(Push) <= 128);
+    using S = FullscreenPass::Sampling;
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        constexpr auto clamp = vk::SamplerAddressMode::eClampToEdge;
+        const std::array sampling{
+            S{vk::Filter::eNearest, clamp},
+            S{vk::Filter::eLinear, clamp, vk::CompareOp::eGreaterOrEqual},
+            S{vk::Filter::eLinear, clamp},
+        };
+        p->Create(host.instance.GetDevice(), sizeof(Push), sampling, Blend::AlphaOverZeroAlpha);
+        return p;
+    }();
+    Push push{};
+    std::memcpy(push.f, rain_frame.f.data(), sizeof(rain_frame.f));
+    std::memcpy(&push.f[24], &rain_frame.export_map, 4);
+    pass.Draw(host, std::array{rain_frame.depth, rain_frame.rain_map, rain_frame.sky},
+              *rain_frame.target, rain_frame.target_view,
+              pass.Get(host.instance.GetDevice(), rain_frame.target_view.format, RAIN_FRAG,
+                       "rain.frag", nullptr, vk::Format::eUndefined, nullptr, 0x7),
+              &push, sizeof(push));
+    return false;
+}
+
+namespace {
+
+/// An image of our own a pass draws into, kept for the run.
+struct OwnTarget {
+    u32 width = 0, height = 0;
+    Render::UniqueImage image;
+    vk::UniqueImageView view;
+};
+
+/// The sun's light in the air (volumetric.frag) for a scene of `scene`'s size and `depth`; null:
+/// no shadow map noted this frame.
+vk::ImageView DrawVolume(Host& host, const Render::Image& scene, const Input& depth,
+                         std::span<const float, 11> ray, float depth_bias, float depth_scale) {
+    if (!std::exchange(sun_shadow.noted, false)) {
+        return {};
+    }
+    struct Push {
+        float f[30];
+    };
+    static_assert(sizeof(Push) <= 128);
+    constexpr vk::Format format = vk::Format::eR16G16B16A16Sfloat;
+    using S = FullscreenPass::Sampling;
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        constexpr auto clamp = vk::SamplerAddressMode::eClampToEdge;
+        const std::array sampling{
+            S{vk::Filter::eNearest, clamp},
+            S{vk::Filter::eLinear, clamp, vk::CompareOp::eGreaterOrEqual},
+        };
+        p->Create(host.instance.GetDevice(), sizeof(Push), sampling);
+        return p;
+    }();
+    static std::vector<std::unique_ptr<OwnTarget>>& targets =
+        *new std::vector<std::unique_ptr<OwnTarget>>;
+    const u32 width = std::max(1u, (scene.info.size.width + 1) / 2);
+    const u32 height = std::max(1u, (scene.info.size.height + 1) / 2);
+    const vk::Device device = host.instance.GetDevice();
+    OwnTarget* target = nullptr;
+    for (const auto& t : targets) {
+        if (t->width == width && t->height == height) {
+            target = t.get();
+        }
+    }
+    if (!target) {
+        auto t = std::make_unique<OwnTarget>();
+        t->width = width;
+        t->height = height;
+        t->image = Render::UniqueImage{device, host.instance.GetAllocator()};
+        t->image.device = device;
+        t->image.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = format,
+            .extent = {width, height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        t->view = Check<"create volume view">(device.createImageViewUnique({
+            .image = t->image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = format,
+            .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                                 .levelCount = 1,
+                                 .layerCount = 1},
+        }));
+        target = targets.emplace_back(std::move(t)).get();
+        LOG_INFO(Render_Vulkan, "Volumetric fog: {}x{}, shadow map {}x{}, camera {}", width, height,
+                 sun_shadow.map.image->info.size.width, sun_shadow.map.image->info.size.height,
+                 sun_shadow.has_camera);
+    }
+    Push push{};
+    push.f[0] = 1.0f / width;
+    push.f[1] = 1.0f / height;
+    for (u32 i = 0; i < 9; ++i) {
+        push.f[2 + i] = ray[(i / 3) * 4 + i % 3];
+    }
+    push.f[11] = depth_bias;
+    push.f[12] = depth_scale;
+    for (u32 row = 0; row < 3; ++row) {
+        for (u32 i = 0; i < 4; ++i) {
+            push.f[13 + row * 4 + i] = sun_shadow.to_map[i * 4 + row];
+        }
+    }
+    push.f[25] = g_effects_time.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < 3; ++i) {
+        push.f[26 + i] = sun_shadow.camera[i];
+    }
+    push.f[29] = sun_shadow.has_camera ? 1.0f / 75000.0f : 0.0f;
+
+    host.scheduler.EndRendering();
+    const std::array inputs{depth, sun_shadow.map};
+    for (const Input& input : inputs) {
+        host.runtime.Transit(input.image, input.Layout(), vk::PipelineStageFlagBits2::eFragmentShader,
+                             vk::AccessFlagBits2::eShaderRead);
+    }
+    host.runtime.FlushBarriers();
+    const auto cmdbuf = host.scheduler.CommandBuffer();
+    const auto barrier = [&](vk::PipelineStageFlags2 from, vk::AccessFlags2 wrote,
+                             vk::PipelineStageFlags2 to, vk::AccessFlags2 access,
+                             vk::ImageLayout was, vk::ImageLayout now) {
+        const vk::ImageMemoryBarrier2 b{
+            .srcStageMask = from,
+            .srcAccessMask = wrote,
+            .dstStageMask = to,
+            .dstAccessMask = access,
+            .oldLayout = was,
+            .newLayout = now,
+            .image = target->image,
+            .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                                 .levelCount = 1,
+                                 .layerCount = 1},
+        };
+        cmdbuf.pipelineBarrier2(
+            vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+    };
+    using Stage = vk::PipelineStageFlagBits2;
+    using Access = vk::AccessFlagBits2;
+    barrier(Stage::eFragmentShader, {}, Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite,
+            vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal);
+    std::array<vk::DescriptorImageInfo, 2> infos{};
+    std::array<vk::WriteDescriptorSet, 2> writes{};
+    for (u32 i = 0; i < inputs.size(); ++i) {
+        infos[i] = {.sampler = *pass.samplers[i],
+                    .imageView = inputs[i].view,
+                    .imageLayout = inputs[i].Layout()};
+        writes[i] = {.dstBinding = i,
+                     .descriptorCount = 1,
+                     .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                     .pImageInfo = &infos[i]};
+    }
+    const vk::RenderingAttachmentInfo attachment{
+        .imageView = *target->view,
+        .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+        .loadOp = vk::AttachmentLoadOp::eDontCare,
+        .storeOp = vk::AttachmentStoreOp::eStore,
+    };
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics,
+                        pass.Get(device, format, VOLUMETRIC_FRAG, "volumetric.frag"));
+    cmdbuf.setViewport(0, vk::Viewport{.width = static_cast<float>(width),
+                                       .height = static_cast<float>(height),
+                                       .maxDepth = 1.0f});
+    cmdbuf.setScissor(0, vk::Rect2D{.extent = {width, height}});
+    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pass.layout, 0, writes);
+    cmdbuf.pushConstants(*pass.layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(push), &push);
+    cmdbuf.beginRendering(vk::RenderingInfo{
+        .renderArea = {.extent = {width, height}},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &attachment,
+    });
+    cmdbuf.draw(3, 1, 0, 0);
+    cmdbuf.endRendering();
+    barrier(Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite, Stage::eFragmentShader,
+            Access::eShaderSampledRead, vk::ImageLayout::eColorAttachmentOptimal,
+            vk::ImageLayout::eShaderReadOnlyOptimal);
+    // The game's draws bind their own state: nothing may be taken as still bound.
+    host.scheduler.GetDynamicState().Invalidate();
+    return *target->view;
+}
+
+} // Anonymous namespace
+
+bool RunSceneFog(Host& host, const Draw& draw) {
+    if (RainOn()) {
+        NoteRainScene(host, draw);
+    }
+    struct Push {
+        float f[40];
     };
     static u32 refused = 0, logged = 0;
     // Checked before the pass is made: its layout needs them.
@@ -2084,7 +2945,8 @@ bool RunSceneFog(Host& host, const Draw& draw) {
             const vk::Filter f0 = (i & 1) ? vk::Filter::eLinear : vk::Filter::eNearest;
             const vk::Filter f1 = (i & 2) ? vk::Filter::eLinear : vk::Filter::eNearest;
             (*p)[i] = new FullscreenPass;
-            (*p)[i]->Create(host.instance.GetDevice(), sizeof(Push), {f0, f1, f1, f0});
+            (*p)[i]->Create(host.instance.GetDevice(), sizeof(Push),
+                            {f0, f1, f1, f0, vk::Filter::eNearest});
         }
         return p;
     }();
@@ -2129,9 +2991,10 @@ bool RunSceneFog(Host& host, const Draw& draw) {
     };
     // The game's own P468 binds that same 1x1 RGBA8 texture in those frames (Ctrl+F12 trace,
     // 11-17), so the inputs match; why the pass reads it otherwise is still open.
-    if (shafts_info.pixel_format != vk::Format::eR8Unorm ||
+    // With the sun's shadows along the ray the shafts aren't read.
+    if (!sun_shadow.noted && (shafts_info.pixel_format != vk::Format::eR8Unorm ||
         !eighth(dst->info.size.width, shafts_info.size.width) ||
-        !eighth(dst->info.size.height, shafts_info.size.height)) {
+        !eighth(dst->info.size.height, shafts_info.size.height))) {
         const auto shafts_sharp = host.ps.images[1].GetSharp(host.ps);
         // A 1x1 RGBA8 texture shows up there in some frames (11-17), where the game's own draw
         // (Ctrl+F12 trace, P468) is to be compared with what the pass resolved: each input as
@@ -2206,6 +3069,8 @@ bool RunSceneFog(Host& host, const Draw& draw) {
         return false;
     }
     const AmdGpu::CompMapping before_mapping = before_info.mapping;
+    const vk::ImageView volume = DrawVolume(host, *dst, in[0], ray, c1[0], c1[1]);
+    push.f[39] = volume ? 1.0f : 0.0f;
     const vk::ImageView copy_view = CopyTarget(host, *dst, before_mapping);
     const u32 variant = (linear(s0) ? 1u : 0u) | (linear(s1) ? 2u : 0u);
     const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
@@ -2218,7 +3083,10 @@ bool RunSceneFog(Host& host, const Draw& draw) {
                         u32(before_mapping.r), u32(before_mapping.g), u32(before_mapping.b),
                         u32(before_mapping.a), ray_buffer));
     FullscreenPass& pass = *passes[variant];
-    pass.Draw(host, std::array{in[0], in[1], in[2], Input{nullptr, copy_view}}, *dst, view,
+    pass.Draw(host,
+              std::array{in[0], in[1], in[2], Input{nullptr, copy_view},
+                         Input{nullptr, volume ? volume : copy_view}},
+              *dst, view,
               pass.Get(host.instance.GetDevice(), view.format, SCENE_FOG_FRAG, "scene_fog.frag"),
               &push, sizeof(push));
     return true;
@@ -2611,6 +3479,9 @@ bool RunFinalCopy(Host& host, const Draw& draw) {
 }
 
 bool RunCameraMotion(Host& host, const Draw& draw) {
+    if (RainOn()) {
+        RunRain(host, draw);
+    }
     struct Push {
         float f[14];
     };

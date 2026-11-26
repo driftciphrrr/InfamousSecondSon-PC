@@ -68,17 +68,18 @@ GpuInfo LargestGpu() {
 
 namespace AutoQuality = Common::AutoQuality;
 
-constexpr QualityPreset LowestPreset{"lowest", "50", "low", "reduced", true, "medium", "low"};
-constexpr QualityPreset LowPreset{"low", "67", "medium", "reduced", true, "high", "medium"};
+constexpr QualityPreset LowestPreset{"lowest", "50", "low", "reduced", true, "low", "low"};
+constexpr QualityPreset LowPreset{"low", "67", "medium", "reduced", true, "medium", "medium"};
 constexpr QualityPreset MediumPreset{"medium", "85", "medium", "reduced", true};
 constexpr QualityPreset HighPreset{"high", "100", "high", "reduced", false};
 /// Exactly as on PS4: the game's shadow map, textures, distances and reflections at full size.
 constexpr QualityPreset OriginalPreset{"original", "100", "medium", "full", false, "high", "high",
-                                       "medium", "original", "off"};
-/// Everything past PS4: 8192 sun shadows with every caster, full textures with 16x filtering,
-/// twice the detail distance, the finest reflections. For fast PCs.
+                                       "medium", "original", "off", "original"};
+/// Everything past PS4: 8192 sun shadows with every caster, full textures with 16x filtering, the
+/// finest reflections. For fast PCs. The game's own detail distances: past them it draws lamps
+/// that shine through the fog from where it never shows any (2026-11-24).
 constexpr QualityPreset EpicPreset{"epic",   "100",  "epic",  "full",  false,
-                                   "epic",   "epic", "epic",  "vivid", "medium"};
+                                   "epic",   "high", "epic",  "vivid", "medium"};
 constexpr std::array<const QualityPreset*, 4> Levels{&LowestPreset, &LowPreset, &MediumPreset,
                                                      &HighPreset};
 
@@ -459,6 +460,7 @@ void Settings::ApplyQualityPreset() {
     if (std::string_view{preset->name} == "original" || std::string_view{preset->name} == "epic") {
         values["color_grading"] = preset->color_grading;
         values["image_sharpening"] = preset->image_sharpening;
+        values["effects_quality"] = preset->effects_quality;
     }
     // Below native the game's frame is softer: FSR upscales it to the window and sharpens it.
     if (preset->fsr) {
@@ -545,6 +547,38 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         auto& passes = values["host_passes"];
         if (passes != "all" && ("," + passes + ",").find(",ssr_trace,") == std::string::npos) {
             passes = passes.empty() ? "ssr_trace" : passes + ",ssr_trace";
+        }
+    }
+    // effects_quality = original | enhanced (the default): the powers' smoke, fire and glow
+    // (docs/native/effects.md). The native tone mapping is added to host_passes for the glow.
+    {
+        const auto it = values.find("effects_quality");
+        // The sprites cost about twice as much enhanced: off by default on the low presets.
+        const auto q = values.find("quality");
+        const auto preset = PresetFor(q != values.end() ? q->second : "auto");
+        const bool low = preset && (std::string_view{preset->name} == "lowest" ||
+                                    std::string_view{preset->name} == "low");
+        std::string level = it != values.end() ? Lower(Trim(it->second))
+                            : low              ? "original"
+                                               : "enhanced";
+        if (const char* env = std::getenv("INFAMOUS_EFFECTS"); env && *env) {
+            level = env;
+        } else {
+            if (level != "original" && level != "enhanced" && level != "native") {
+                LOG_WARNING(Config, "settings.ini: effects_quality = {} isn't valid (original or "
+                                    "enhanced), left enhanced",
+                            level);
+                level = "enhanced";
+            }
+            _putenv_s("INFAMOUS_EFFECTS", level.c_str());
+        }
+        auto& passes = values["host_passes"];
+        for (const std::string pass : {"tonemap", "bloom_bright", "bloom_combine", "sun_shafts", "rain", "water", "sprites",
+                                       "volumetric", "scene_fog", "tiled_lighting"}) {
+            if (level == "enhanced" && passes != "all" &&
+                ("," + passes + ",").find("," + pass + ",") == std::string::npos) {
+                passes = passes.empty() ? pass : passes + "," + pass;
+            }
         }
     }
     for (const auto& [key, env] : {std::pair{"host_passes", "INFAMOUS_HOST_PASSES"},
@@ -742,7 +776,12 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
           std::tuple{"dlss_sharpness", "INFAMOUS_DLSS_SHARPNESS",
                      std::array<const char*, 6>{"off", "off", "low", "medium", "high", "off"}}}) {
         if (const auto it = values.find(key); it != values.end()) {
-            const auto value = Lower(it->second);
+            auto value = Lower(it->second);
+            // Older settings files ask for the game's own two positions, which DLSS upscales to a
+            // visible pattern of dots (every third pixel): the game's only by environment now.
+            if (std::string_view{key} == "dlss_jitter" && value == "game") {
+                value = "halton";
+            }
             if (std::ranges::find(valid, value) != valid.end() && !std::getenv(env)) {
                 _putenv_s(env, value.c_str());
             } else if (std::ranges::find(valid, value) == valid.end()) {
@@ -899,14 +938,14 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
     }
     // lod_detail = low | medium | high | epic: how far away the game keeps its detailed models,
     // lights and small objects before switching to simpler ones or fading them out (x0.8, x0.9,
-    // the game's own, x2.0: MemoryPatcher LodScale). Higher means less pop-in but more draws.
+    // the game's own, x1.25: MemoryPatcher LodScale). Higher means less pop-in but more draws.
     if (const auto it = values.find("lod_detail"); it != values.end()) {
         const std::string level = LodDetailLevel(it->second);
         // Low and medium only a little nearer: x0.5 looked far too bare (11-22).
         const char* scale = level == "low"      ? "0.8"
                             : level == "medium" ? "0.9"
                             : level == "high"   ? "1.0"
-                            : level == "epic"   ? "2.0"
+                            : level == "epic"   ? "1.25"
                                                 : nullptr;
         if (!scale) {
             LOG_WARNING(Config, "settings.ini: lod_detail = {} isn't valid (low, medium, high "

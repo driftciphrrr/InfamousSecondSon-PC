@@ -105,6 +105,17 @@ constexpr std::array Known{
     Replacement{.name = "fill", .ps_hash = 0xfa2ea78e, .run = RunFill},
     // The first mesh pass: P465's result copied back into the scene over its mesh (P466).
     Replacement{.name = "scene_copy", .ps_hash = 0xa310f0fe, .run = RunSceneCopy},
+    // Our waves for the water's shader, made ready before its draws bind their textures.
+    Replacement{.name = "water", .ps_hash = 0x29c851e0, .run = ReadyWater},
+    // Our array of the particles' sprites, with a table of what each shows.
+    Replacement{.name = "sprites", .ps_hash = 0x24dad4be, .run = ReadySprites},
+    // The far sun shadow map and its matrix, for the volumetric fog (scene_fog).
+    Replacement{.name = "volumetric", .ps_hash = 0x624af48a, .run = NoteSunShadow},
+    // Rain over the scene, on no pass of the game's: after the ones above, which draw it
+    // themselves where they share a shader. docs/native/effects.md.
+    Replacement{.name = "rain", .ps_hash = 0x9215a6e8, .run = NoteRainMap},
+    Replacement{.name = "rain", .ps_hash = 0xf3ce73fa, .run = NoteRainScene},
+    Replacement{.name = "rain", .ps_hash = 0x2bb2320e, .run = RunRain},
 };
 
 struct Registry {
@@ -170,6 +181,15 @@ auto FirstCandidate(u64 ps_hash) {
 }
 
 } // Anonymous namespace
+
+int EffectsQuality() {
+    static const int level = [] {
+        const char* env = std::getenv("INFAMOUS_EFFECTS");
+        const std::string_view value = env ? env : "";
+        return value == "enhanced" ? 1 : value == "native" ? 0 : -1;
+    }();
+    return level;
+}
 
 bool Covers(u64 ps_hash) {
     const auto candidate = FirstCandidate(ps_hash);
@@ -286,11 +306,23 @@ vk::Pipeline ComputePipeline(const Instance& instance, const Shader::Info& cs,
             const vk::ShaderModule module = CompileSPV(r.spirv, device);
             ASSERT(module);
             SetObjectName(device, module, r.name);
+            // Specialization constant 0: the enhanced look (shaders without it ignore it).
+            // INFAMOUS_CONTACT_SHADOWS=0 leaves it off for comparing.
+            const char* contact = std::getenv("INFAMOUS_CONTACT_SHADOWS");
+            const u32 enhanced =
+                EffectsQuality() == 1 && !(contact && std::string_view{contact} == "0") ? 1u : 0u;
+            const vk::SpecializationMapEntry entry{
+                .constantID = 0, .offset = 0, .size = sizeof(u32)};
+            const vk::SpecializationInfo spec{.mapEntryCount = 1,
+                                              .pMapEntries = &entry,
+                                              .dataSize = sizeof(u32),
+                                              .pData = &enhanced};
             pipeline = Check<"create host compute pipeline">(device.createComputePipelineUnique(
                 {}, vk::ComputePipelineCreateInfo{
                         .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
                                   .module = module,
-                                  .pName = "main"},
+                                  .pName = "main",
+                                  .pSpecializationInfo = &spec},
                         .layout = layout,
                     }));
             device.destroyShaderModule(module);
@@ -341,7 +373,7 @@ namespace Render::Vk {
 
 bool Rasterizer::RunHostPass(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs,
                              const AmdGpu::CbDbExtent* cb_extents, AmdGpu::CbDbExtent db_extent,
-                             bool is_indexed, u32 index_offset) {
+                             bool is_indexed, u32 index_offset, VAddr indirect_args) {
     // The registers and extents are the caller's: Liverpool::ActiveRegs() reads a thread_local
     // set in vk_rasterizer.cpp, which read here gave the live registers (no colour targets,
     // 11-16), not the draw thread's copy.
@@ -392,6 +424,7 @@ bool Rasterizer::RunHostPass(const GraphicsPipeline* pipeline, const AmdGpu::Reg
         .is_indexed = is_indexed,
         .index_offset = index_offset,
         .vertex_offset = DrawVertexOffset(regs, pipeline),
+        .indirect_args = indirect_args,
     };
     if (!replacement->run(host, draw)) {
         return false;

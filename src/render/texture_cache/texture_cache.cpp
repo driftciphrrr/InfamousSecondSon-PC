@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+#include <cmath>
 #include <map>
 #include <cstdlib>
 #include <ctime>
@@ -23,6 +25,7 @@
 #include "render/vram_blocks.h"
 
 #include <vk_mem_alloc.h>
+#include "render/vulkan/host_passes/pass_replace.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_runtime.h"
@@ -853,6 +856,17 @@ void TextureCache::RefreshImage(Image& image) {
     // Textures the game loads from memory can be dumped and replaced, by their data.
     std::optional<u64> data_hash;
     bool scaled_replacement = false;
+    if (image.info.props.is_block && image.info.resources.layers == 1 &&
+        image.info.resources.levels > 1) {
+        // How many the pack can't know: their data came by GPU copies.
+        static u32 from_memory = 0, from_gpu = 0;
+        ++(is_gpu_modified ? from_gpu : from_memory);
+        if ((from_memory + from_gpu) % 1000 == 0) {
+            LOG_INFO(Render_Vulkan, "Block-compressed uploads: {} from memory, {} from GPU copies",
+                     from_memory, from_gpu);
+        }
+    }
+    image.pack_pending = 0;
     if (!is_gpu_modified && image.info.host_mip_drop == 0 && replacer.Wants(image)) {
         data_hash = TextureReplacer::Hash(image);
         if (replacer.HasScaled(image, *data_hash)) {
@@ -878,7 +892,9 @@ void TextureCache::RefreshImage(Image& image) {
 
     runtime.UploadImage(&image, buffer, image_copies);
     stall.AddBytes(image.info.guest_size);
-    if (scaled_replacement && replacer.TryReplaceScaled(image, *data_hash)) {
+    if (scaled_replacement &&
+        (replacer.QueueScaled(image, slot_images.GetSlotId(image).index, *data_hash) ||
+         image.IsScaled())) {
         return;
     }
     if (data_hash) {
@@ -892,12 +908,15 @@ void TextureCache::RefreshImage(Image& image) {
 void TextureCache::ApplyTexReplace(Image& image) {
     // Keyboard and mouse icons over the game's button glyphs: the listed rectangles of the
     // texture just uploaded get the pictures, after every upload, so the game's own never show.
+    // Keyboard / mouse or Xbox pictures, whichever device was used last; a PlayStation pad keeps
+    // the game's own.
     const auto* target = TexReplace::Find(image.info); // also remembers it for device switches
-    if (!target || !TexReplace::PicturesActive()) {
+    const auto* patches = target ? TexReplace::ActivePatches(*target) : nullptr;
+    if (!patches || patches->empty()) {
         return;
     }
     u64 total = 0;
-    for (const auto& patch : target->patches) {
+    for (const auto& patch : *patches) {
         total += Common::AlignUp(patch.rgba.size(), 16);
     }
     if (total == 0) {
@@ -908,7 +927,7 @@ void TextureCache::ApplyTexReplace(Image& image) {
     const bool swap = TexReplace::SwapRedBlue(image.info);
     SmallVector<vk::BufferImageCopy, 32> copies;
     u64 offset = 0;
-    for (const auto& patch : target->patches) {
+    for (const auto& patch : *patches) {
         u8* out = staging.mapped + offset;
         std::memcpy(out, patch.rgba.data(), patch.rgba.size());
         if (swap) {
@@ -1458,6 +1477,13 @@ void TextureCache::DumpRecentImages() {
 }
 
 void TextureCache::RunGarbageCollector() {
+    {
+        static const auto start = std::chrono::steady_clock::now();
+        const auto seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        Render::Vk::PassReplace::g_effects_time.store(
+            static_cast<float>(std::fmod(seconds, 1024.0)), std::memory_order_relaxed);
+    }
     if (TextureReplacer::TakeFrameDumpRequest()) {
         DumpRecentImages();
     }
@@ -1476,22 +1502,33 @@ void TextureCache::RunGarbageCollector() {
         // Every registered image, by slot: the LRU list was left after about 10 of ~4600 (11-22),
         // so it can't be trusted to reach them all.
         const auto visit = [&](Image& image) {
+            // Every block-compressed one, whatever its size: small ones hold the texture pack's
+            // pictures at Epic, and the blocks of memory they share with the rest only go back to
+            // the driver once nothing is left in them (a switch to Low freed 1.2 GB of images and
+            // 120 MB of memory, 11-24).
             const auto& info = image.info;
-            if (info.host_mip_drop == 0) {
+            const bool packed = image.scaled || image.pack_pending != 0;
+            if (info.host_mip_drop == 0 && !packed) {
+                const bool from_gpu = True(image.flags & ImageFlagBits::GpuModified);
                 if (!info.props.is_block) {
                     ++not_block;
                     return false;
                 }
-                if (info.resources.levels <= 1) {
+                if (info.resources.levels <= 1 && from_gpu) {
                     ++one_level;
                     return false;
                 }
-                if (info.type != AmdGpu::ImageType::Color2D &&
+                if (from_gpu && info.type != AmdGpu::ImageType::Color2D &&
                     info.type != AmdGpu::ImageType::Color2DArray) {
                     ++other_type;
                     return false;
                 }
-                if (std::max(info.size.width, info.size.height) < 512) {
+                if (info.resources.layers >= 64 && (info.resources.layers < 512 ||
+                                                    TextureQuality() != TextureQualityLevel::Low)) {
+                    ++other_type; // The probes, 176 MB: their size changes with Low only.
+                    return false;
+                }
+                if (std::max(info.size.width, info.size.height) < 512 && from_gpu) {
                     ++small;
                     return false;
                 }
@@ -1514,6 +1551,7 @@ void TextureCache::RunGarbageCollector() {
                 visit(slot_images[id]);
             }
         }
+        UseNextTexturePool();
         for (const ImageId id : stale) {
             Image& image = slot_images[id];
             // Not written back (DownloadImageMemory): the data is the game's, still in memory.
@@ -1560,6 +1598,20 @@ void TextureCache::RunGarbageCollector() {
         }
         LOG_INFO(Render_Vulkan, "Shadow maps {}x / {}x of 2048 from now ({} made again)",
                  SunShadowScale(), SpotShadowScale(), stale.size());
+    }
+    // Texture pack pictures read since the last frame, between submissions.
+    for (const auto& ready : replacer.TakeReady()) {
+        const ImageId id{ready.slot};
+        if (!slot_images.IsAllocated(id)) {
+            continue;
+        }
+        Image& image = slot_images[id];
+        if (True(image.flags & ImageFlagBits::Registered) &&
+            False(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::GpuDirty |
+                                 ImageFlagBits::CpuDirty))) {
+            scheduler.EndRendering();
+            replacer.ApplyReady(image, ready);
+        }
     }
     GarbageCollectImages();
     GarbageCollectSamplers();

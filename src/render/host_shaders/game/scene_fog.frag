@@ -6,7 +6,9 @@
 // The fog over the full-size scene (game ps 0xf3ce73fa, P468), made natively. As the fog over
 // the quarter-size transparents (quarter_fog.frag), with the distance straight along the ray and
 // light scattered toward the sun added to the sky cube's colour: a phase function of the angle to
-// the sun, let through by the sun shafts' occlusion (P457) near the camera. docs/native/fog.md.
+// the sun, let through by the sun shafts' occlusion (P457) near the camera. Enhanced, the light is
+// let through by the sun's own shadows along the ray (volumetric.frag), and the mist there laid
+// over it. docs/native/fog.md.
 
 layout(set = 0, binding = 0) uniform sampler2D depth;
 // The sun shafts' occlusion, an R8 image at an eighth of the size.
@@ -14,12 +16,16 @@ layout(set = 0, binding = 1) uniform sampler2D shafts;
 layout(set = 0, binding = 2) uniform sampler2DArray sky;
 // A copy of the target as the draw found it.
 layout(set = 0, binding = 3) uniform sampler2D before;
+// The sun's light in the air at half size (volumetric.frag), when [39] is set.
+layout(set = 0, binding = 4) uniform sampler2D volume;
 
 layout(push_constant) uniform Params {
     // [0..1] 1 / the target's size; [2] the export map; [3..27] the pixel shader's buffer 0,
     // dwords 0-24; [28..29] buffer 1, dwords 0, 1; [30..38] the vertex shader's ray from the clip
     // position, its dwords 32-34, 36-38, 40-42.
-    float f[39];
+    // [39] 0: the game's fog; else the volume's light in it, 1 / (this) the size of the volume's
+    // texels in this target's.
+    float f[40];
 } p;
 
 layout(location = 0) out vec4 frag_color;
@@ -30,6 +36,38 @@ float Keep(float x) {
 
 float A(uint i) {
     return p.f[3u + i];
+}
+
+/// The volume here: 4x4 of its texels, those at about this distance.
+vec3 Volume(vec2 uv, float distance) {
+    const vec2 size = vec2(textureSize(volume, 0));
+    const vec2 at = uv * size - 0.5;
+    const ivec2 base = ivec2(floor(at)) - 1;
+    const vec2 f = at - floor(at);
+    vec3 sum = vec3(0.0);
+    float weights = 0.0;
+    const vec4 wx = vec4(1.0 - f.x, 1.0, 1.0, f.x);
+    const vec4 wy = vec4(1.0 - f.y, 1.0, 1.0, f.y);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const vec4 v = texelFetch(volume, clamp(base + ivec2(x, y), ivec2(0), ivec2(size) - 1), 0);
+            // Past the volume's reach every distance is as good as another.
+            const float a = min(v.a, 19000.0);
+            const float b = min(distance, 19000.0);
+            const float w = wx[x] * wy[y] / (0.02 + abs(a - b) / max(min(a, b), 50.0));
+            sum += v.rgb * w;
+            weights += w;
+        }
+    }
+    return sum / max(weights, 1e-6);
+}
+
+float DepthFog(float e, float ez) {
+    if (abs(ez) > 9.9999997473787516355514526367188e-05) {
+        const float hgt = ez * e + A(9u);
+        return A(11u) * ((A(12u) + sqrt(hgt * hgt + A(10u))) / ez) + A(7u) * e;
+    }
+    return A(8u) * e;
 }
 
 void main() {
@@ -51,7 +89,7 @@ void main() {
     if (open) {
         precise float h = A(18u) * ez + A(19u);
         t = clamp(h, 0.0, 1.0);
-        if (t == 0.0) {
+        if (t == 0.0 && p.f[39] == 0.0) {
             discard;
         }
     }
@@ -66,7 +104,18 @@ void main() {
     precise float lin = p.f[29] * d + p.f[28];
     precise float len = (1.0 / lin) * sqrt(len2);
     precise vec3 light = vec3(A(13u) * phase, A(14u) * phase, A(15u) * phase);
-    if (!open) {
+    const vec3 sunlight = light;
+    vec3 air = vec3(1.0, 0.0, 0.0);
+    if (p.f[39] != 0.0) {
+        air = Volume(uv, open ? 4.0e6 : len);
+        // The share of the fog's light that comes from the shadow map's reach; what lies behind
+        // it is in the sun but for what the shafts say.
+        const float all_fog = open ? 1.0 : 1.0 - exp(-max(DepthFog(max(0.0, len - A(2u)), ez), 0.0));
+        const float near_fog = 1.0 - exp(-max(DepthFog(max(0.0, min(len, 19000.0) - A(2u)), ez), 0.0));
+        const float share = clamp(near_fog / max(all_fog, 1e-5), 0.0, 1.0);
+        // Held back near by: the game has none of it where the shafts see no sun on screen.
+        light *= mix(1.0, 0.7 * air.x, share);
+    } else if (!open) {
         // Let through by the shafts' occlusion near the camera, all of it from a distance on.
         const float shaft = textureLod(shafts, uv, 0.0).x;
         const float k = A(24u);
@@ -116,13 +165,18 @@ void main() {
         precise float a = A(17u) * (t * t) * fma(-2.0, t, 3.0);
         amount = a;
     }
-    if (col.x == 0.0 && col.y == 0.0 && col.z == 0.0 && amount == 0.0) {
+    if (col.x == 0.0 && col.y == 0.0 && col.z == 0.0 && amount == 0.0 && p.f[39] == 0.0) {
         discard;
     }
     const vec3 b = texture(before, vec2(u, uv.y)).xyz;
-    precise vec3 r = vec3(amount * (col.x - b.x) + b.x, amount * (col.y - b.y) + b.y,
+    vec3 r = vec3(amount * (col.x - b.x) + b.x, amount * (col.y - b.y) + b.y,
                           amount * (col.z - b.z) + b.z);
-    const vec4 o = vec4(Keep(r.z), Keep(r.y), Keep(r.x), Keep(r.z));
+    if (p.f[39] != 0.0) {
+        // The mist, nearer than the fog: lit as it is close by, the sun's part through the shadows.
+        const float near_scale = mix(A(4u), A(5u), 0.35);
+        r = r * (1.0 - air.z) + near_scale * (cube.rgb * air.z + 1.5 * sunlight * air.y);
+    }
+    const vec4 o = vec4(Keep(r.x), Keep(r.y), Keep(r.z), Keep(r.z)); // As exported, before the map.
     const uint map = floatBitsToUint(p.f[2]);
     frag_color = vec4(o[map & 3u], o[(map >> 8) & 3u], o[(map >> 16) & 3u], o[(map >> 24) & 3u]);
 }

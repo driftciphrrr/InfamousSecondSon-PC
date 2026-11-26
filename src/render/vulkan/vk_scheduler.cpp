@@ -426,7 +426,10 @@ void Scheduler::CollectGpuTimes() {
                      g_staging_bytes[0].load(std::memory_order_relaxed) >> 20,
                      g_staging_bytes[1].load(std::memory_order_relaxed) >> 20,
                      g_staging_bytes[2].load(std::memory_order_relaxed) >> 20);
+            LOG_INFO(Render_Vulkan, "VRAM texture pools: {}",
+                     Render::DescribeTexturePools(allocator));
             LOG_INFO(Render_Vulkan, "VRAM buffers: {}", Render::DescribeBufferVram());
+            LOG_INFO(Render_Vulkan, "VRAM images: {}", Render::DescribeImageVram());
             // Freed but not given back yet: memory waiting for the GPU (DeferredFree) and the
             // images whose destruction waits in this scheduler's deferred operations.
             const auto [free_items, free_bytes] = DeferredFree::Instance().Pending();

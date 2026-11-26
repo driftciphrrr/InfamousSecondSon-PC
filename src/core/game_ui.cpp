@@ -24,8 +24,10 @@
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "core/cpu_patches.h"
+#include "core/device_text.h"
 #include "core/game_ui.h"
 #include "imgui/pc_settings_layer.h"
+#include "render/texture_cache/tex_replace.h"
 
 namespace Core::GameUi {
 
@@ -66,7 +68,12 @@ constexpr u32 ActionCountOff = 0x5f8;
 constexpr u32 FocusOff = 0x608;
 constexpr u32 JoyIdOff = 0x610;
 constexpr u32 PauseMenuOff = 0x618;
+/// The title screen's menu (seen 2026-11-23): it has the pause menu's flag as well.
+constexpr u64 TitleMenuName = 0xa56cc745781f33e9ull;
 constexpr u32 FrozenOff = 0x648;
+/// The title menu only: how far its story text has scrolled, 0 until the game takes Continue (a
+/// press during its fade-in is ignored; watched 2026-11-24).
+constexpr u32 TitleScrollOff = 0x774;
 // Any UI object.
 constexpr u32 DataOff = 0x28;   ///< -> its data; name hash at data + 0x18
 constexpr u32 ParentOff = 0x38;
@@ -634,10 +641,39 @@ bool g_prompt_added = false;
 /// The pause screen's "[G] Options and Saves" prompt gets "[P] PC Settings" after it, in the
 /// game's own prompt bar and font (the KBM text prompts write keys as plain text there too).
 void AddPcPrompt() {
-    if (g_prompt_added || !g_texts || !GetTextTemplate()) {
+    if (!g_texts || !GetTextTemplate()) {
         return;
     }
     const auto lookup = reinterpret_cast<TextLookupFnT>(g_base + TextLookupAt);
+    DeviceText::Find([&](u64 hash) { return lookup(g_base + TextManager, hash, 0); });
+    static const char* game_text = nullptr;
+    if (g_prompt_added) {
+        // The game's part follows the device (DeviceText); P is the keyboard's.
+        static u64* ours = [] -> u64* {
+            for (u64 i = 0; i < g_texts->count; ++i) {
+                if (g_texts->entries[i].hash == SettingsPromptHash) {
+                    return reinterpret_cast<u64*>(g_texts->entries[i].record);
+                }
+            }
+            return nullptr;
+        }();
+        static auto shown = Render::TexReplace::InputDevice::KeyboardMouse;
+        static std::string last = game_text;
+        const auto device = Render::TexReplace::ActiveDevice();
+        if (ours && (device != shown || last != game_text)) {
+            shown = device;
+            last = game_text;
+            std::string text = last;
+            if (device == Render::TexReplace::InputDevice::KeyboardMouse) {
+                text += std::string{"     "} + PcPromptText;
+            }
+            auto* str = new char[text.size() + 3]{}; // never freed: a text box may still read it
+            str[0] = 'x';
+            std::memcpy(str + 2, text.c_str(), text.size());
+            ours[1] = reinterpret_cast<u64>(str);
+        }
+        return;
+    }
     const u64 record = lookup(g_base + TextManager, SettingsPromptHash, 0);
     if (record == 0) {
         return;
@@ -647,6 +683,7 @@ void AddPcPrompt() {
         return;
     }
     const char* text = id + std::strlen(id) + 1;
+    game_text = text;
     g_prompt_added = true;
     AddText(SettingsPromptHash, std::string{text} + "     " + PcPromptText);
     LOG_INFO(Core, "Game UI: pause screen prompt \"{}\" gets \"{}\"", text, PcPromptText);
@@ -1150,6 +1187,7 @@ void PS4_SYSV_ABI MenuUpdate(u8* input) {
     snap.focus = focus;
     snap.pause_menu = Read<u8>(menu, PauseMenuOff) != 0;
     snap.accepts_input = accepts;
+    snap.story_scrolls = snap.name == TitleMenuName && Read<float>(menu, TitleScrollOff) > 0.0f;
     // The hub has 9 actions, among them 0x10 (log 11-06); an opened card 6.
     snap.hub_actions = std::ranges::any_of(actions, [](const Action& a) { return a.mask == 0x10; });
     snap.taken = Clock::now();
@@ -1234,6 +1272,7 @@ void Install(VAddr eboot_base, u64 eboot_size) {
     g_installed.store(true, std::memory_order_release);
     InstallTracer(eboot_base);
     InstallTextHook(eboot_base);
+    DeviceText::Install();
     LOG_INFO(Core, "Game UI: CMenu input hook in (slot {:#x}, vtable {:#x})", eboot_base + InputSlot,
              eboot_base + MenuVtable);
 }
@@ -1311,9 +1350,24 @@ std::optional<Snapshot> Latest() {
     return g_snapshot;
 }
 
+bool TitleMenuUp() {
+    const auto snap = Latest();
+    return snap && snap->name == TitleMenuName && !snap->story_scrolls;
+}
+
+bool OnlyTitleOrNone() {
+    const auto snap = Latest();
+    return !snap || snap->name == TitleMenuName;
+}
+
+bool OnTitle() {
+    const auto snap = Latest();
+    return snap && snap->name == TitleMenuName;
+}
+
 bool PauseMenuUp() {
     const auto snap = Latest();
-    return snap && snap->pause_menu;
+    return snap && snap->pause_menu && snap->name != TitleMenuName;
 }
 
 bool OnPauseScreen() {

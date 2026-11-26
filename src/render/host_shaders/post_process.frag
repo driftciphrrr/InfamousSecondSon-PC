@@ -59,8 +59,15 @@ vec3 Sharpen(vec3 c) {
     const vec3 mx = max(c, max(max(n, s), max(e, w)));
     // How much room each channel has before it would clip, over its local range.
     const vec3 room = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
-    const vec3 amount = sqrt(room) * -mix(0.125, 0.2, pp.sharpen);
-    return clamp((c + (n + s + e + w) * amount) / (1.0 + 4.0 * amount), 0.0, 1.0);
+    // The game's dither (a level or two of 255, spread by the upscaling) isn't detail: with it
+    // sharpened too, dark flat walls came out as a mesh of dots. Judged as displayed.
+    const float contrast = sqrt(Luma(mx)) - sqrt(Luma(mn));
+    const float detail = smoothstep(0.02, 0.09, contrast);
+    const vec3 amount = sqrt(room) * -mix(0.1, 0.165, pp.sharpen) * detail;
+    // At most a little past the neighbours: single pixels don't turn black or white.
+    const vec3 over = 0.15 * (mx - mn);
+    return clamp((c + (n + s + e + w) * amount) / (1.0 + 4.0 * amount), max(mn - over, 0.0),
+                 min(mx + over, 1.0));
 }
 
 /// Colour grading on the display-encoded colour.

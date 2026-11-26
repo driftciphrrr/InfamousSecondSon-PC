@@ -85,3 +85,19 @@ contraction, 200000 random pixels over 4000 constant sets, with sky, sky discard
 and without height fog, no in-scatter and no surface fog: bit-identical. Two deliberate slips (the
 shafts at the rounded texcoord; the distance off by 1e-4) were caught. Used only with the vertex
 shader `0x36d2821f`.
+
+## Volumetric (2026-11-25, effects_quality = enhanced)
+
+`NoteSunShadow` keeps, from the last cascade's mask (ps `0x624af48a`: buffer 1 dwords 32-47, texture
+3), the far sun shadow map (about 400 m across, 8192 px on Epic) and its matrix from the camera. That
+cascade is still in the map at P468 (the sprites read it after). `volumetric.frag` marches 18 steps
+of each ray to 190 m at half size through it: the share of the way in the sun, and the light of a
+thin low mist of our own in drifting banks. `scene_fog.frag` filters it 4x4 by distance, lets the
+fog's sunlight through by it (weighed by the part of the fog within the map's reach, the rest is in
+the sun) in place of the screen-space shafts, and lays the mist over.
+
+- Without a shadow map noted in the frame (night, interiors) scene_fog draws the game's fog.
+- The transparents' quarter-size fog (P462) is still the game's, as are the sprites' own fog terms.
+- The host pass wrote its result as B, G, R before the export map, which already swaps: red and
+  blue came out swapped ("washed blue at night", 11-17). Fixed in `scene_fog.frag` and `rain.frag`.
+  `quarter_fog.frag` has the same line and stays off.

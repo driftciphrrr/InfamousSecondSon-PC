@@ -31,6 +31,13 @@ inline std::atomic<bool> pause_signal_proven{false};
 /// Frame number (Common::Perf::FrameNumber) of the last Escape sent to the game. A clock stop
 /// shortly after it turns menu mode on; one without it (loading, title screen) doesn't.
 inline std::atomic<u64> last_escape_frame{0};
+/// Frame number the game's clock last stopped at. On the title screen and through the opening's
+/// story text it stands still all along: stopped since before an Escape, it isn't that Escape's
+/// menu.
+inline std::atomic<u64> clock_stopped_frame{0};
+
+/// A save / load dialog is up, over the menu.
+inline std::atomic<bool> dialog_open{false};
 
 inline void OnDraw(u64 vs_hash) {
     if (vs_hash == MenuVertexShader) {

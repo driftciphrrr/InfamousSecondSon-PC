@@ -55,7 +55,15 @@ vec3 SharpenedScene(ivec2 pos, ivec2 size) {
     const vec3 hit_min = min(mn4, e) / max(4.0 * mx4, vec3(1.0 / 255.0));
     const vec3 hit_max = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3(-1.0 / 255.0));
     const vec3 lobe3 = max(-hit_min, hit_max);
-    const float lobe = max(-0.1875, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * sharpness;
+    // RCAS's noise limit: a pixel standing out from all four neighbours, against the contrast
+    // around it, is sharpened half as much.
+    const vec3 luma = vec3(0.5, 1.0, 0.5);
+    const float bl = dot(b, luma), dl = dot(d, luma), el = dot(e, luma), fl = dot(f, luma),
+                hl = dot(h, luma);
+    const float range = max(max(max(bl, dl), max(el, fl)), hl) - min(min(min(bl, dl), min(el, fl)), hl);
+    const float noise = clamp(abs(0.25 * (bl + dl + fl + hl) - el) / max(range, 1.0e-4), 0.0, 1.0);
+    const float lobe = max(-0.1875, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * sharpness *
+                       (1.0 - 0.5 * noise);
     return clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
 }
 

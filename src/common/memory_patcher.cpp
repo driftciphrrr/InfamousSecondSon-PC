@@ -23,6 +23,7 @@
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "common/types.h"
+#include "core/cpu_patches.h"
 #include "core/emulator_settings.h"
 #include "core/emulator_state.h"
 #include "core/file_format/psf.h"
@@ -40,6 +41,7 @@ std::string g_eboot_name;
 std::string g_game_serial;
 std::string patch_file;
 bool patches_applied = false;
+const volatile u32* g_particle_counts_refused = nullptr;
 std::vector<patchInfo> pending_patches;
 
 std::string toHex(u64 value, size_t byteSize) {
@@ -564,6 +566,50 @@ void ApplyParticleLateRead() {
                      "dead arena halves not copied back");
 }
 
+/// The particles' CPU update (0x3fed00, esi = how many) allocates count * stride and copies them
+/// without a check: a count read back wrong from the GPU asked for 873 MB, got no memory and took
+/// every job thread down (11-25, once in about 20 runs). Past 262144 the update does nothing that
+/// frame, as it does for none. Refused unless the bytes match.
+void ApplyParticleCountGuard() {
+    constexpr u64 Site = 0x3fed2b;
+    static constexpr u8 original[] = {0x45, 0x85, 0xe4, 0x49, 0x8b, 0x00};
+    const auto address = g_eboot_address + Site;
+    if (std::memcmp(reinterpret_cast<const void*>(address), original, sizeof(original)) != 0) {
+        LOG_WARNING(Loader, "Particle count guard: not applied, the game's code differs");
+        return;
+    }
+    u8* const cave = Core::AllocateTrampolineSpace(reinterpret_cast<const void*>(address), 64);
+    if (!cave) {
+        LOG_WARNING(Loader, "Particle count guard: no trampoline space");
+        return;
+    }
+    // cmp r12d,0x40000; jbe +9; xor r12d,r12d; inc dword [rip+27] (cave + 48);
+    // test r12d,r12d; mov rax,[r8]; jmp back (the canary's store, then the je on none).
+    std::vector<u8> code = {0x41, 0x81, 0xfc, 0x00, 0x00, 0x04, 0x00, 0x76, 0x09, 0x45, 0x31, 0xe4,
+                            0xff, 0x05, 30,   0x00, 0x00, 0x00, 0x45, 0x85, 0xe4, 0x49, 0x8b, 0x00,
+                            0xe9};
+    const s64 back = static_cast<s64>(address + sizeof(original)) -
+                     reinterpret_cast<s64>(cave + code.size() + 4);
+    const s64 there = reinterpret_cast<s64>(cave) - static_cast<s64>(address + 5);
+    if (back < INT32_MIN || back > INT32_MAX || there < INT32_MIN || there > INT32_MAX) {
+        LOG_WARNING(Loader, "Particle count guard: cave out of jump range");
+        return;
+    }
+    for (int i = 0; i < 4; ++i) {
+        code.push_back(static_cast<u8>(static_cast<u32>(back) >> (8 * i)));
+    }
+    std::memset(cave, 0, 64);
+    std::memcpy(cave, code.data(), code.size());
+    g_particle_counts_refused = reinterpret_cast<const volatile u32*>(cave + 48);
+    std::vector<u8> jump = {0xe9};
+    for (int i = 0; i < 4; ++i) {
+        jump.push_back(static_cast<u8>(static_cast<u32>(there) >> (8 * i)));
+    }
+    jump.push_back(0x90);
+    WriteCode(address, jump.data(), jump.size());
+    LOG_INFO(Loader, "Particle count guard: on");
+}
+
 /// The game's level-of-detail distance scale (settings.ini lod_detail): models, lights and small
 /// objects keep their detail and fade out at the game's distances times it. The camera's scale
 /// (camera +0x608 -> +0x5a8, read by 0x584280 for the mesh draw lists at 0x197d9a / 0x19cfdd /
@@ -772,6 +818,7 @@ void OnGameLoaded() {    std::filesystem::path patch_dir = Common::FS::GetUserPa
     if (g_game_serial == "CUSA00004" || g_game_serial == "CUSA00223") {
         ApplySpinWaitSleep();
         ApplyParticleLateRead();
+        ApplyParticleCountGuard();
         ApplyLodScale();
     }
     ApplyPendingPatches();

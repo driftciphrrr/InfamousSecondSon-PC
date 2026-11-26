@@ -29,6 +29,8 @@
 #include "core/libraries/pad/pad.h"
 #include "core/libraries/system/userservice.h"
 #include "core/mouse_aim.h"
+#include "core/device_text.h"
+#include "core/pad_motion.h"
 #include "core/user_settings.h"
 #include "imgui/game_menu_mouse.h"
 #include "imgui/kbm_help_layer.h"
@@ -47,6 +49,7 @@
 #include <core/emulator_settings.h>
 
 #include "core/libraries/mouse/sdl_mouse.h"
+
 
 // Main thread only. A save / load dialog is up (WindowSDL::SetDialogCursor). Outside the Escape
 // menu the mouse is captured for the camera (relative mode), where SDL reports no pointer
@@ -99,9 +102,45 @@ static OrbisPadButtonDataOffset SDLGamepadToOrbisButton(u8 button) {
     }
 }
 
+/// DualShock 3 / 4 and DualSense pads: the game's own glyphs, and their real touchpad. Every other
+/// pad (Xbox, generic XInput, Switch) gets Xbox prompts and the View-button touchpad below.
+static bool IsPlayStationPad(SDL_JoystickID which) {
+    switch (SDL_GetGamepadTypeForID(which)) {
+    case SDL_GAMEPAD_TYPE_PS3:
+    case SDL_GAMEPAD_TYPE_PS4:
+    case SDL_GAMEPAD_TYPE_PS5:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static Uint32 SDLCALL PollController(void* userdata, SDL_TimerID timer_id, Uint32 interval) {
     auto* controller = reinterpret_cast<Input::GameController*>(userdata);
     controller->PollState();
+    if (interval == 8) { // player one's timer
+        Core::PadMotion::Tick();
+        // Graffiti reads the pad's motion: on a pad without sensors the can comes out by itself
+        // (HandlePadCanMode, on the main thread).
+        static bool was_graffiti = false;
+        const bool graffiti =
+            Core::PadMotion::GyroInUse() &&
+            (was_graffiti ||
+             Render::TexReplace::ActiveDevice() == Render::TexReplace::InputDevice::Xbox);
+        if (graffiti != was_graffiti) {
+            was_graffiti = graffiti;
+            SDL_Event can{};
+            can.type = graffiti ? SDL_EVENT_PAD_CAN_ON : SDL_EVENT_PAD_CAN_OFF;
+            SDL_PushEvent(&can);
+        }
+        // Graffiti's tags say the spray trigger, on any device. It pauses reading the motion
+        // between its steps.
+        static u32 graffiti_left = 0;
+        graffiti_left = Core::PadMotion::GyroInUse() ? 20000
+                                                     : graffiti_left - std::min(graffiti_left, interval);
+        Render::TexReplace::SetSpraying(graffiti_left > 0);
+        Core::DeviceText::Tick();
+    }
     return interval;
 }
 
@@ -133,6 +172,37 @@ static Uint32 SDLCALL AdvanceTouchpadSwipe(void* userdata, SDL_TimerID, Uint32) 
     }
     swipe.controller->SetTouchpadState(0, false, swipe.end_x, swipe.end_y);
     return 0;
+}
+
+/// Puts the finger down at the start; it moves to the end 70 ms later (AdvanceTouchpadSwipe).
+static void StartTouchpadSwipe(Input::GameController* controller, SDL_Keycode key, float start_x,
+                               float start_y, float end_x, float end_y) {
+    auto& swipe = g_touchpad_swipe;
+    std::scoped_lock lock{swipe.mutex};
+    swipe.controller = controller;
+    swipe.key = key;
+    swipe.end_x = end_x;
+    swipe.end_y = end_y;
+    swipe.moved = false;
+    swipe.key_held = true;
+    ++swipe.generation;
+    controller->SetTouchpadState(0, true, start_x, start_y);
+    if (SDL_AddTimer(70, AdvanceTouchpadSwipe, reinterpret_cast<void*>(swipe.generation)) == 0) {
+        controller->SetTouchpadState(0, false, start_x, start_y);
+    }
+}
+
+/// The key (or stick direction) that started the swipe let go.
+static void EndTouchpadSwipe(Input::GameController* controller, SDL_Keycode key) {
+    auto& swipe = g_touchpad_swipe;
+    std::scoped_lock lock{swipe.mutex};
+    if (key == swipe.key && swipe.key_held) {
+        swipe.key_held = false;
+        if (swipe.moved) {
+            // Held past the swipe: lift now (the timer already stopped).
+            controller->SetTouchpadState(0, false, swipe.end_x, swipe.end_y);
+        }
+    }
 }
 
 static bool HandleInfamousTouchpadSwipe(Input::GameController* controller,
@@ -170,29 +240,139 @@ static bool HandleInfamousTouchpadSwipe(Input::GameController* controller,
         return true;
     }
 
-    auto& swipe = g_touchpad_swipe;
-    std::scoped_lock lock{swipe.mutex};
     if (event.type == SDL_EVENT_KEY_DOWN) {
-        swipe.controller = controller;
-        swipe.key = event.key.key;
-        swipe.end_x = end_x;
-        swipe.end_y = end_y;
-        swipe.moved = false;
-        swipe.key_held = true;
-        ++swipe.generation;
-        controller->SetTouchpadState(0, true, start_x, start_y);
-        if (SDL_AddTimer(70, AdvanceTouchpadSwipe,
-                         reinterpret_cast<void*>(swipe.generation)) == 0) {
-            controller->SetTouchpadState(0, false, start_x, start_y);
-        }
-    } else if (event.key.key == swipe.key && swipe.key_held) {
-        swipe.key_held = false;
-        if (swipe.moved) {
-            // Held past the swipe: lift now (the timer already stopped).
-            controller->SetTouchpadState(0, false, swipe.end_x, swipe.end_y);
-        }
+        StartTouchpadSwipe(controller, event.key.key, start_x, start_y, end_x, end_y);
+    } else {
+        EndTouchpadSwipe(controller, event.key.key);
     }
     return true;
+}
+
+/// View (Back) on a pad without a touchpad (Xbox): the touchpad. Its binding (touchpad_center =
+/// back) presses it with one finger; held on, a second finger joins after 150 ms as with Q / B
+/// (moving a car). With View held, a push of the right stick lifts that touch and swipes the way
+/// it points, as the arrow keys do (doors, conduits); the camera stays still meanwhile.
+struct PadViewTouch {
+    std::mutex mutex;
+    Input::GameController* controller{};
+    bool held{};
+    bool swiping{};
+    SDL_Keycode swipe_key{};
+    SDL_TimerID both_thumbs{};
+};
+static PadViewTouch g_view_touch;
+
+/// Not keycodes SDL sends: the right stick's four swipe directions.
+constexpr SDL_Keycode PadSwipeUp = 0x7fff0001;
+constexpr SDL_Keycode PadSwipeDown = 0x7fff0002;
+constexpr SDL_Keycode PadSwipeLeft = 0x7fff0003;
+constexpr SDL_Keycode PadSwipeRight = 0x7fff0004;
+
+/// Lets go of View's touch (the second finger and the swipe; the binding lifts the first).
+static void ReleasePadViewTouchLocked(PadViewTouch& t) {
+    if (t.both_thumbs) {
+        SDL_RemoveTimer(t.both_thumbs);
+        t.both_thumbs = 0;
+    }
+    if (t.controller) {
+        t.controller->SetTouchpadState(1, false, 0.75f, 0.5f);
+        if (t.swiping) {
+            EndTouchpadSwipe(t.controller, t.swipe_key);
+        }
+    }
+    t.held = false;
+    t.swiping = false;
+}
+
+/// Returns true when the event was used here and mustn't reach the bindings.
+static bool HandlePadViewTouch(Input::GameController* controller, const SDL_Event* event) {
+    auto& t = g_view_touch;
+    if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+        const bool down = event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+        const auto button = static_cast<SDL_GamepadButton>(event->gbutton.button);
+        std::scoped_lock lock{t.mutex};
+        if (button == SDL_GAMEPAD_BUTTON_BACK) {
+            if (down && !t.held) {
+                t.controller = controller;
+                t.held = true;
+                t.swiping = false;
+                t.both_thumbs = SDL_AddTimer(
+                    150,
+                    [](void*, SDL_TimerID, Uint32) -> Uint32 {
+                        auto& view = g_view_touch;
+                        std::scoped_lock timer_lock{view.mutex};
+                        view.both_thumbs = 0;
+                        if (view.held && !view.swiping && view.controller) {
+                            view.controller->SetTouchpadState(0, true, 0.25f, 0.5f);
+                            view.controller->SetTouchpadState(1, true, 0.75f, 0.5f);
+                        }
+                        return 0;
+                    },
+                    nullptr);
+            } else if (!down && t.held) {
+                ReleasePadViewTouchLocked(t);
+            }
+            return false; // the binding presses / lets go of the touchpad
+        }
+        // View + D-pad raises the spray can (HandlePadCanMode): no touch meanwhile.
+        if (down && t.held &&
+            (button == SDL_GAMEPAD_BUTTON_DPAD_UP || button == SDL_GAMEPAD_BUTTON_DPAD_DOWN ||
+             button == SDL_GAMEPAD_BUTTON_DPAD_LEFT || button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) {
+            ReleasePadViewTouchLocked(t);
+        }
+        return false;
+    }
+    if (event->type != SDL_EVENT_GAMEPAD_AXIS_MOTION ||
+        (event->gaxis.axis != SDL_GAMEPAD_AXIS_RIGHTX &&
+         event->gaxis.axis != SDL_GAMEPAD_AXIS_RIGHTY)) {
+        return false;
+    }
+    std::scoped_lock lock{t.mutex};
+    if (!t.held || Input::SprayAimActive()) {
+        return false;
+    }
+    SDL_Gamepad* gp = SDL_GetGamepadFromID(event->gaxis.which);
+    const float x = gp ? SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTX) / 32767.0f : 0.0f;
+    const float y = gp ? SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTY) / 32767.0f : 0.0f;
+    const float mag = std::max(std::abs(x), std::abs(y));
+    if (!t.swiping && mag > 0.6f) {
+        SDL_Keycode key;
+        float sx = 0.5f, sy = 0.5f, ex = 0.5f, ey = 0.5f;
+        if (std::abs(y) >= std::abs(x)) {
+            key = y < 0 ? PadSwipeUp : PadSwipeDown;
+            sy = y < 0 ? 0.88f : 0.12f;
+            ey = y < 0 ? 0.12f : 0.88f;
+        } else {
+            key = x < 0 ? PadSwipeLeft : PadSwipeRight;
+            sx = x < 0 ? 0.88f : 0.12f;
+            ex = x < 0 ? 0.12f : 0.88f;
+        }
+        if (t.both_thumbs) {
+            SDL_RemoveTimer(t.both_thumbs);
+            t.both_thumbs = 0;
+        }
+        // View's press ends: a swipe is a finger moving, not the pad pressed in.
+        controller->Button(Libraries::Pad::OrbisPadButtonDataOffset::TouchPad, false);
+        controller->SetTouchpadState(1, false, 0.75f, 0.5f);
+        controller->SetTouchpadState(0, false, 0.5f, 0.5f);
+        // The camera stick goes back to the middle while it swipes.
+        controller->Axis(Input::Axis::RightX, Input::GetAxis(-0x80, 0x7f, 0), false);
+        controller->Axis(Input::Axis::RightY, Input::GetAxis(-0x80, 0x7f, 0), false);
+        t.swiping = true;
+        t.swipe_key = key;
+        StartTouchpadSwipe(controller, key, sx, sy, ex, ey);
+        LOG_INFO(Input, "Pad View + right stick: touchpad swipe {}",
+                 key == PadSwipeUp     ? "up"
+                 : key == PadSwipeDown ? "down"
+                 : key == PadSwipeLeft ? "left"
+                                       : "right");
+    } else if (t.swiping && mag < 0.3f) {
+        EndTouchpadSwipe(controller, t.swipe_key);
+        t.swiping = false; // View still held: another push swipes again
+        return true;
+    }
+    // Below a swipe's push the camera turns as usual; while swiping it stays still.
+    return t.swiping;
 }
 
 static Uint32 SDLCALL PollControllerLightColour(void* userdata, SDL_TimerID timer_id,
@@ -200,6 +380,13 @@ static Uint32 SDLCALL PollControllerLightColour(void* userdata, SDL_TimerID time
     auto* controller = reinterpret_cast<Input::GameController*>(userdata);
     controller->PollLightColour();
     return interval;
+}
+
+/// Moves the cursor, but never the one of someone using the PC while a test script runs.
+static void WarpMouse(SDL_Window* window, float x, float y) {
+    if (!Input::ScriptedInputOnly()) {
+        SDL_WarpMouseInWindow(window, x, y);
+    }
 }
 
 WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controllers_,
@@ -232,6 +419,17 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     // width/height as the windowed size to restore when leaving fullscreen.
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN,
                            EmulatorSettings.IsFullScreen());
+    // Test scripts run in the background: the window is never shown (minimized, nothing would be
+    // presented and no screenshot made), so it takes neither the screen, the focus nor the cursor,
+    // and the sound is off (openal_audio_out.cpp).
+    const bool background = Input::ScriptedInputOnly();
+    if (background) {
+        SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+        SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_RAISED, "0");
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FOCUSABLE_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
+    }
     window = SDL_CreateWindowWithProperties(props);
     SDL_DestroyProperties(props);
     if (window == nullptr) {
@@ -259,7 +457,9 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
         SDL_SetWindowFullscreenMode(
             window, EmulatorSettings.GetFullScreenMode() == "Fullscreen" ? displayMode : NULL);
     }
-    SDL_SetWindowFullscreen(window, EmulatorSettings.IsFullScreen());
+    if (!background) {
+        SDL_SetWindowFullscreen(window, EmulatorSettings.IsFullScreen());
+    }
     SDL_SyncWindow(window);
     // The window geometry is only final once the fullscreen transition has settled; refresh
     // the cached size so the first swapchain and the splashscreen use the real drawable size.
@@ -300,8 +500,10 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
         if (!Input::ToggleMouseModeTo(Input::MouseMode::Joystick)) {
             Input::ToggleMouseModeTo(Input::MouseMode::Joystick);
         }
-        SDL_SetWindowRelativeMouseMode(this->GetSDLWindow(), true);
-        SDL_HideCursor();
+        if (!background) {
+            SDL_SetWindowRelativeMouseMode(this->GetSDLWindow(), true);
+            SDL_HideCursor();
+        }
     }
 
     if (EmulatorSettings.IsBackgroundControllerInput()) {
@@ -327,7 +529,7 @@ void WindowSDL::WaitEvent() {
     if (!SDL_WaitEvent(&event)) {
         return;
     }
-    if (Input::ScriptedInputOnly()) {
+    if (Input::ScriptedInputOnly() && !Input::FromScript(event)) {
         switch (event.type) {
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP:
@@ -349,21 +551,47 @@ void WindowSDL::WaitEvent() {
         }
     }
 
-    // The button icons follow the device used last: keyboard and mouse icons, or the game's own
-    // PlayStation glyphs once a controller is used (TexReplace).
+    if (event.type == SDL_EVENT_PAD_CAN_ON || event.type == SDL_EVENT_PAD_CAN_OFF) {
+        HandlePadCanMode(&event);
+        return;
+    }
+
+    // The button icons follow the device used last: keyboard and mouse icons, Xbox icons for an
+    // Xbox (or any other non-PlayStation) pad, the game's own glyphs for a PlayStation pad
+    // (TexReplace).
     if (Render::TexReplace::AutoSwitch()) [[unlikely]] {
+        const auto note_pad = [](SDL_JoystickID which) {
+            const bool ps = IsPlayStationPad(which);
+            const auto device = ps ? Render::TexReplace::InputDevice::PlayStation
+                                   : Render::TexReplace::InputDevice::Xbox;
+            if (Render::TexReplace::ActiveDevice() == device) {
+                return;
+            }
+            const char* name = SDL_GetGamepadNameForID(which);
+            const char* type = SDL_GetGamepadStringForType(SDL_GetGamepadTypeForID(which));
+            const auto what = fmt::format("pad \"{}\", SDL type {}", name ? name : "?",
+                                          type ? type : "unknown");
+            Render::TexReplace::NoteInputDevice(device, what.c_str());
+        };
         switch (event.type) {
         case SDL_EVENT_KEY_DOWN:
+            Render::TexReplace::NoteInputDevice(Render::TexReplace::InputDevice::KeyboardMouse,
+                                                "key");
+            break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            Render::TexReplace::NoteInputDevice(false);
+            Render::TexReplace::NoteInputDevice(Render::TexReplace::InputDevice::KeyboardMouse,
+                                                "mouse button");
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-            Render::TexReplace::NoteInputDevice(true);
+            note_pad(event.gbutton.which);
+            break;
+        case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
+            note_pad(event.gtouchpad.which);
             break;
         case SDL_EVENT_GAMEPAD_AXIS_MOTION:
             // Firm pushes only: a drifting stick mustn't bring the glyphs back on every key.
             if (event.gaxis.value > 26000 || event.gaxis.value < -26000) {
-                Render::TexReplace::NoteInputDevice(true);
+                note_pad(event.gaxis.which);
             }
             break;
         default:
@@ -404,6 +632,12 @@ void WindowSDL::WaitEvent() {
         Input::SetSprayAim(controllers[0], false);
     }
 
+    // Escape, Enter or Space held skips the opening's story text.
+    if (infamous && (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
+        (event.key.key == SDLK_ESCAPE || event.key.key == SDLK_RETURN ||
+         event.key.key == SDLK_SPACE)) {
+        Core::CutsceneSkip::SetStoryKeyHeld(event.type == SDL_EVENT_KEY_DOWN);
+    }
     // Escape opens the game's menu: the cursor shows and the mouse stops turning the camera.
     // The game doesn't tell us when its menu closes, so menu mode ends on Escape again, on E
     // (back) pressed with no submenu open, and on any key or button only gameplay uses
@@ -438,7 +672,7 @@ void WindowSDL::WaitEvent() {
             // hiding doesn't hide it right away.
             int w = 0, h = 0;
             SDL_GetWindowSize(window, &w, &h);
-            SDL_WarpMouseInWindow(window, w / 2.0f, h / 2.0f);
+            WarpMouse(window, w / 2.0f, h / 2.0f);
             SDL_ShowCursor();
         } else {
             // Nothing the menu pressed stays held in the game (a left click's Cross is a jump),
@@ -463,7 +697,7 @@ void WindowSDL::WaitEvent() {
             } else {
                 int w = 0, h = 0;
                 SDL_GetWindowSize(window, &w, &h);
-                SDL_WarpMouseInWindow(window, w / 2.0f, h / 2.0f);
+                WarpMouse(window, w / 2.0f, h / 2.0f);
                 SDL_ShowCursor();
             }
         }
@@ -576,8 +810,9 @@ void WindowSDL::WaitEvent() {
             // Once the clock is known to stop in the menu, Escape only turns menu mode on (the
             // game not paused): on a page where Escape doesn't close the menu, the cursor stays,
             // and SyncPause ends menu mode when the clock runs again.
-            if (clock_decides ? !menu_cursor && !Render::GameMenu::game_paused.load()
-                              : true) {
+            // With the clock already stopped (title screen, the opening's story text) there is no
+            // menu to open: the game's own pause menu up turns menu mode on by itself.
+            if (menu_cursor ? !clock_decides : !Render::GameMenu::game_paused.load()) {
                 set_menu_cursor(!menu_cursor);
             }
         } else if (menu_cursor && button_down && event.button.button == SDL_BUTTON_RIGHT &&
@@ -1021,12 +1256,13 @@ void FreeCursorForDialog(void* userdata) {
         return;
     }
     dialog_cursor = true;
+    Render::GameMenu::dialog_open.store(true, std::memory_order_relaxed);
     relative_before_dialog = SDL_GetWindowRelativeMouseMode(window);
     if (relative_before_dialog) {
         SDL_SetWindowRelativeMouseMode(window, false);
         int w = 0, h = 0;
         SDL_GetWindowSize(window, &w, &h);
-        SDL_WarpMouseInWindow(window, w / 2.0f, h / 2.0f);
+        WarpMouse(window, w / 2.0f, h / 2.0f);
     }
     SDL_ShowCursor();
 }
@@ -1036,6 +1272,7 @@ void RestoreCursorAfterDialog(void* userdata) {
         return;
     }
     dialog_cursor = false;
+    Render::GameMenu::dialog_open.store(false, std::memory_order_relaxed);
     if (relative_before_dialog) {
         SDL_SetWindowRelativeMouseMode(static_cast<SDL_Window*>(userdata), true);
     }
@@ -1097,10 +1334,19 @@ void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
 /// Returns true when the event was used here and mustn't reach the game's bindings.
 bool WindowSDL::HandlePadCanMode(const SDL_Event* event) {
     static bool can_mode = false;
+    static bool auto_mode = false; // the game's graffiti began it
+    // Between its steps (shaking the can) graffiti doesn't read the motion, and neither does play
+    // after it: the can stays on its side and Y still shakes it, but aiming stops and nothing is
+    // kept from the game. Walking ends it, though only a minute on: a nudge of the stick while the
+    // game waits for the shake mustn't (it has the player in control then too).
+    static bool auto_idle = false;
+    static u64 idle_since = 0;
     static bool back_held = false;
     auto* pad = controllers[0];
     const auto leave = [&] {
         can_mode = false;
+        auto_mode = false;
+        auto_idle = false;
         pad->SetEmulatedTilt(Input::TiltDirection::Left, false);
         pad->SetEmulatedTilt(Input::TiltDirection::Right, false);
         pad->SetEmulatedShake(false);
@@ -1109,17 +1355,45 @@ bool WindowSDL::HandlePadCanMode(const SDL_Event* event) {
         Input::SetSprayAim(pad, false);
         LOG_INFO(Frontend, "Pad graffiti: can put away");
     };
+    if (event->type == SDL_EVENT_PAD_CAN_ON) {
+        if (!can_mode) {
+            can_mode = true;
+            pad->Axis(Input::Axis::RightX, Input::GetAxis(-0x80, 0x7f, 0), false);
+            pad->Axis(Input::Axis::RightY, Input::GetAxis(-0x80, 0x7f, 0), false);
+        }
+        Input::SetSprayAim(pad, true);
+        auto_mode = true;
+        auto_idle = false;
+        // The game takes the can's heading as the middle now: shaken on, it would end up aside.
+        pad->SetEmulatedShake(false);
+        ImGui::KbmHelp::SetShakeActive(false);
+        // Held on its side all along, as the prompt asks.
+        pad->SetEmulatedTilt(Input::TiltDirection::Left, true);
+        LOG_INFO(Frontend, "Pad graffiti: the game asks for the pad's motion, can raised");
+        return true;
+    }
+    if (event->type == SDL_EVENT_PAD_CAN_OFF) {
+        auto_idle = auto_mode;
+        idle_since = SDL_GetTicks();
+        if (auto_idle) {
+            Input::SetPadCanAim(0.0f, 0.0f);
+            Input::SetSprayAim(pad, false);
+        }
+        return true;
+    }
     // Spray aim ended elsewhere (walking with the keyboard, a menu): the pad follows.
-    if (can_mode && !Input::SprayAimActive() &&
+    if (can_mode && !auto_idle && !Input::SprayAimActive() &&
         !Render::GameMenu::pause_mode.load(std::memory_order_relaxed)) {
         can_mode = false;
+        auto_mode = false;
+        auto_idle = false;
         pad->SetEmulatedTilt(Input::TiltDirection::Left, false);
         pad->SetEmulatedTilt(Input::TiltDirection::Right, false);
         pad->SetEmulatedShake(false);
         Input::SetPadCanAim(0.0f, 0.0f);
     }
     if (event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
-        if (!can_mode) {
+        if (!can_mode || Render::GameMenu::pause_mode.load(std::memory_order_relaxed)) {
             return false;
         }
         const float v = std::clamp(event->gaxis.value / 32767.0f, -1.0f, 1.0f);
@@ -1129,12 +1403,16 @@ bool WindowSDL::HandlePadCanMode(const SDL_Event* event) {
             SDL_Gamepad* gp = SDL_GetGamepadFromID(event->gaxis.which);
             const float x = gp ? SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTX) / 32767.0f : 0.0f;
             const float y = gp ? SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTY) / 32767.0f : 0.0f;
+            if (auto_idle) {
+                return false;
+            }
             Input::SetPadCanAim(x, y);
             return true; // the camera stays still while the can is up
         }
         case SDL_GAMEPAD_AXIS_LEFTX:
         case SDL_GAMEPAD_AXIS_LEFTY:
-            if (std::abs(v) > 0.7f) {
+            if (std::abs(v) > 0.7f &&
+                (!auto_mode || (auto_idle && SDL_GetTicks() - idle_since > 60000))) {
                 leave(); // walking off ends graffiti, as W A S D do
             }
             return false;
@@ -1149,7 +1427,7 @@ bool WindowSDL::HandlePadCanMode(const SDL_Event* event) {
     const auto button = static_cast<SDL_GamepadButton>(event->gbutton.button);
     // Options opens the game's menu, where the D-pad must move the cursor again.
     if (button == SDL_GAMEPAD_BUTTON_START) {
-        if (down && can_mode) {
+        if (down && can_mode && !auto_mode) {
             leave();
         }
         return false;
@@ -1186,7 +1464,15 @@ bool WindowSDL::HandlePadCanMode(const SDL_Event* event) {
             return true;
         }
     }
+    if (auto_idle && dpad) {
+        return false;
+    }
     switch (button) {
+    case SDL_GAMEPAD_BUTTON_NORTH:
+        // Y shakes the can (the prompts say so); it doesn't reach the game meanwhile.
+        pad->SetEmulatedShake(down, false);
+        ImGui::KbmHelp::SetShakeActive(down);
+        return !auto_idle;
     case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
         pad->SetEmulatedTilt(Input::TiltDirection::Left, down);
         return true;
@@ -1194,7 +1480,7 @@ bool WindowSDL::HandlePadCanMode(const SDL_Event* event) {
         pad->SetEmulatedTilt(Input::TiltDirection::Right, down);
         return true;
     case SDL_GAMEPAD_BUTTON_DPAD_UP:
-        pad->SetEmulatedShake(down);
+        pad->SetEmulatedShake(down, false);
         ImGui::KbmHelp::SetShakeActive(down);
         return true;
     case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
@@ -1203,7 +1489,7 @@ bool WindowSDL::HandlePadCanMode(const SDL_Event* event) {
         }
         return true;
     case SDL_GAMEPAD_BUTTON_EAST:
-        if (down) {
+        if (down && !auto_mode) {
             leave(); // and B still goes to the game, which cancels its graffiti too
         }
         return false;
@@ -1226,12 +1512,26 @@ void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
         return;
     }
 
+    if ((event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+         event->type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+        event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) {
+        Core::CutsceneSkip::SetPadHeld(input_down);
+    }
+
     // Not cached: pad events can come before the game is known.
-    if ((event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_UP ||
-         event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION) &&
-        Common::IsInfamousSecondSonTitle(Common::ElfInfo::Instance().GameSerial()) &&
-        HandlePadCanMode(event)) {
-        return;
+    const bool pad_input = event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+                           event->type == SDL_EVENT_GAMEPAD_BUTTON_UP ||
+                           event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION;
+    if (pad_input && Common::IsInfamousSecondSonTitle(Common::ElfInfo::Instance().GameSerial())) {
+        const SDL_JoystickID which = event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION
+                                         ? event->gaxis.which
+                                         : event->gbutton.which;
+        if (!IsPlayStationPad(which) && HandlePadViewTouch(controllers[0], event)) {
+            return;
+        }
+        if (HandlePadCanMode(event)) {
+            return;
+        }
     }
 
     u8 gamepad;

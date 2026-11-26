@@ -16,9 +16,12 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -53,9 +56,26 @@ public:
 
     /// Whether the replacement for the hash is a larger or smaller picture the image can take.
     [[nodiscard]] bool HasScaled(const Image& image, u64 hash) const;
+    /// Whether larger pictures are used now (texture detail Epic, or forced).
+    [[nodiscard]] bool PackOn() const;
     /// Makes the image sample its replacement of another size, once the game's data went into
     /// the image itself. False if it doesn't load or fit.
     bool TryReplaceScaled(Image& image, u64 hash);
+    /// Has a replacement of another size read by the reader thread, the image keeping the game's
+    /// own picture meanwhile: reading it there and then held up the frame. True if one is queued,
+    /// false if the image took the picture it already has.
+    bool QueueScaled(Image& image, u32 slot, u64 hash);
+    struct Ready {
+        u32 slot{};
+        u64 image_uid{};
+        u64 hash{};
+        u64 bytes{};
+        std::shared_ptr<const std::vector<u8>> data;
+    };
+    /// The pictures read since, up to a frame's worth of uploads. GPU command thread.
+    std::vector<Ready> TakeReady();
+    /// Makes the image sample a picture TakeReady gave.
+    bool ApplyReady(Image& image, const Ready& ready);
 
     /// Writes the image, just uploaded, to the dump folder unless done before.
     void Dump(Image& image, u64 hash);
@@ -87,13 +107,24 @@ private:
         u32 dxgi_format{};
         bool failed{};
         bool used{}; ///< Logged when first swapped in.
+        /// Shipped with the app (tex_replace\dds): keyboard / mouse prompts, shown only while
+        /// the keyboard / mouse was used last (TexReplace::ActiveDevice).
+        bool kbm_only{};
     };
 
     void ScanReplacements();
+    /// The picture for a hash and the device used last, or null for the game's own.
+    Replacement* Find(u64 hash);
+    const Replacement* Find(u64 hash) const {
+        return const_cast<TextureReplacer*>(this)->Find(hash);
+    }
     /// Copies the image out and writes it to the folder once the GPU is done. False if skipped:
     /// a format it can't write, or more than max_pending bytes waiting to be written.
-    bool WriteDump(Image& image, u64 hash, const std::filesystem::path& folder, u64 max_pending);
+    bool WriteDump(Image& image, u64 hash, const std::filesystem::path& folder, u64 max_pending, u32 layer = 0);
     bool Load(Replacement& replacement);
+    /// Takes a file's contents as the replacement's picture.
+    static bool Parse(Replacement& replacement, std::shared_ptr<const std::vector<u8>> data);
+    void ReaderThread(std::stop_token stop);
 
     const Render::Vk::Instance& instance;
     Render::Vk::Scheduler& scheduler;
@@ -102,16 +133,33 @@ private:
     std::filesystem::path dump_dir;
     std::unordered_set<u64> dumped;
     u32 num_dumped{};
+    struct ReadRequest {
+        u32 slot{};
+        u64 image_uid{};
+        u64 hash{};
+        std::filesystem::path path;
+    };
+    std::mutex read_mutex;
+    std::condition_variable_any read_cv;
+    std::deque<ReadRequest> read_queue;
+    std::deque<Ready> read_done;
+    u64 read_done_bytes{};
     /// Dumps by guest address: memory dumped with other contents again and again holds video
     /// frames or other streamed pictures, not textures.
     std::unordered_map<u64, u32> dumps_at;
     /// Bytes of dumps waiting for the GPU or to be written out.
     std::shared_ptr<std::atomic<u64>> pending_bytes = std::make_shared<std::atomic<u64>>(0);
     std::unordered_map<u64, Replacement> replacements;
+    /// Xbox versions of the key prompts (tex_replace\dds\xbox), by the same hashes.
+    std::unordered_map<u64, Replacement> xbox_replacements;
     /// What the replacements fit (the game's size), so other textures aren't hashed: width << 40 | height << 16 |
     /// DXGI format with the sRGB bit cleared. Hashing copies the whole texture out of guest
     /// memory, which was most of the time of load hitches when every 256x256 texture was hashed.
     std::unordered_set<u64> replacement_shapes;
+    u32 num_packed{};
+    bool no_memory_logged{};
+    bool pack_forced{}; ///< INFAMOUS_TEXTURE_PACK=1: at any detail.
+    std::jthread reader; ///< Last: it uses the queues above.
 };
 
 } // namespace Render

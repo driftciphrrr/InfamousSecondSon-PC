@@ -505,6 +505,9 @@ public:
     /// Returns the amount of memory used.
     [[nodiscard]] u64 GetDeviceMemoryUsage() const;
 
+    /// Logs the video memory used so far, at a step of the start.
+    void LogVramAt(std::string_view step) const;
+
     /// Returns the total memory budget available to the device, as it was at startup.
     [[nodiscard]] u64 GetTotalMemoryBudget() const {
         return total_memory_budget;

@@ -1245,14 +1245,18 @@ void main()
     out_attr9.x = _2139;
     out_attr9.y = _2142;
     out_attr9.z = _2145;
-    out_attr9.w = 0.0;
+    // Not the game's (it writes 0): the world position, for particle_effects.frag.
+    out_attr9.w = _1838;
     out_attr8.x = _2202;
     out_attr8.y = _2203;
     out_attr8.z = _2204;
     out_attr8.w = _2134;
     out_attr7.x = uintBitsToFloat(_424);
     out_attr7.y = uintBitsToFloat(bitfieldExtract(_561.w, int(8u), int(8u)) + ssbo_10_1.data[((_424 * 13u) + 12u) + buf9_dword_off]);
-    out_attr7.z = 0.0;
+    // A random number of the particle's own, for its noise.
+    // By material: a sprite's place in the list changes every frame, and noise seeded by it
+    // jumped with it.
+    out_attr7.z = float((_424 * 2654435761u) >> 8u) * (1.0 / 16777216.0);
     out_attr7.w = 0.0;
     out_attr6.x = uintBitsToFloat(_562);
     out_attr6.y = uintBitsToFloat(_563.y);
@@ -1261,7 +1265,7 @@ void main()
     out_attr5.x = _2188;
     out_attr5.y = _2189;
     out_attr5.z = _2190;
-    out_attr5.w = 0.0;
+    out_attr5.w = _1845;
     out_attr4.x = _2148;
     out_attr4.y = _2151;
     out_attr4.z = _2154;
@@ -1277,7 +1281,7 @@ void main()
     out_attr1.x = _2005;
     out_attr1.y = _2008;
     out_attr1.z = _2038;
-    out_attr1.w = 0.0;
+    out_attr1.w = _1849;
     out_attr0.x = uintBitsToFloat(_420.x);
     out_attr0.y = uintBitsToFloat(_566);
     out_attr0.z = uintBitsToFloat(_567.w);

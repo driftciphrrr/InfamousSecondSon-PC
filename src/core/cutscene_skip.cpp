@@ -16,10 +16,13 @@
 #include "common/logging/log.h"
 #include "common/types.h"
 #include "core/cutscene_skip.h"
+#include "core/game_ui.h"
 #include "core/libraries/audio/audioout_backend.h"
+#include "core/pad_motion.h"
 #include "imgui/game_style.h"
 #include "imgui/renderer/imgui_core.h"
 #include "render/game_menu.h"
+#include "render/texture_cache/tex_replace.h"
 
 #define MOVIE_HOOK_SUPPORTED 1
 #include <windows.h>
@@ -49,6 +52,9 @@ constexpr float FastForward = 16.0f;
 std::atomic<int> g_movies_open{0};
 std::atomic<bool> g_reads_ended{false};
 std::atomic<bool> g_key_held{false};
+std::atomic<bool> g_pad_held{false};
+std::atomic<bool> g_story_key_held{false};
+std::atomic<bool> g_story_shown{false};
 std::atomic<bool> g_choice_input{false};
 std::atomic<Clock::rep> g_opened_at{0};
 std::atomic<Clock::rep> g_closed_at{0};
@@ -219,7 +225,7 @@ void DrawPrompt(ImDrawList* list, const ImGuiViewport* viewport, float alpha, fl
     const float s = viewport->Size.y / 1080.0f;
     const float radius = 30.0f * s;
     const float text_size = 26.0f * s;
-    const char* label = "Skip Cutscene";
+    const char* label = StoryTextShown() ? "Skip" : "Skip Cutscene";
     const ImVec2 label_size = font->CalcTextSizeA(text_size, FLT_MAX, 0.0f, label);
     const float right = viewport->Pos.x + viewport->Size.x - 56.0f * s;
     const float centre_y = viewport->Pos.y + viewport->Size.y - 84.0f * s;
@@ -248,9 +254,13 @@ void DrawPrompt(ImDrawList* list, const ImGuiViewport* viewport, float alpha, fl
         list->PathStroke(WithAlpha(Gold, alpha), 0, thickness);
     }
     const float key_size = 17.0f * s;
-    const ImVec2 key_text = font->CalcTextSizeA(key_size, FLT_MAX, 0.0f, "TAB");
+    const auto device = Render::TexReplace::ActiveDevice();
+    const char* key = device == Render::TexReplace::InputDevice::KeyboardMouse ? "TAB"
+                      : device == Render::TexReplace::InputDevice::Xbox        ? "B"
+                                                                               : "O";
+    const ImVec2 key_text = font->CalcTextSizeA(key_size, FLT_MAX, 0.0f, key);
     list->AddText(font, key_size, {centre.x - key_text.x * 0.5f, centre.y - key_text.y * 0.5f},
-                  WithAlpha(hold > 0.0f ? Gold : White, alpha), "TAB");
+                  WithAlpha(hold > 0.0f ? Gold : White, alpha), key);
 
     GlowText(list, font, text_size, {text_x, centre_y - label_size.y * 0.5f},
              WithAlpha(White, alpha), label, 0.25f * alpha);
@@ -341,12 +351,28 @@ void MovieClosed() {
     }
 }
 
+bool MovieOpen() {
+    return g_movies_open.load(std::memory_order_acquire) > 0;
+}
+
 bool ReadsEnded() {
     return g_reads_ended.load(std::memory_order_relaxed);
 }
 
 void SetKeyHeld(bool held) {
     g_key_held.store(held, std::memory_order_relaxed);
+}
+
+void SetPadHeld(bool held) {
+    g_pad_held.store(held, std::memory_order_relaxed);
+}
+
+void SetStoryKeyHeld(bool held) {
+    g_story_key_held.store(held, std::memory_order_relaxed);
+}
+
+bool StoryTextShown() {
+    return g_story_shown.load(std::memory_order_relaxed);
 }
 
 bool InEngineScene() {
@@ -378,7 +404,6 @@ void Draw() {
     const float dt = std::min(ImGui::GetIO().DeltaTime, 0.1f);
     const bool movie_open = g_movies_open.load(std::memory_order_acquire) > 0;
     const bool paused = Render::GameMenu::pause_mode.load(std::memory_order_relaxed);
-    const bool held = g_key_held.load(std::memory_order_relaxed);
     Mailbox* const mb = g_mailbox.load(std::memory_order_acquire);
     const u64 playing = mb ? reinterpret_cast<volatile u64&>(mb->playing) : 0;
     // A cutscene: a cutscene movie that plays (the opening keeps its movie open but not playing
@@ -391,15 +416,36 @@ void Draw() {
     if (g_choice_input.exchange(false, std::memory_order_relaxed) || !control_held) {
         st.waits_for_player = false;
     }
+    // The opening's story text: its movie is open but not playing, control is held and the clock
+    // stands still, with the title's menu done (2026-11-23: hands-off 2, hide-UI 0). On the title
+    // itself all but the menu is the same, and there is nothing to skip.
+    float scales[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const bool clock_stopped =
+        ReadTimelineScales(scales) && scales[1] < 0.01f && scales[2] < 0.01f;
+    const bool title = GameUi::TitleMenuUp();
+    const bool story_text = movie_open && !movie_playing && control_held && clock_stopped && !title;
+    g_story_shown.store(story_text, std::memory_order_relaxed);
+    // Graffiti holds control and hides the UI as a scene does, but the player plays it.
+    // Paused, it reads no motion: what it was before counts.
+    static bool graffiti = false;
+    if (!clock_stopped) {
+        graffiti = PadMotion::GyroInUse();
+    }
+    const bool scene = holds.hide_ui > 0 && !st.waits_for_player && !graffiti;
+    const bool offered = movie_playing || story_text || (control_held && scene);
+    const bool held = g_key_held.load(std::memory_order_relaxed) ||
+                      (offered && g_pad_held.load(std::memory_order_relaxed)) ||
+                      (story_text && g_story_key_held.load(std::memory_order_relaxed));
     const bool engine_scene =
-        control_held && ((holds.hide_ui > 0 && !st.waits_for_player) || held);
+        control_held && !title &&
+        (scene || story_text || held);
     if (static bool was_held = false; held != was_held) {
         was_held = held;
         if (held) {
             LOG_INFO(Kernel_Fs,
                      "Skip key down: movie open {}, playing {:#x}, hands-off {}, hide-UI {}, "
-                     "paused {}, waits for player {}, fade {}",
-                     movie_open, playing, holds.hands_off, holds.hide_ui, paused,
+                     "paused {}, title {}, story {}, waits for player {}, fade {}",
+                     movie_open, playing, holds.hands_off, holds.hide_ui, paused, title, story_text,
                      st.waits_for_player, static_cast<int>(st.fade_phase));
         }
     }

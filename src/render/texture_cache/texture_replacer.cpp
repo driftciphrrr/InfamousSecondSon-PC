@@ -34,6 +34,8 @@
 #include "render/vulkan/vk_runtime.h"
 #include "render/vulkan/vk_scheduler.h"
 #include "render/texture_cache/image.h"
+#include "render/texture_cache/tex_replace.h"
+#include "render/texture_cache/sampler.h"
 #include "render/texture_cache/texture_replacer.h"
 
 namespace Render {
@@ -41,6 +43,8 @@ namespace Render {
 namespace {
 
 constexpr u32 MaxDumps = 50000;
+/// Video memory a pack of larger pictures is used from.
+constexpr u64 MinPackMemory = 5ull << 30;
 /// UI art fits; bigger pictures are video frames and scene textures.
 constexpr u32 MaxDumpSize = 2048;
 /// Host memory the readbacks of dumps may take before the writer catches up.
@@ -235,6 +239,7 @@ TextureReplacer::TextureReplacer(const Render::Vk::Instance& instance_, Render::
     std::error_code error;
     std::filesystem::create_directories(textures_dir / "replace", error);
     ScanReplacements();
+    reader = std::jthread{[this](std::stop_token stop) { ReaderThread(stop); }};
 }
 
 TextureReplacer::~TextureReplacer() = default;
@@ -249,25 +254,60 @@ void TextureReplacer::ScanReplacements() {
         Common::FS::GetUserPath(Common::FS::PathType::SystemDir) / "textures" / "replace";
     std::error_code error;
     u32 num_scaled = 0;
-    for (const auto& dir : {shipped_dir, replace_dir})
-    for (const auto& entry : std::filesystem::directory_iterator{dir, error}) {
-        const auto& path = entry.path();
-        const auto name = path.filename().string();
-        if (path.extension() != ".dds" || name.size() < 16) {
-            continue;
+    u32 num_left = 0;
+    // A pack of larger pictures is for texture_detail = epic (PackOn: it changes while playing);
+    // INFAMOUS_TEXTURE_PACK=0 | 1 decides it whatever the detail.
+    const char* pack_env = std::getenv("INFAMOUS_TEXTURE_PACK");
+    pack_forced = pack_env && pack_env[0] && pack_env[0] != '0';
+    const bool larger = pack_env && pack_env[0] ? pack_forced
+                                                : instance.GetTotalMemoryBudget() >= MinPackMemory;
+    const auto xbox_dir = shipped_dir / "xbox";
+    struct Found {
+        const std::filesystem::path* dir;
+        std::filesystem::path path;
+        std::array<u32, 37> header{};
+        bool ok{};
+    };
+    std::vector<Found> found;
+    for (const auto& dir : {&shipped_dir, &xbox_dir, &replace_dir}) {
+        for (const auto& entry : std::filesystem::directory_iterator{*dir, error}) {
+            if (entry.path().extension() == ".dds" && entry.path().filename().string().size() >= 16) {
+                found.push_back({dir, entry.path()});
+            }
         }
+    }
+    // A whole pack is over 10,000 files: their headers are read by several threads.
+    {
+        std::atomic<size_t> next{0};
+        std::vector<std::jthread> threads;
+        for (size_t i = 0; i < std::min<size_t>(8, found.size() / 64 + 1); ++i) {
+            threads.emplace_back([&] {
+                for (size_t at; (at = next.fetch_add(1)) < found.size();) {
+                    auto& item = found[at];
+                    std::ifstream file{item.path, std::ios::binary};
+                    item.ok = file.read(reinterpret_cast<char*>(item.header.data()),
+                                        sizeof(item.header)) &&
+                              item.header[0] == 0x20534444 && item.header[21] == 0x30315844;
+                }
+            });
+        }
+    }
+    for (const auto& item : found) {
+        const auto& dir = *item.dir;
+        const auto& path = item.path;
+        const auto& header = item.header;
+        const auto name = path.filename().string();
         char* end{};
         const u64 hash = std::strtoull(name.substr(0, 16).c_str(), &end, 16);
-        // The size and format are read from the file's header.
-        std::ifstream file{path, std::ios::binary};
-        std::array<u32, 37> header{};
-        if (!file.read(reinterpret_cast<char*>(header.data()), sizeof(header)) ||
-            header[0] != 0x20534444 || header[21] != 0x30315844) {
+        if (!item.ok) {
             LOG_WARNING(Render_Vulkan, "Texture replacement {} isn't a .dds file with a DX10 header",
                         name);
             continue;
         }
         Replacement replacement{.path = path, .width = header[4], .height = header[3]};
+        // Copies of the key prompts left in the player's own folder by older builds count too.
+        replacement.kbm_only = dir == shipped_dir || name.find("_kbm.") != std::string::npos ||
+                               name.ends_with("_q.dds");
         replacement.header_dxgi = header[32];
         // A texture pack's file keeps the dump's name, <hash>_<W>x<H>_..., W x H the game's
         // size, which may differ from the file's own.
@@ -280,11 +320,24 @@ void TextureReplacer::ScanReplacements() {
         }
         if (replacement.guest_width != replacement.width ||
             replacement.guest_height != replacement.height) {
+            // Larger pictures take several times the video memory.
+            if (!larger && replacement.width > replacement.guest_width) {
+                ++num_left;
+                continue;
+            }
             ++num_scaled;
         }
         replacement_shapes.insert(
             Shape(replacement.guest_width, replacement.guest_height, header[32]));
-        replacements.insert_or_assign(hash, std::move(replacement));
+        if (dir == xbox_dir) {
+            xbox_replacements.insert_or_assign(hash, std::move(replacement));
+        } else {
+            replacements.insert_or_assign(hash, std::move(replacement));
+        }
+    }
+    if (num_left != 0) {
+        LOG_INFO(Render_Vulkan, "{} larger texture replacements left out (under 5 GB of video memory, or turned off)",
+                 num_left);
     }
     if (!replacements.empty()) {
         LOG_INFO(Render_Vulkan, "{} texture replacements in {} ({} of another size)",
@@ -343,11 +396,16 @@ bool TextureReplacer::Load(Replacement& replacement) {
         LOG_ERROR(Render_Vulkan, "Couldn't read texture replacement {}", replacement.path.string());
         return false;
     }
+    return Parse(replacement, std::move(data));
+}
+
+bool TextureReplacer::Parse(Replacement& replacement, std::shared_ptr<const std::vector<u8>> data) {
     u32 header[37];
     std::memcpy(header, data->data(), sizeof(header));
     if (header[21] != 0x30315844) {
         LOG_ERROR(Render_Vulkan, "Texture replacement {} needs a DX10 .dds header",
                   replacement.path.string());
+        replacement.failed = true;
         return false;
     }
     replacement.num_mips = std::max(header[7], 1u);
@@ -358,15 +416,138 @@ bool TextureReplacer::Load(Replacement& replacement) {
     return true;
 }
 
-bool TextureReplacer::TryReplace(Image& image, u64 hash) {
-    const auto it = replacements.find(hash);
-    if (it == replacements.end()) {
+void TextureReplacer::ReaderThread(std::stop_token stop) {
+    /// Pictures read and not uploaded yet: the reader waits above this.
+    constexpr u64 MaxReady = 256ull << 20;
+    while (true) {
+        ReadRequest request;
+        {
+            std::unique_lock lock{read_mutex};
+            read_cv.wait(lock, stop,
+                         [&] { return !read_queue.empty() && read_done_bytes < MaxReady; });
+            if (stop.stop_requested()) {
+                return;
+            }
+            request = std::move(read_queue.front());
+            read_queue.pop_front();
+        }
+        std::ifstream file{request.path, std::ios::binary | std::ios::ate};
+        const auto size = file ? static_cast<size_t>(file.tellg()) : 0;
+        auto data = std::make_shared<std::vector<u8>>(size);
+        file.seekg(0);
+        if (size < 148 || !file.read(reinterpret_cast<char*>(data->data()), size)) {
+            LOG_ERROR(Render_Vulkan, "Couldn't read texture replacement {}", request.path.string());
+            continue;
+        }
+        std::scoped_lock lock{read_mutex};
+        read_done_bytes += size;
+        read_done.push_back({request.slot, request.image_uid, request.hash, size, std::move(data)});
+    }
+}
+
+bool TextureReplacer::QueueScaled(Image& image, u32 slot, u64 hash) {
+    if (image.scaled && image.scaled->hash == hash) {
+        image.UseScaledBacking();
         return false;
     }
-    auto& replacement = it->second;
+    const Replacement* const found = Find(hash);
+    if (!found || found->failed) {
+        return false;
+    }
+    image.pack_pending = hash;
+    {
+        std::scoped_lock lock{read_mutex};
+        read_queue.push_back({slot, image.image_uid, hash, found->path});
+    }
+    read_cv.notify_one();
+    return true;
+}
+
+std::vector<TextureReplacer::Ready> TextureReplacer::TakeReady() {
+    /// What a frame uploads of them at most (but always one). 24 MB made the frames of a quick
+    /// turn 30-37 ms long, the game's threads waiting at their faults meanwhile.
+    constexpr u64 MaxFrameBytes = 8ull << 20;
+    std::vector<Ready> taken;
+    std::scoped_lock lock{read_mutex};
+    u64 bytes = 0;
+    while (!read_done.empty() && (taken.empty() || bytes + read_done.front().bytes <= MaxFrameBytes)) {
+        bytes += read_done.front().bytes;
+        taken.push_back(std::move(read_done.front()));
+        read_done.pop_front();
+    }
+    read_done_bytes -= bytes;
+    if (bytes != 0) {
+        read_cv.notify_one();
+    }
+    return taken;
+}
+
+bool TextureReplacer::ApplyReady(Image& image, const Ready& ready) {
+    if (image.image_uid != ready.image_uid || image.pack_pending != ready.hash) {
+        return false;
+    }
+    image.pack_pending = 0;
+    if (!PackOn()) {
+        return false; // The detail went down while it was read.
+    }
+    // The last of the video memory is left to the game.
+    if (instance.GetDeviceMemoryUsage() + ready.bytes > instance.GetTotalMemoryBudget() / 100 * 85) {
+        if (!std::exchange(no_memory_logged, true)) {
+            LOG_WARNING(Render_Vulkan, "Texture pack: video memory is nearly full, the rest is left out");
+        }
+        return false;
+    }
+    Replacement* const found = Find(ready.hash);
+    return found && Parse(*found, ready.data) && TryReplaceScaled(image, ready.hash);
+}
+
+TextureReplacer::Replacement* TextureReplacer::Find(u64 hash) {
+    using Render::TexReplace::InputDevice;
+    constexpr u64 AimTag = 0x54ef48c24738b708;   // L2
+    constexpr u64 SprayTag = 0xcc2070fa955f1b8e; // R2
+    if (hash == AimTag && Render::TexReplace::Spraying()) {
+        hash = SprayTag;
+    }
+    const auto it = replacements.find(hash);
+    if (it == replacements.end()) {
+        return nullptr;
+    }
+    if (it->second.kbm_only) {
+        switch (Render::TexReplace::ActiveDevice()) {
+        case InputDevice::KeyboardMouse:
+            break;
+        case InputDevice::Xbox: {
+            const auto xbox = xbox_replacements.find(hash);
+            return xbox != xbox_replacements.end() ? &xbox->second : nullptr;
+        }
+        default:
+            return nullptr;
+        }
+    }
+    return &it->second;
+}
+
+bool TextureReplacer::TryReplace(Image& image, u64 hash) {
+    if (const auto it = replacements.find(hash);
+        it != replacements.end() && it->second.kbm_only) {
+        // A key prompt: the picture follows the device used last; re-uploaded on a switch.
+        Render::TexReplace::RememberSwitchable(image.info.guest_address,
+                                               static_cast<u32>(image.info.guest_size));
+    }
+    Replacement* const found = Find(hash);
+    if (!found) {
+        return false;
+    }
+    auto& replacement = *found;
     const auto format = image.info.pixel_format;
     const u32 width = image.info.size.width;
     const u32 height = image.info.size.height;
+    // A picture of another size is for TryReplaceScaled: below Epic every one of a texture pack
+    // was read whole here, on the draw recording thread, to be turned down (stalls up to 2 s).
+    if (replacement.width != replacement.guest_width ||
+        replacement.height != replacement.guest_height) {
+        return false;
+    }
     if (!Load(replacement)) {
         return false;
     }
@@ -455,12 +636,19 @@ constexpr s32 MaxScaleShift = 2;  ///< 4x a side.
 constexpr u32 MaxScaledSize = 16384;
 } // Anonymous namespace
 
+bool TextureReplacer::PackOn() const {
+    return pack_forced || TextureQuality() == TextureQualityLevel::Epic;
+}
+
 bool TextureReplacer::HasScaled(const Image& image, u64 hash) const {
-    const auto it = replacements.find(hash);
-    if (it == replacements.end()) {
+    const Replacement* const found = Find(hash);
+    if (!found) {
         return false;
     }
-    const auto& replacement = it->second;
+    const auto& replacement = *found;
+    if (replacement.width > replacement.guest_width && !PackOn()) {
+        return false;
+    }
     return (replacement.width != image.info.size.width ||
             replacement.height != image.info.size.height) &&
            replacement.guest_width == image.info.size.width &&
@@ -469,11 +657,11 @@ bool TextureReplacer::HasScaled(const Image& image, u64 hash) const {
 }
 
 bool TextureReplacer::TryReplaceScaled(Image& image, u64 hash) {
-    const auto it = replacements.find(hash);
-    if (it == replacements.end()) {
+    Replacement* const found = Find(hash);
+    if (!found) {
         return false;
     }
-    auto& replacement = it->second;
+    auto& replacement = *found;
     const auto format = image.info.pixel_format;
     const u32 width = image.info.size.width;
     const u32 height = image.info.size.height;
@@ -575,11 +763,15 @@ bool TextureReplacer::TryReplaceScaled(Image& image, u64 hash) {
     // A pack's files are large: read again from disk if the image is made again, rather than
     // held in memory all along.
     replacement.data.reset();
-    if (!std::exchange(replacement.used, true)) {
+    ++num_packed;
+    if (!std::exchange(replacement.used, true) && (num_packed <= 200 || num_packed % 100 == 0)) {
         LOG_INFO(Render_Vulkan,
                  "Replaced texture {:016x} {}x{} with {} at {}x{} ({} levels, {}{}x)", hash, width,
                  height, replacement.path.filename().string(), replacement.width,
                  replacement.height, levels, shift < 0 ? "1/" : "", 1u << std::abs(shift));
+    }
+    if (num_packed % 500 == 0) {
+        LOG_INFO(Render_Vulkan, "Texture pack: {} pictures loaded", num_packed);
     }
     return true;
 }
@@ -613,6 +805,13 @@ void TextureReplacer::DumpToFolder(Image& image, u64 hash, const std::filesystem
 }
 
 bool TextureReplacer::DumpForTrace(Image& image, u64 name, const std::filesystem::path& folder) {
+    // The particles' sprites, every layer.
+    if (image.info.resources.layers > 1 && image.info.size.width <= 64) {
+        for (u32 layer = 0; layer < image.info.resources.layers; ++layer) {
+            WriteDump(image, (name << 16) | layer, folder, MaxFramePendingBytes, layer);
+        }
+        return true;
+    }
     // Render targets of the whole screen too, so larger than textures dumped otherwise.
     return Dumpable(image, 4096) && WriteDump(image, name, folder, MaxFramePendingBytes);
 }
@@ -659,7 +858,7 @@ void TextureReplacer::Dump(Image& image, u64 hash) {
 }
 
 bool TextureReplacer::WriteDump(Image& image, u64 hash, const std::filesystem::path& folder,
-                                u64 max_pending) {
+                                u64 max_pending, u32 layer) {
     const auto& info = image.info;
     // The game-shaped image, which the sizes below describe, not a texture pack's picture.
     struct GuestBackingScope {
@@ -719,7 +918,7 @@ bool TextureReplacer::WriteDump(Image& image, u64 hash, const std::filesystem::p
                 .imageSubresource{
                     .aspectMask = aspect,
                     .mipLevel = mip,
-                    .baseArrayLayer = 0,
+                    .baseArrayLayer = layer,
                     .layerCount = 1,
                 },
                 .imageOffset = {0, 0, 0},

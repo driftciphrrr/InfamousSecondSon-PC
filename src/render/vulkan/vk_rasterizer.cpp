@@ -7,6 +7,7 @@
 #include "core/debug_state.h"
 #include "core/game_waits.h"
 #include "core/emulator_settings.h"
+#include <fstream>
 #include <mutex>
 #include <unordered_map>
 
@@ -27,6 +28,7 @@
 #include "render/vulkan/vk_instance.h"
 #include "render/vulkan/vk_pipeline_cache.h"
 #include "render/vulkan/vk_rasterizer.h"
+#include "render/vulkan/host_passes/game_textures.h"
 #include "render/vulkan/host_passes/pass_replace.h"
 #include "render/vulkan/vk_dlss.h"
 #include "render/vulkan/vk_dlss_upscale.h"
@@ -179,11 +181,10 @@ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     push_data.xscale *= t_hud_push_scale_x;
     push_data.yoffset *= t_hud_push_scale_y;
     push_data.yscale *= t_hud_push_scale_y;
-    // DLSS's jitter for the scene's draws (vk_dlss.h), 0 for the rest.
-    const auto [jitter_x, jitter_y] = Dlss::SceneJitter(regs);
-    push_data.jitter_x = jitter_x;
-    // Vertex shaders don't read the jitter any more: this slot is the pixel shaders' LOD bias.
+    // DLSS's jitter is in the game's projection (Core::DlssJitter), no shader reads it: this slot is the pixel shaders' LOD bias.
     push_data.jitter_y = Dlss::SceneLodBias(regs);
+    // Nor this one: a clock for the effects' own shaders (particle_effects.frag).
+    push_data.jitter_x = PassReplace::g_effects_time.load(std::memory_order_relaxed);
     return push_data;
 }
 
@@ -209,6 +210,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
 
+    instance.LogVramAt("buffers and caches made");
     // INFAMOUS_DRAW_PIPE=0 makes every draw on the GPU command thread, as before.
     const char* draw_pipe_env = std::getenv("INFAMOUS_DRAW_PIPE");
     const bool use_draw_pipe = !(draw_pipe_env && draw_pipe_env[0] == '0') &&
@@ -478,6 +480,18 @@ bool Rasterizer::DlssResolve() {
     Render::Image* in = find(addresses[1], [&](const Render::Image& image) {
         return is_ldr(image.info.pixel_format);
     });
+    // The picture before the game's SMAA, when its blend's input is still there.
+    if (const VAddr pre = std::exchange(Dlss::t_pre_aa_color, 0);
+        in && pre != 0 && Dlss::g_pre_aa.load(std::memory_order_relaxed)) {
+        Render::Image* const before = find(pre, [&](const Render::Image& image) {
+            return image.info.pixel_format == in->info.pixel_format;
+        });
+        if (before && before->info.pixel_format == in->info.pixel_format &&
+            before->info.size.width == width && before->info.size.height == height) {
+            in = before;
+            ++dlss_stats.pre_aa;
+        }
+    }
     Render::Image* depth = find(Dlss::DepthAddr, [](const Render::Image& image) {
         return static_cast<bool>(image.info.props.is_depth);
     });
@@ -543,11 +557,41 @@ bool Rasterizer::DlssResolve() {
             .height = image.info.size.height,
         };
     };
-    // The game's two jitter phases are +-0.25 px diagonally (the signs as axylpup measured),
-    // plus the offset of ours its scene was drawn with: the Halton position (vk_dlss.h).
     const u64 window_extent = Dlss::g_window_extent.load(std::memory_order_relaxed);
-    const auto [jx, jy] = Dlss::ResolveJitter(Dlss::t_phase, width, height,
-                                              static_cast<u32>(window_extent >> 32));
+    const auto [jx, jy] =
+        Dlss::ResolveJitter(Dlss::t_phase, std::exchange(Dlss::t_jitter_tag, 0.0f), width,
+                            static_cast<u32>(window_extent >> 32));
+    dlss_stats.halton += std::abs(jx) != 0.25f || jx != jy;
+    static const char* const dump_dir = std::getenv("INFAMOUS_DLSS_DUMP");
+    if (dump_dir && Dlss::g_dump_frames.load() != 0) {
+        const u32 n = Dlss::g_dump_frames.fetch_sub(1);
+        const auto save = [&](Render::Image& image, const char* what) {
+            auto buffer = std::make_shared<Buffer>(instance, 0, u64{width} * height * 4,
+                                                   MemoryType::HostCached);
+            const vk::BufferImageCopy copy{
+                .imageSubresource{vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .imageExtent = {width, height, 1},
+            };
+            runtime.DownloadImage(&image, buffer.get(), std::span{&copy, 1});
+            const std::string name =
+                fmt::format("{}/{}_{:03}_p{}_{:.4f}_{:.4f}.raw", dump_dir, what, 100 - n,
+                            u32{Dlss::t_phase}, jx, jy);
+            scheduler.DeferPriorityOperation([buffer, name] {
+                std::ofstream(name, std::ios::binary)
+                    .write(reinterpret_cast<const char*>(buffer->mapped_data.data()),
+                           buffer->mapped_data.size());
+            });
+        };
+        save(*in, Dlss::g_pre_aa.load() ? "color" : "post");
+        save(*motion, "motion");
+        runtime.Transit(in, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.Transit(motion, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.FlushBarriers();
+    }
     const auto cmdbuf = scheduler.CommandBuffer();
     const auto target = upscaler ? upscaler->SceneTarget(cmdbuf)
                                  : eval_image(out, vk::ImageLayout::eGeneral, true,
@@ -644,26 +688,12 @@ bool Rasterizer::DlssResolve() {
     out.flags &= ~Render::ImageFlagBits::Dirty;
     if ((dlss_stats.calls & 1023) == 1) {
         LOG_INFO(Render_Vulkan,
-                 "DLSS: {} frames ({} by DLSS, {} without inputs) at {}x{}{}; jitter phase 1 {} / "
-                 "2 {} / T2x off {} / unknown {}; our jitter {} (~{} draws a frame, {} phases "
-                 "mispredicted)",
-                 dlss_stats.calls, dlss_stats.evaluated, dlss_stats.missing, width, height,
-                 upscaler ? ", upscaled" : "", dlss_stats.phases[1], dlss_stats.phases[2],
-                 dlss_stats.phases[3], dlss_stats.phases[0],
-                 std::array{"off (game's)", "Halton", "Halton, both flipped", "Halton, x flipped",
-                            "Halton, y flipped"}[std::min<u32>(
-                     Dlss::g_jitter_mode.load(std::memory_order_relaxed), 4)],
-                 Dlss::g_jittered_draws.exchange(0, std::memory_order_relaxed) / 1024,
-                 Dlss::g_jitter_mispredicted.load(std::memory_order_relaxed));
-        LOG_INFO(Render_Vulkan,
-                 "DLSS jitter misses a frame: {} on other depth (last {:#x}), {} depth test off, "
-                 "{} rect lists, {} depth pitch unlike {} (last {})",
-                 Dlss::g_jitter_miss_addr.exchange(0, std::memory_order_relaxed) / 1024,
-                 Dlss::g_jitter_miss_last_addr.load(std::memory_order_relaxed),
-                 Dlss::g_jitter_miss_test.exchange(0, std::memory_order_relaxed) / 1024,
-                 Dlss::g_jitter_miss_rect.exchange(0, std::memory_order_relaxed) / 1024,
-                 Dlss::g_jitter_miss_pitch.exchange(0, std::memory_order_relaxed) / 1024, width,
-                 Dlss::g_jitter_miss_last_pitch.load(std::memory_order_relaxed));
+                 "DLSS: {} frames ({} by DLSS, {} of them before SMAA, {} without inputs) at "
+                 "{}x{}{}; jitter phase 1 {} / 2 {} / T2x off {} / unknown {}; {} frames at Halton "
+                 "positions",
+                 dlss_stats.calls, dlss_stats.evaluated, dlss_stats.pre_aa, dlss_stats.missing, width,
+                 height, upscaler ? ", upscaled" : "", dlss_stats.phases[1], dlss_stats.phases[2],
+                 dlss_stats.phases[3], dlss_stats.phases[0], dlss_stats.halton);
         LOG_INFO(Render_Vulkan,
                  "DLSS HUD layer a frame: {} passes after the resolve, {} with depth, {} with "
                  "clipping off; preset {}, sharpness {:.2f}, full-size HUD ended at a shadow pass {} / without its marker {}",
@@ -2341,6 +2371,23 @@ void Rasterizer::UpdateHudRedirect(const GraphicsPipeline* pipeline) {
         // for the marker.
         ++hud_armed_draws;
         const bool other_depth_only = key.mrt_mask == 0 && depth_valid && !scene_depth;
+        // The copy of the finished frame to the display buffer ends the frame whatever the clock
+        // does. Before movies it stands still (or the arm outlived the last 3D frame): the movie's
+        // draws, into the same target, went to the full size HUD, which only shows over a frame
+        // DLSS made, and the screen kept the last 3D frame for the whole movie (11-23).
+        constexpr u64 FinalCopyPs = 0x529286b5;
+        const auto* ps = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
+        const bool frame_end = ps && ps->pgm_hash == FinalCopyPs && !to_hud;
+        if (frame_end) {
+            hud_armed = false;
+            hud_phase = false;
+            t_hud_push_scale_x = 1.0f;
+            t_hud_push_scale_y = 1.0f;
+            if (was) {
+                dynamic_state_memo_valid = false;
+            }
+            return;
+        }
         if (other_depth_only || (!hud_phase && !paused && hud_armed_draws > 2000)) {
             ++hud_disarms[other_depth_only ? 0 : 1];
             hud_armed = false;
@@ -2694,6 +2741,13 @@ void Rasterizer::DrawIndirectNow(bool is_indexed, const IndirectDraw& indirect) 
         return;
     }
 
+    // The particles' hook only (ReadySprites): it leaves the draw to run.
+    if (const auto* ps = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
+        ps && ps->pgm_hash == GameTextures::SpriteShader && pipeline->HasHostPassCandidate()) {
+        RunHostPass(pipeline, liverpool->ActiveRegs(), &liverpool->ActiveCbExtent(0),
+                    liverpool->ActiveDbExtent(), is_indexed, 0, arg_address + offset);
+    }
+
     PrepareRenderState(pipeline);
     if (!BindResources(pipeline)) {
         TraceSkip("DI", "resources", StageHash(pipeline, Shader::SwStage::Fragment));
@@ -2871,6 +2925,9 @@ void Rasterizer::DispatchDirectNow() {
     const bool stale_read_writer = buffer_cache.IsStaleReadShader(cs.pgm_hash);
     buffer_cache.tolerant_writer = stale_read_writer;
     buffer_cache.SetWriterShader(cs.pgm_hash);
+    if (cs.pgm_hash == 0xce1675e0) {
+        PassReplace::NoteGBuffer(cs, texture_cache);
+    }
     const bool bound = BindResources(pipeline);
     RepeatTick(DsBind);
     DispatchTick(1);
@@ -4039,7 +4096,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             bound_images.emplace_back(image_id);
 
             auto& image = texture_cache.GetImage(image_id);
-            if (image.usage.render_target || image.usage.depth_target) {
+            if (image.usage.render_target || image.usage.depth_target ||
+                (stage.pgm_hash == 0x24dad4be && i == 1)) {
                 if (const auto name = Trace::ImageToDump(image.info.guest_address)) {
                     texture_cache.DumpForTrace(image_id, *name, Trace::image_folder);
                 }
@@ -4096,8 +4154,22 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             image.usage.storage |= is_storage;
             image.usage.texture |= !is_storage;
 
-            image_infos.emplace_back(VK_NULL_HANDLE, *image_view.image_view,
-                                     image.backing->state.layout);
+            vk::ImageView bound_view = *image_view.image_view;
+            if (i == 0 && stage.pgm_hash == GameTextures::WaterShader &&
+                image.backing->state.layout == vk::ImageLayout::eShaderReadOnlyOptimal) [[unlikely]] {
+                // Our waves in place of the game's 64x64 ones, for our water shader.
+                if (const auto waves = GameTextures::Waves()) {
+                    bound_view = waves;
+                }
+            }
+            if (i == GameTextures::SpriteBindings[0] && stage.pgm_hash == GameTextures::SpriteShader &&
+                image.backing->state.layout == vk::ImageLayout::eShaderReadOnlyOptimal) [[unlikely]] {
+                // Ours has the game's layers and more: the game's shader reads the same.
+                if (const auto sprites = GameTextures::Sprites()) {
+                    bound_view = sprites;
+                }
+            }
+            image_infos.emplace_back(VK_NULL_HANDLE, bound_view, image.backing->state.layout);
             if (Trace::Active()) {
                 trace_resources += fmt::format(
                     "\n    {:#x} image{} {} {} view mip {}+{} layer {}+{}", stage.pgm_hash, i,

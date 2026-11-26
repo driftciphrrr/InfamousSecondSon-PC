@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <vector>
 #include "common/types.h"
 
@@ -29,11 +30,19 @@ struct Patch {
     std::vector<u8> rgba; ///< rows in memory order, 4 bytes per pixel
 };
 
+/// Which pictures go over the glyphs: keyboard / mouse, or Xbox buttons. A PlayStation pad shows
+/// the game's own glyphs (no pictures).
+enum class GlyphSet : u8 { KeyboardMouse = 0, Xbox = 1 };
+constexpr size_t NumGlyphSets = 2;
+
+/// The device whose buttons the prompts show: the one used last.
+enum class InputDevice : u8 { KeyboardMouse = 0, PlayStation = 1, Xbox = 2 };
+
 struct Target {
     u64 key;
     u32 width;
     u32 height;
-    std::vector<Patch> patches;
+    std::array<std::vector<Patch>, NumGlyphSets> sets; ///< manifest sections [kbm] / [xbox]
 };
 
 /// True when the flag is set and the manifest gave at least one usable picture.
@@ -46,13 +55,26 @@ const Target* Find(const ImageInfo& info);
 /// Whether the image's Vulkan format stores blue first (the pictures are RGBA).
 bool SwapRedBlue(const ImageInfo& info);
 
-/// Device switch (INFAMOUS_TEX_REPLACE_AUTO, on unless set to 0): the pictures show while the
-/// keyboard / mouse was used last; a pad button or a stick / trigger past half way brings the game's
-/// own glyphs back, a key or mouse click the pictures. A switch invalidates the matched textures'
-/// guest memory as a CPU write would (any thread may call it), so the next use re-uploads them.
+/// Device switch (INFAMOUS_TEX_REPLACE_AUTO, on unless set to 0): the prompts follow the device used
+/// last - a key or mouse click: keyboard / mouse pictures; an Xbox (or other non-PlayStation) pad's
+/// button or a stick / trigger pushed firmly: Xbox pictures; a PlayStation pad: the game's own.
+/// A switch invalidates the matched textures' guest memory as a CPU write would (any thread may
+/// call it), so the next use re-uploads them. `what` names the device for the log.
 bool AutoSwitch();
-void NoteInputDevice(bool gamepad);
+void NoteInputDevice(InputDevice device, const char* what = nullptr);
+InputDevice ActiveDevice();
+/// Keyboard / mouse used last (the key pictures show).
 bool PicturesActive();
+/// The patches to apply now for this target, or nullptr for the game's own glyphs.
+const std::vector<Patch>* ActivePatches(const Target& target);
+/// Remembers a texture that differs per device (a shipped keyboard prompt), so a switch
+/// re-uploads it as well.
+void RememberSwitchable(VAddr address, u32 size);
+
+/// Graffiti is on: its "Spray" tag, which the game draws as L2 or R2, shows the R2 picture for
+/// both (R2 sprays; elsewhere the L2 tag is the aim prompt).
+void SetSpraying(bool spraying);
+bool Spraying();
 
 } // namespace TexReplace
 } // namespace Render

@@ -195,6 +195,13 @@ struct GenericCompute {
     /// Buffers whose V# format must suit untyped formatted loads and stores (bit = index).
     u64 format_loads{};
     u64 format_stores{};
+    /// Its SPIR-V in the store, for one not built at the start (spv_words 0: built).
+    u64 spv_offset{};
+    u32 spv_words{};
+    bool noted{}; ///< In the list of the ones used.
+    /// The build of one left out at the start (GPU command thread), and what it gives.
+    std::shared_ptr<PipelineCompileJob> build;
+    std::unique_ptr<ComputePipeline> built;
 };
 
 /// The runtime info of a compute shader, from its registers.
@@ -264,6 +271,8 @@ private:
     void BindPatchScratch(std::vector<u32>& code);
     std::optional<std::vector<u32>> GetGameShader(u64 hash, Shader::HwStage stage,
                                                   std::span<const u32> translated);
+    std::optional<std::vector<u32>> GetOwnGameShader(u64 hash, Shader::HwStage stage,
+                                                     std::span<const u32> translated);
     std::optional<std::vector<u32>> GetShaderPatch(u64 hash, Shader::HwStage stage, size_t perm_idx,
                                                    std::string_view ext);
     vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
@@ -307,6 +316,9 @@ private:
     /// translated by an earlier launch, or translates them from the game files when there are
     /// none or the recompiler changed, and builds their pipelines. Runs in WarmUp.
     void PrepareGenericCompute();
+    /// Has a generic shader left out at the start built on a compiler thread.
+    void StartGenericBuild(GenericCompute& generic, bool urgent);
+    void BuildGeneric(GenericCompute& generic);
     /// The generic translation of a compute shader for this dispatch, if there is one and the
     /// dispatch's registers and buffers suit it.
     std::optional<Result> GetGenericCompute(const Shader::ShaderParams& params,
@@ -419,6 +431,10 @@ private:
     } prefetch_stats;
     /// The game's compute shaders built before it started, by hash (see GenericCompute).
     tsl::robin_map<u64, std::unique_ptr<GenericCompute>> generic_compute;
+    /// The hashes of those ever used, one a line: the only ones built at the start. All 7952 took
+    /// 230 MB of video memory, of which a session uses a few hundred (11-24).
+    std::filesystem::path generic_used_path;
+    std::filesystem::path generic_store_path;
     /// Set by GetProgram when it gave a generic compute shader, whose pipeline is not cached.
     bool generic_hit{};
     /// Dispatches of the generic shaders, and ones that couldn't use them, logged now and then.

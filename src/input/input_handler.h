@@ -51,6 +51,8 @@
 #define SDL_EVENT_MENU_MODE_OFF SDL_EVENT_USER + 17
 /// The game's clock stopped right after an Escape while the window was out of menu mode.
 #define SDL_EVENT_MENU_MODE_ON SDL_EVENT_USER + 18
+#define SDL_EVENT_PAD_CAN_ON SDL_EVENT_USER + 40
+#define SDL_EVENT_PAD_CAN_OFF SDL_EVENT_USER + 41
 /// The skill tree page showed or went (GameMenuMouse::CapturesMouse changed).
 #define SDL_EVENT_TREE_CAPTURE SDL_EVENT_USER + 19
 /// A screenshot (hotkey_screenshot): one frame, as the game shows it.

@@ -29,10 +29,20 @@
 #include "render/buffer_cache/buffer.h"
 #include "render/host_shaders/debris_light_walk_vert.h"
 #include "render/host_shaders/debris_light_walk_v100_vert.h"
+#include "render/host_shaders/particle_debris_frag.h"
+#include "render/host_shaders/particle_effects_frag.h"
+#include "render/host_shaders/particle_heat_frag.h"
+#include "render/host_shaders/water_frag.h"
+#include "render/host_shaders/wet_surfaces_frag.h"
+#include "render/host_shaders/sun_shadow_mask_frag.h"
 #include "render/host_shaders/particle_light_walk_vert.h"
+#include "render/host_shaders/particle_sort_comp.h"
 #include "render/buffer_cache/region_manager.h"
 #include "render/cache_storage.h"
 #include "render/fast_paths.h"
+#include "render/vulkan/epic_textures.h"
+#include "render/vulkan/host_passes/game_textures.h"
+#include "render/vulkan/host_passes/pass_replace.h"
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/vulkan/vk_dlss.h"
 #include "render/vulkan/vk_draw_pipe.h"
@@ -395,7 +405,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     }
 
     WarmUp();
+    instance.LogVramAt("pipelines warmed");
     PrepareGenericCompute();
+    instance.LogVramAt("generic compute made");
 
     driver_cache_saver =
         std::jthread([this](std::stop_token token) { DriverCacheSaver(token); });
@@ -462,6 +474,7 @@ void PipelineCache::LoadDriverCache() {
     pipeline_cache = std::move(cache);
     driver_cache_saved_size = data.size();
     LOG_INFO(Render_Vulkan, "Driver pipeline cache: {} KiB loaded", data.size() / 1024);
+    instance.LogVramAt("driver pipeline cache read");
 }
 
 void PipelineCache::SaveDriverCache() {
@@ -1445,8 +1458,13 @@ void PipelineCache::TranslateShader(PendingShader& pending) {
 
 void PipelineCache::PrefetchCompute(const AmdGpu::ComputeProgram& cs,
                                     const Shader::ShaderParams& params) {
-    if (!prefetch_shaders || !async_translate || skip_must_run ||
-        generic_compute.contains(params.hash)) {
+    if (!prefetch_shaders || !async_translate || skip_must_run) {
+        return;
+    }
+    if (const auto it = generic_compute.find(params.hash); it != generic_compute.end()) {
+        if (it->second->spv_words != 0) {
+            StartGenericBuild(*it->second, true);
+        }
         return;
     }
     static auto log_time = std::chrono::steady_clock::now();
@@ -1985,6 +2003,15 @@ namespace Render::Vk {
 // INFAMOUS_GAME_SHADERS=0 turns them off.
 std::optional<std::vector<u32>> PipelineCache::GetGameShader(u64 hash, Shader::HwStage stage,
                                                              std::span<const u32> translated) {
+    // Our own first: the debris fills the G-buffer too, which the Epic textures rewrite.
+    if (auto ours = GetOwnGameShader(hash, stage, translated)) {
+        return ours;
+    }
+    return stage == Shader::HwStage::Fragment ? EpicTextureShader(translated) : std::nullopt;
+}
+
+std::optional<std::vector<u32>> PipelineCache::GetOwnGameShader(u64 hash, Shader::HwStage stage,
+                                                                std::span<const u32> translated) {
     static const bool enabled = [] {
         const char* env = std::getenv("INFAMOUS_GAME_SHADERS");
         return !(env && env[0] == '0');
@@ -1998,13 +2025,36 @@ std::optional<std::vector<u32>> PipelineCache::GetGameShader(u64 hash, Shader::H
     static const std::array shaders{
         GameShader{0xbbd2d927, Shader::HwStage::Vertex, 0xf10abf464edb4b75ull,
                    std::span<const u32>{PARTICLE_LIGHT_WALK_VERT}},
+        GameShader{0x24dad4be, Shader::HwStage::Fragment, 0x2a96dc02dddc95f7ull,
+                   std::span<const u32>{PARTICLE_EFFECTS_FRAG}},
+        GameShader{0x0f123a9f, Shader::HwStage::Fragment, 0x50d4014ffad74be0ull,
+                   std::span<const u32>{PARTICLE_DEBRIS_FRAG}},
+        GameShader{0x57c0c46b, Shader::HwStage::Fragment, 0xb81062a313fc5690ull,
+                   std::span<const u32>{PARTICLE_HEAT_FRAG}},
+        GameShader{0x49724ebb, Shader::HwStage::Fragment, 0xe085540a59665a7aull,
+                   std::span<const u32>{PARTICLE_HEAT_FRAG}},
+        GameShader{0x29c851e0, Shader::HwStage::Fragment, 0x070dd93c50112141ull,
+                   std::span<const u32>{WATER_FRAG}},
+        // The same with its large waves from a signed texture, which ours doesn't read.
+        GameShader{0x29c851e0, Shader::HwStage::Fragment, 0xa6a18c84e70e9db8ull,
+                   std::span<const u32>{WATER_FRAG}},
+        GameShader{0x9215a6e8, Shader::HwStage::Fragment, 0xeee009b8dfec75b7ull,
+                   std::span<const u32>{WET_SURFACES_FRAG}},
+        // The near and middle cascades' sun shadow mask, soft away from what casts it (PCSS).
+        GameShader{0x9dc08a71, Shader::HwStage::Fragment, 0xefc2c92f0432f1f5ull,
+                   std::span<const u32>{SUN_SHADOW_MASK_FRAG}},
         GameShader{0x3ab1ca58, Shader::HwStage::Vertex, 0x1ceba1f3fa112a9dull,
                    std::span<const u32>{DEBRIS_LIGHT_WALK_VERT}},
+        // The sort of the particle sprites: its passes wait for each other (they raced, sprites
+        // missing at random each frame). Translated generically (PrepareGenericCompute).
+        GameShader{0xa16fa93a, Shader::HwStage::Compute, 0x49d4e671b265abc8ull,
+                   std::span<const u32>{PARTICLE_SORT_COMP}},
         // The variant the 1.00 release (CUSA00004) draws with.
         GameShader{0x3ab1ca58, Shader::HwStage::Vertex, 0xd4013609a3c0d17full,
                    std::span<const u32>{DEBRIS_LIGHT_WALK_V100_VERT}},
     };
-    if (!enabled || !instance.SupportsVertexPatchScratch()) {
+    if (!enabled ||
+        (stage != Shader::HwStage::Compute && !instance.SupportsVertexPatchScratch())) {
         return std::nullopt;
     }
     // A shader may have several entries, one for each translation it was written from.
@@ -2032,6 +2082,36 @@ std::optional<std::vector<u32>> PipelineCache::GetGameShader(u64 hash, Shader::H
             LOG_INFO(Render_Vulkan, "Smoke lighting: native vertex shader with validated probe hints");
         }
         std::vector<u32> code{shader.code.begin(), shader.code.end()};
+        // The sprites of the powers: settings.ini effects_quality (INFAMOUS_EFFECTS).
+        if (stage == Shader::HwStage::Fragment) {
+            const int level = PassReplace::EffectsQuality();
+            if (level < 0) {
+                return std::nullopt;
+            }
+            if (hash == 0x9dc08a71) {
+                // Enhanced only; INFAMOUS_SOFT_SHADOWS=0 keeps the game's for comparing.
+                const char* soft = std::getenv("INFAMOUS_SOFT_SHADOWS");
+                if (level != 1 || (soft && soft[0] == '0')) {
+                    return std::nullopt;
+                }
+            }
+            if (hash == GameTextures::WaterShader) {
+                // Reads our waves, bound in place of the game's once ready (ReadyWater).
+                if (level != 1 || !PassReplace::Covers(hash)) {
+                    return std::nullopt;
+                }
+                GameTextures::StartWaves();
+            }
+            for (u32& word : code) {
+                if (word == 0xEFFEC7A1u) {
+                    // INFAMOUS_EFFECTS_TINT=1 colours the sprites by what they are taken for.
+                    static const bool tint = std::getenv("INFAMOUS_EFFECTS_TINT") != nullptr;
+                    word = tint && level == 1 && hash == 0x24dad4be ? 2u : static_cast<u32>(level);
+                } else if (word == 0xEFFEC7A2u) {
+                    word = hash == 0x49724ebb ? 1u : 0u;
+                }
+            }
+        }
         BindPatchScratch(code);
         LOG_INFO(Render_Vulkan, "Game shader {:#x} used in place of the translated one ({:#x})",
                  hash, *fnv);

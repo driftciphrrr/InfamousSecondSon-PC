@@ -266,7 +266,7 @@ void BuildRows() {
          "FSR 1's contrast adaptive sharpening pass.", {"false", "true"}, {"Off", "On"}, true},
         {TabGraphics, "Graphics", "quality", "Graphics Preset",
          "Original: exactly as on PS4. Epic: everything past it (8192 shadows from every object, "
-         "full textures with 16x filtering, twice the detail distance, the finest reflections); "
+         "full textures with 16x filtering, the finest reflections); "
          "for fast PCs. Changing any setting below makes it Custom.",
          {"custom", "original", "epic"}, {"Custom", "Original (PS4)", "Epic"}, true},
         {TabGraphics, "Graphics", "shadow_detail", "Shadow Quality",
@@ -275,13 +275,15 @@ void BuildRows() {
          "lamps, every object casts a shadow; needs a graphics card with 8 GB.",
          {"low", "medium", "high", "epic"}, {"Low", "Medium", "High", "Epic"}, true},
         {TabGraphics, "Graphics", "texture_detail", "Texture Quality",
-         "Low: the largest textures at 256, others at 512, 2x filtering. Medium: only the largest at half size, "
-         "4x filtering. High: as on PS4. Epic: full size, 16x anisotropic and trilinear filtering "
-         "on every surface. Filtering changes at once; texture sizes fully after a restart.",
+         "Low: the largest textures at 256, others at 512, 2x filtering. Medium: textures of 1024 and more at "
+         "half size, 4x filtering. High: as on PS4. Epic: AI-enlarged textures (from 5 GB of video memory), 16x "
+         "anisotropic and trilinear filtering on every surface. Changes at once, after a short hitch; what is no "
+         "longer used is given back within seconds.",
          {"low", "medium", "high", "epic"}, {"Low", "Medium", "High", "Epic"}, true},
         {TabGraphics, "Graphics", "lod_detail", "Level of Detail",
          "How far away buildings, props and lights keep their detailed models: a little nearer "
-         "(Low, Medium), as on PS4 (High) or twice as far (Epic: least pop-in, most CPU work).",
+         "(Low, Medium), as on PS4 (High) or a quarter farther (Epic: less pop-in, more CPU work, and "
+         "lamps shine through fog from farther away).",
          {"low", "medium", "high", "epic"}, {"Low", "Medium", "High", "Epic"}, true},
         {TabGraphics, "Graphics", "ssr_quality", "Reflection Quality",
          "Screen-space reflections on wet streets, water and glass. Off, Low (shorter, coarser), "
@@ -295,6 +297,11 @@ void BuildRows() {
         {TabGraphics, "Graphics", "image_sharpening", "Image Sharpening",
          "Sharpens fine detail in the final picture, so textures and edges look crisper.",
          {"off", "low", "medium", "high"}, {"Off", "Low", "Medium", "High"}, true},
+        {TabGraphics, "Graphics", "effects_quality", "Power Effects",
+         "Enhanced: the native effects. Flames that rise and lick, coloured by their heat; smoke with "
+         "relief that turns over; moving neon, video and embers; softer bloom that doesn't flood "
+         "the scene; finer sun shafts. Original: as on PS4.",
+         {"original", "enhanced"}, {"Original", "Enhanced"}, false},
         {TabGraphics, "Graphics", "reflection_detail", "Reflections",
          "Small objects left out of water and glass reflections at Reduced.",
          {"full", "reduced"}, {"Full", "Reduced"}, true},
@@ -409,6 +416,7 @@ void BuildRows() {
         {"ssr_quality", lower(get("ssr_quality", "medium"))},
         {"color_grading", lower(get("color_grading", "original"))},
         {"image_sharpening", lower(get("image_sharpening", "off"))},
+        {"effects_quality", lower(get("effects_quality", "enhanced"))},
         {"reflection_detail", lower(get("reflection_detail", "full"))},
         {"mouse_aim", bool_text(::Core::MouseAim::Enabled())},
         {"fsr3", [&] {
@@ -548,11 +556,12 @@ void ApplyLive(const Row& row) {
         };
         set("shadow_detail", epic ? "epic" : "medium");
         set("texture_detail", epic ? "epic" : "high");
-        set("lod_detail", epic ? "epic" : "high");
+        set("lod_detail", "high");
         set("ssr_quality", epic ? "epic" : "medium");
         set("reflection_detail", "full");
         set("color_grading", epic ? "vivid" : "original");
         set("image_sharpening", epic ? "medium" : "off");
+        set("effects_quality", epic ? "enhanced" : "original");
     } else if (key == "texture_detail") {
         const std::string& level = row.values[row.index];
         Render::RequestTextureQuality(level == "low"      ? Render::TextureQualityLevel::Low
@@ -579,7 +588,7 @@ void ApplyLive(const Row& row) {
         const std::string& level = row.values[row.index];
         MemoryPatcher::SetLodScaleLive(level == "low"      ? 0.8f
                                        : level == "medium" ? 0.9f
-                                       : level == "epic"   ? 2.0f
+                                       : level == "epic"   ? 1.25f
                                                            : 1.0f);
     } else if (key == "render_resolution") {
         const int percent = std::atoi(row.values[row.index].c_str());
@@ -730,7 +739,7 @@ void Change(Row& row, int step) {
     // Picking a resolution or detail level by hand makes the preset custom, as in the launcher.
     if (key == "render_resolution" || key == "shadow_detail" || key == "texture_detail" ||
         key == "lod_detail" || key == "ssr_quality" || key == "reflection_detail" ||
-        key == "color_grading" || key == "image_sharpening") {
+        key == "color_grading" || key == "image_sharpening" || key == "effects_quality") {
         WriteSetting("Graphics", "quality", "custom");
         if (Row* preset = FindRow("quality")) {
             preset->index = 0;

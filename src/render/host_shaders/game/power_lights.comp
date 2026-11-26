@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: Copyright 2026 InfamousSecondSon-PC
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// The powers' light on the world (docs/native/effects.md): the game's glowing sprites gathered by
+// place into at most kLights lights, which power_lights.frag lights the scene with.
+// mode 0 sums the sprites up by cell of the world, mode 1 makes a light of each cell.
+#version 460
+
+layout(local_size_x = 64) in;
+
+struct Bin {
+    uint key;
+    uint weight; // For the place and the size.
+    uint r, g, b;
+    uint x, y, z;
+    uint size;
+    uint cell_x, cell_y, cell_z; // The cell's corner (floats), from the sprite that made it.
+    uint cell;
+    uint pad;
+};
+struct Light {
+    vec4 place;  // xyz, w how far it reaches.
+    vec4 colour; // rgb, w its own size squared.
+};
+
+layout(set = 0, binding = 0, std430) buffer Bins { Bin bins[]; };
+layout(set = 0, binding = 1, std430) readonly buffer View { float view[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Particles { uint particles[]; };
+layout(set = 0, binding = 3, std430) readonly buffer List { uint list[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Materials { uint materials[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Args { uint args[]; };
+layout(set = 0, binding = 7) uniform sampler2DArray sprites512;
+layout(set = 0, binding = 8, std430) buffer Lights {
+    uint draw[4]; // The lighting draw's arguments.
+    uint count;
+    uint unused[3];
+    Light lights[];
+};
+
+// sparks.comp's block.
+layout(push_constant) uniform Params {
+    float time;
+    float dt;
+    uint mode;
+    uint base;
+    uint view_at;
+    uint particles_at;
+    uint list_at;
+    uint materials_at;
+    uint args_at;
+    uint per_particle;
+    uint seed;
+    uint export_map;
+    float depth_bias;
+    float depth_scale;
+    vec2 target;
+    vec4 sun; // w: how strong the lights are.
+} p;
+
+const uint kBins = 1024u;
+const uint kLights = 64u;
+const uint kSprites = 8192u;
+
+float V(uint i) {
+    return view[p.view_at + i];
+}
+float F(uint i) {
+    return uintBitsToFloat(particles[i]);
+}
+
+/// How much of a sprite's square glows, by what it shows (sprite_art.inc).
+float Filled(uint art) {
+    if (art == 3u) {
+        return 0.22; // Fire.
+    }
+    if (art == 4u) {
+        return 0.05; // Sparks.
+    }
+    if (art == 5u) {
+        return 0.30; // Video.
+    }
+    if (art == 9u) {
+        return 0.10; // Arcs.
+    }
+    if (art == 10u) {
+        return 0.15; // Flat glows: most of neon's and video's.
+    }
+    // Water and drops only pass the light on.
+    return art == 1u || art == 2u ? 0.0 : 0.10;
+}
+
+void Gather(uint i) {
+    const uint count = min(args[p.args_at] / max(p.per_particle, 1u), 131072u);
+    const uint taken = min(count, kSprites);
+    if (i >= taken) {
+        return;
+    }
+    const uint entry = count > kSprites ? uint(float(i) * float(count) / float(kSprites)) : i;
+    const uint at = p.particles_at + list[p.list_at + entry * 2u + 1u] * 24u;
+    const vec3 glow = vec3(F(at + 16u), F(at + 17u), F(at + 18u));
+    const float top = max(glow.r, max(glow.g, glow.b));
+    const float alpha = clamp(F(at + 15u), 0.0, 1.0);
+    const vec3 lit = vec3(F(at + 12u), F(at + 13u), F(at + 14u));
+    // Lit things with a little glow are no lamps.
+    if (!(top * alpha > 0.15) || top < 1.5 * max(lit.r, max(lit.g, lit.b))) {
+        return;
+    }
+    const uint packed = particles[at + 11u];
+    const uint mat = p.materials_at + (packed >> 16u) * 13u;
+    const uint kind = materials[mat + 11u];
+    const uint layer = (materials[mat + 12u] + bitfieldExtract(packed, 8, 8)) & 255u;
+    if (kind > 3u) {
+        return;
+    }
+    const ivec2 entry_at = ivec2(layer & 127u, kind * 2u + (layer >> 7u)) * 4 + 1;
+    const uint art = uint(texelFetch(sprites512, ivec3(entry_at, 16), 0).a * 255.0 + 0.5);
+    const float filled = Filled(art);
+    const vec3 centre = vec3(F(at), F(at + 1u), F(at + 2u));
+    const float ax = length(vec3(F(at + 4u), F(at + 5u), F(at + 6u)));
+    const float ay = length(vec3(F(at + 8u), F(at + 9u), F(at + 10u)));
+    if (filled <= 0.0 || any(isnan(centre)) || !(ax * ay > 0.05 && ax < 900.0 && ay < 900.0)) {
+        return;
+    }
+    // As particle_effects.frag holds them back past white.
+    const float bright = alpha * filled * (top > 0.7 ? pow(top / 0.7, -0.5) : 1.0);
+    // The wide faint discs around a glow aren't lamps of their own.
+    const float area = 4.0 * ax * ay / (1.0 + ax * ay / 2500.0);
+    const vec3 flux = glow * bright * area * float(count) / float(taken);
+    const uint w = uint(clamp(max(flux.r, max(flux.g, flux.b)) * 4.0, 0.0, 65535.0));
+    if (w == 0u) {
+        return;
+    }
+
+    const float far = distance(centre, vec3(V(32u), V(33u), V(34u)));
+    if (far > 9000.0) {
+        return;
+    }
+    const float level = clamp(ceil(log2(far / 700.0)), 0.0, 5.0);
+    const float cell = 110.0 * exp2(level);
+    const vec3 corner = floor(centre / cell);
+    const uvec3 c = uvec3(ivec3(corner));
+    uint key = c.x * 73856093u ^ c.y * 19349663u ^ c.z * 83492791u ^ uint(level) * 2654435761u;
+    key ^= key >> 15u;
+    key = max(key * 2246822519u, 1u);
+    for (uint n = 0u; n < 6u; ++n) {
+        const uint slot = (key + n) % kBins;
+        const uint had = atomicCompSwap(bins[slot].key, 0u, key);
+        if (had != 0u && had != key) {
+            continue;
+        }
+        if (had == 0u) {
+            bins[slot].cell_x = floatBitsToUint(corner.x * cell);
+            bins[slot].cell_y = floatBitsToUint(corner.y * cell);
+            bins[slot].cell_z = floatBitsToUint(corner.z * cell);
+            bins[slot].cell = floatBitsToUint(cell);
+        }
+        // 8192 sprites at their most still fit.
+        const uvec3 q = uvec3(clamp(centre / cell - corner, 0.0, 1.0) * 255.0 + 0.5);
+        const uint share = (w >> 6u) + 1u;
+        const uvec3 f = uvec3(clamp(flux * 4.0, 0.0, 65535.0));
+        atomicAdd(bins[slot].weight, share);
+        atomicAdd(bins[slot].r, f.r);
+        atomicAdd(bins[slot].g, f.g);
+        atomicAdd(bins[slot].b, f.b);
+        atomicAdd(bins[slot].x, share * q.x);
+        atomicAdd(bins[slot].y, share * q.y);
+        atomicAdd(bins[slot].z, share * q.z);
+        atomicAdd(bins[slot].size, share * uint(clamp(0.5 * max(ax, ay), 1.0, 255.0)));
+        return;
+    }
+}
+
+void Make(uint i) {
+    const Bin b = bins[i];
+    if (b.key == 0u) {
+        return;
+    }
+    bins[i] = Bin(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    if (b.weight == 0u) {
+        return;
+    }
+    const float cell = uintBitsToFloat(b.cell);
+    const vec3 place = uintBitsToFloat(uvec3(b.cell_x, b.cell_y, b.cell_z)) +
+                       vec3(b.x, b.y, b.z) / (255.0 * float(b.weight)) * cell;
+    // Light falls off as 1 / d^2 in cm: a power's glow lights a few metres around it.
+    vec3 colour = vec3(b.r, b.g, b.b) * (0.25 * 16.0) * p.sun.w;
+    float top = max(colour.r, max(colour.g, colour.b));
+    // A blast's thousands of sprites hide each other: past a point the light grows slowly.
+    const float most = 9000.0;
+    colour *= top > most ? (most + (top - most) / (1.0 + (top - most) / (2.0 * most))) / top : 1.0;
+    top = max(colour.r, max(colour.g, colour.b));
+    const float size = clamp(float(b.size) / float(b.weight), 14.0, 120.0);
+    // To where it adds about a hundredth.
+    const float reach = min(sqrt(top / 0.012), 1600.0);
+    const float far = distance(place, vec3(V(32u), V(33u), V(34u)));
+    colour *= smoothstep(9000.0, 6000.0, far) * smoothstep(20.0, 60.0, reach);
+    if (!(reach > 20.0)) {
+        return;
+    }
+    const uint n = atomicAdd(count, 1u);
+    if (n < kLights) {
+        lights[n] = Light(vec4(place, reach), vec4(colour, size * size));
+        atomicMax(draw[0], 3u);
+    }
+}
+
+void main() {
+    if (p.mode == 0u) {
+        Gather(gl_GlobalInvocationID.x);
+    } else {
+        Make(gl_GlobalInvocationID.x);
+    }
+}

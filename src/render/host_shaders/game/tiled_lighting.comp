@@ -22,6 +22,9 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
+// 1: the sun's contact shadows, marched through the depth (effects_quality = enhanced).
+layout(constant_id = 0) const uint ENHANCED = 0u;
+
 layout(set = 0, binding = 0, std430) readonly buffer FrameConstants { uint data[]; } frame_c;
 layout(set = 0, binding = 1, std430) readonly buffer CullLights { uint data[]; } cull_lights;
 layout(set = 0, binding = 2, std430) readonly buffer CullVolumes { uint data[]; } cull_volumes;
@@ -218,6 +221,46 @@ float Sh9(float c[9], vec3 n) {
 
 // ---------------------------------------------------------------------------------------------
 
+// The sun's contact shadows: a short march from the surface toward the sun through the depth
+// buffer, for what the shadow map is too coarse to hold (feet, ledges, rubble, fences). Units are
+// the game's (cm). Steps are not dithered: the anti-aliasing isn't temporal. `to_screen` takes a
+// world position back to (pixel, depth) by the inverse of constants 8..23.
+float ContactShadow(vec3 pos, vec3 n, vec3 to_sun, float cam_dist, mat4 from_screen, mat4 to_screen) {
+    if (cam_dist > 6000.0) {
+        return 1.0;
+    }
+    const vec2 size = vec2(textureSize(depth_image, 0));
+    const float len = clamp(cam_dist * 0.025, 12.0, 80.0);
+    const float thickness = 6.0 + cam_dist * 0.012;
+    const vec3 start = pos + n * (0.4 + cam_dist * 0.0012) + to_sun * (0.2 + cam_dist * 0.0008);
+    const vec3 cam = vec3(C(28), C(29), C(30));
+    const uint STEPS = 14u;
+    float occluded = 0.0;
+    for (uint i = 1u; i <= STEPS; ++i) {
+        const float t = float(i) / float(STEPS);
+        const vec3 p = start + to_sun * (len * t * t);
+        const vec4 h = to_screen * vec4(p, 1.0);
+        if (!(h.w > 0.0)) {
+            break;
+        }
+        const vec3 sp = h.xyz / h.w;
+        if (any(lessThan(sp.xy, vec2(0.0))) || any(greaterThanEqual(sp.xy, size))) {
+            break;
+        }
+        const float sd = texelFetch(depth_image, ivec2(sp.xy), 0).x;
+        if (sd > sp.z && sd != 0.0) {
+            const vec4 sh = from_screen * vec4(floor(sp.xy), sd, 1.0);
+            const float behind = length(p - cam) - length(sh.xyz / sh.w - cam);
+            if (behind > 0.0 && behind < thickness) {
+                // Nearer occluders shadow harder; ones at the end of the ray fade out.
+                occluded = max(occluded, 1.0 - t * t);
+            }
+        }
+    }
+    const float fade = 1.0 - smoothstep(3500.0, 6000.0, cam_dist);
+    return 1.0 - 0.9 * occluded * fade;
+}
+
 void main() {
     const uint thread = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
     const uvec2 pixel = uvec2(CU(4), CU(5)) + gl_WorkGroupID.xy * 16u + gl_LocalInvocationID.xy;
@@ -382,9 +425,18 @@ void main() {
 
     // The sun.
     vec3 lit = vec3(0.0);
-    const float shadow = texelFetch(sun_shadow, ivec2(pixel), 0).x;
+    float shadow = texelFetch(sun_shadow, ivec2(pixel), 0).x;
     if (0.0 < shadow) {
         const vec3 sun = vec3(C(36), C(37), C(38));
+        if (ENHANCED != 0u) {
+            const mat4 from_screen = mat4(vec4(C(8), C(9), C(10), C(11)),
+                                          vec4(C(12), C(13), C(14), C(15)),
+                                          vec4(C(16), C(17), C(18), C(19)),
+                                          vec4(C(20), C(21), C(22), C(23)));
+            const float cam_dist = length(s.pos - vec3(C(28), C(29), C(30)));
+            shadow *= ContactShadow(s.pos, s.n, -normalize(sun), cam_dist, from_screen,
+                                    inverse(from_screen));
+        }
         const vec4 b = Brdf(s, sun, s.r);
         const float direct = shadow * b.z;
         const float spec = b.x * direct;

@@ -1,0 +1,125 @@
+// SPDX-FileCopyrightText: Copyright 2026 InfamousSecondSon-PC
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Replacement for the game's compute shader 0xa16fa93a, which sorts the frame's particle sprites
+// by distance: a merge sort from one buffer into the other and back, all the passes up to 64
+// entries in one dispatch. The game has no barriers between those passes: on the PS4 the 64
+// threads of a group are one wave, so each pass's writes are done before any thread reads them.
+// A graphics card with 32 threads a wave (NVIDIA) runs the halves apart, and a thread could merge
+// entries not written yet: other sprites lost or doubled each frame (smoke, glows and sparks
+// flickered, 2026-11-24). Here the threads wait for each other between the passes.
+#version 460
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Counts { uint data[]; } counts;
+layout(set = 0, binding = 1, std430) coherent buffer Vertices { float data[]; } vertices;
+layout(set = 0, binding = 2, std430) readonly buffer Passes { uint data[]; } passes;
+// x the key (greatest first), y the sprite.
+layout(set = 0, binding = 3, std430) coherent buffer ListA { uint data[]; } list_a;
+layout(set = 0, binding = 4, std430) coherent buffer ListB { uint data[]; } list_b;
+layout(set = 0, binding = 5, std430) readonly buffer UserData { uint data[]; } user;
+
+layout(push_constant, std430) uniform AuxData {
+    float xoffset;
+    float yoffset;
+    float xscale;
+    float yscale;
+    uvec4 buf_offsets0;
+    uvec4 buf_offsets1;
+    uvec2 buf_offsets2;
+    float jitter_x;
+    float jitter_y;
+} push_data;
+
+#define Off0 (bitfieldExtract(push_data.buf_offsets0.x, 0, 8) >> 2u)
+#define Off1 (bitfieldExtract(push_data.buf_offsets0.x, 8, 8) >> 2u)
+#define Off2 (bitfieldExtract(push_data.buf_offsets0.x, 16, 8) >> 2u)
+#define OffA (bitfieldExtract(push_data.buf_offsets0.x, 24, 8) >> 2u)
+#define OffB (bitfieldExtract(push_data.buf_offsets0.y, 0, 8) >> 2u)
+
+uvec2 Load(bool from_a, uint i) {
+    i *= 2u;
+    return from_a ? uvec2(list_a.data[OffA + i], list_a.data[OffA + i + 1u])
+                  : uvec2(list_b.data[OffB + i], list_b.data[OffB + i + 1u]);
+}
+
+float Key(bool from_a, uint i) {
+    return uintBitsToFloat(from_a ? list_a.data[OffA + i * 2u] : list_b.data[OffB + i * 2u]);
+}
+
+/// The entry at `id` once the two sorted halves of its run of `size` are merged.
+uvec2 Merged(bool from_a, uint id, uint size, uint count) {
+    const uint place = (size - 1u) & id;
+    const uint start = id - place;
+    const uint half_size = size >> 1u;
+    const uint middle = start + half_size;
+    if (count <= middle) {
+        return Load(from_a, id);
+    }
+    const int left_count = min(int(half_size), int(count - start));
+    const int right_count = min(int(half_size), int(count - middle));
+    int low = max(0, int(place) - min(int(place), right_count));
+    int high = min(int(place), left_count);
+    while (low < high) {
+        const int m = (low + high) >> 1;
+        if (Key(from_a, start + uint(m)) > Key(from_a, middle + place - uint(m) - 1u)) {
+            low = m + 1;
+        } else {
+            high = m;
+        }
+    }
+    const int right = int(place) - low;
+    const uvec2 l = Load(from_a, start + uint(low));
+    const uvec2 r = Load(from_a, middle + uint(right));
+    const bool take_left = low < left_count &&
+                           (right >= right_count || uintBitsToFloat(l.x) > uintBitsToFloat(r.x));
+    return take_left ? l : r;
+}
+
+void Sync() {
+    memoryBarrierBuffer();
+    barrier();
+}
+
+void main() {
+    const uint id = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    const uint count = counts.data[Off0];
+    // The draw's arguments, written once, through a formatted buffer (user data 10, 11).
+    if (id == 0u && user.data[10] > 0u) {
+        const float n = uintBitsToFloat(count << 2u);
+        const uint format = bitfieldExtract(user.data[11], 15, 4);
+        const uint parts = format == 4u ? 1u
+                           : (format == 11u || format == 12u) ? 2u
+                           : format == 13u ? 3u
+                                           : 4u;
+        vertices.data[Off1] = n;
+        for (uint i = 1u; i < parts; ++i) {
+            vertices.data[Off1 + i] = 0.0;
+        }
+    }
+    const bool mine = id < count;
+    const uint last = passes.data[Off2 + 1u];
+    uint size = passes.data[Off2];
+    for (;;) {
+        if (mine) {
+            const uvec2 e = Merged(true, id, size, count);
+            list_b.data[OffB + id * 2u] = e.x;
+            list_b.data[OffB + id * 2u + 1u] = e.y;
+        }
+        Sync();
+        if (int(size * 2u) > int(last)) {
+            break;
+        }
+        if (mine) {
+            const uvec2 e = Merged(false, id, size * 2u, count);
+            list_a.data[OffA + id * 2u] = e.x;
+            list_a.data[OffA + id * 2u + 1u] = e.y;
+        }
+        Sync();
+        size *= 4u;
+        if (int(size) > int(last)) {
+            break;
+        }
+    }
+}

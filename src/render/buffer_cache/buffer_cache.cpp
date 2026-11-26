@@ -169,6 +169,7 @@ BufferCache::BufferCache(const Render::Vk::Instance& instance_, Render::Vk::Sche
       gds_buffer{instance, 0, GDS_BUFFER_SIZE, MemoryType::Stream, "GDS Buffer"},
       memory_semaphore{instance} {
     g_discard_cache = this;
+    instance.LogVramAt("stream buffer made");
     const vk::BufferCreateInfo probe_ci = {
         .flags =
             vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency,
@@ -197,9 +198,21 @@ BufferCache::BufferCache(const Render::Vk::Instance& instance_, Render::Vk::Sche
         (blocks_per_arena_page * NUM_ARENA_PAGES) * sizeof(vk::DeviceAddress);
     fault_manager = std::make_unique<FaultManager>(instance, scheduler, *this, block_shift,
                                                    blocks_per_arena_page * NUM_ARENA_PAGES);
+    // 128 MB for the whole address space, of which the game uses a few parts: only those get
+    // memory, where reads of the rest are defined to give 0 (an entry not resident).
+    vk::PhysicalDeviceProperties properties = instance.GetPhysicalDevice().getProperties();
+    const char* sparse_env = std::getenv("INFAMOUS_SPARSE_BDA"); // 0: all of it, to compare.
+    bda_table_sparse = properties.sparseProperties.residencyNonResidentStrict &&
+                       !(sparse_env && sparse_env[0] == '0');
     bda_pagetable_buffer = std::make_unique<Buffer>(
-        instance, 0, bda_pagetable_size, MemoryType::DeviceLocal, "BDA Page Table Buffer");
-    runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
+        instance, 0, bda_pagetable_size,
+        bda_table_sparse ? MemoryType::Sparse : MemoryType::DeviceLocal, "BDA Page Table Buffer");
+    if (bda_table_sparse) {
+        bda_table_bound.resize(Common::AlignUp(bda_pagetable_size, block_size) >> block_shift);
+        BackBdaEntries(0, 2);
+    } else {
+        runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
+    }
 
     readback_thread = std::jthread{[this](std::stop_token token) { ReadbackThread(token); }};
     // A lost device's fault addresses named by the arena they fall in (or just past), with the
@@ -945,6 +958,13 @@ void PS4_SYSV_ABI ParticleArenaDiscardHook() {
     constexpr u64 Half = 0x1E00000ULL;
     if (base < 0x100000000ULL || base >= 0x1000000000ULL || parity > 1) {
         return;
+    }
+    if (const auto* refused = MemoryPatcher::g_particle_counts_refused) {
+        static u32 seen = 0;
+        if (const u32 now = *refused; now != seen) {
+            LOG_WARNING(Render, "Particle updates with an impossible count left out: {}", now - seen);
+            seen = now;
+        }
     }
     if (g_particle_arena_lo.exchange(base, std::memory_order_relaxed) != base) {
         LOG_INFO(Render, "Particle arena at {:#x}, halves of {:#x}", base, Half);
@@ -1937,6 +1957,29 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     return new_arena;
 }
 
+void BufferCache::BackBdaEntries(u64 first_entry, u64 end_entry) {
+    if (!bda_table_sparse || first_entry >= end_entry) {
+        return;
+    }
+    const u64 last = ((end_entry * sizeof(vk::DeviceAddress)) - 1) >> block_shift;
+    for (u64 part = (first_entry * sizeof(vk::DeviceAddress)) >> block_shift; part <= last; ++part) {
+        if (bda_table_bound[part]) {
+            continue;
+        }
+        bda_table_bound[part] = true;
+        const auto [device_memory, memory_offset] = AllocateResidency(block_size);
+        // Bound by the submission the fill and the copies after it are in.
+        BindsForArena(bda_pagetable_buffer.get())
+            ->binds.push_back(vk::SparseMemoryBind{
+                .resourceOffset = part << block_shift,
+                .size = block_size,
+                .memory = device_memory,
+                .memoryOffset = memory_offset,
+            });
+        runtime.FillBuffer(bda_pagetable_buffer.get(), part << block_shift, block_size, 0u);
+    }
+}
+
 void BufferCache::WriteBdaBounds() {
     // Arenas are never freed (a migrated one stays, as page table entries still point into it).
     u64 lo = ~0ULL;
@@ -1966,6 +2009,9 @@ void BufferCache::RepairBdaEntries(VAddr start, VAddr end) {
     resident_ranges.ForEachInRange(first_block, end_block, [&](const Backing& backing) {
         ranges.emplace_back(std::max(first_block, backing.start), std::min(end_block, backing.end));
     });
+    for (const auto& [a, b] : ranges) {
+        BackBdaEntries(a, b);
+    }
     if (ranges.empty()) {
         return;
     }
@@ -2139,6 +2185,9 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     const auto staging =
         staging_pool.Request(resident_blocks * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
 
+    for (const auto& range : bind_ranges) {
+        BackBdaEntries(range.start, range.end);
+    }
     ArenaBinds* binds = BindsForArena(arena);
     auto* bda_addrs = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
     u64 offset = staging.offset;

@@ -2,8 +2,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdlib>
+#include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <tuple>
+#include <vector>
+#include <fmt/format.h>
 #include "common/ab_test.h"
 #include "common/assert.h"
 #include "render/deferred_free.h"
@@ -15,6 +24,7 @@
 #include "render/vulkan/vk_scheduler.h"
 #include "render/texture_cache/blit_helper.h"
 #include "render/texture_cache/image.h"
+#include <vulkan/vulkan_format_traits.hpp>
 
 #include <vk_mem_alloc.h>
 
@@ -92,7 +102,117 @@ static vk::FormatFeatureFlags2 FormatFeatureFlags(const vk::ImageUsageFlags usag
     return feature_flags;
 }
 
+namespace {
+/// Video memory by what the images are, changed only as images are made and destroyed.
+struct ShapeCount {
+    s64 bytes{};
+    s64 count{};
+};
+std::mutex shape_mutex;
+std::map<std::tuple<bool, u32, u32, u32, u32, vk::Format>, ShapeCount> shape_bytes;
+
+void CountShape(const vk::ImageCreateInfo& ci, s64 bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    const bool target = bool(ci.usage & (vk::ImageUsageFlagBits::eColorAttachment |
+                                         vk::ImageUsageFlagBits::eDepthStencilAttachment));
+    std::scoped_lock lk{shape_mutex};
+    auto& shape = shape_bytes[{target, ci.extent.width, ci.extent.height, ci.extent.depth,
+                               ci.arrayLayers, ci.format}];
+    shape.bytes += bytes;
+    shape.count += bytes > 0 ? 1 : -1;
+}
+} // namespace
+
+std::string DescribeImageVram() {
+    std::scoped_lock lk{shape_mutex};
+    s64 targets = 0, textures = 0;
+    std::vector<std::pair<s64, std::string>> shapes;
+    for (const auto& [key, shape] : shape_bytes) {
+        const auto& [target, width, height, depth, layers, format] = key;
+        (target ? targets : textures) += shape.bytes;
+        if (shape.bytes >= 4 << 20) {
+            shapes.emplace_back(shape.bytes,
+                                fmt::format("{}{}x{}{}{} {} x{} {} MB", target ? "target " : "",
+                                            width, height,
+                                            depth > 1 ? fmt::format("x{}", depth) : "",
+                                            layers > 1 ? fmt::format("[{}]", layers) : "",
+                                            vk::to_string(format), shape.count, shape.bytes >> 20));
+        }
+    }
+    std::ranges::sort(shapes, std::greater{});
+    std::string text =
+        fmt::format("targets {} MB, textures {} MB", targets >> 20, textures >> 20);
+    for (size_t i = 0; i < std::min<size_t>(shapes.size(), 24); ++i) {
+        text += "; " + shapes[i].second;
+    }
+    return text;
+}
+
+/// Textures only ever sampled (block-compressed ones) in blocks of memory of their own: among
+/// targets and other long-lived images, the blocks they leave never went back to the driver (after
+/// a switch from Epic to Low 1.1 GB of 2.5 was free space inside blocks, 11-24).
+namespace {
+constexpr u64 TextureBlockBytes = 16ull << 20;
+constexpr u64 OwnTextureBytes = 4ull << 20;
+
+/// One of two pools is in use; a texture_detail change goes on in the other (UseNextTexturePool).
+std::atomic<u32> texture_pool_used{0};
+std::array<VmaPool, 2> texture_pools{};
+
+VmaPool TexturePool(VmaAllocator allocator, const vk::ImageCreateInfo& image_ci) {
+    static std::once_flag once;
+    auto& pools = texture_pools;
+    std::call_once(once, [&] {
+        const VkImageCreateInfo ci = static_cast<VkImageCreateInfo>(image_ci);
+        const VmaAllocationCreateInfo alloc_ci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        u32 memory_type = 0;
+        if (vmaFindMemoryTypeIndexForImageInfo(allocator, &ci, &alloc_ci, &memory_type) !=
+            VK_SUCCESS) {
+            return;
+        }
+        const VmaPoolCreateInfo pool_ci = {
+            .memoryTypeIndex = memory_type,
+            .flags = VMA_POOL_CREATE_IGNORE_BUFFER_IMAGE_GRANULARITY_BIT,
+            .blockSize = TextureBlockBytes,
+        };
+        for (auto& pool : pools) {
+            if (vmaCreatePool(allocator, &pool_ci, &pool) != VK_SUCCESS) {
+                pool = VK_NULL_HANDLE;
+            }
+        }
+    });
+    return pools[texture_pool_used.load(std::memory_order_relaxed) & 1];
+}
+
+u64 ApproximateBytes(const vk::ImageCreateInfo& ci) {
+    const u64 blocks = u64{(ci.extent.width + 3) / 4} * ((ci.extent.height + 3) / 4);
+    const u64 bytes = blocks * vk::blockSize(ci.format) * ci.arrayLayers;
+    return ci.mipLevels > 1 ? bytes * 4 / 3 : bytes;
+}
+} // namespace
+
+std::string DescribeTexturePools(VmaAllocator allocator) {
+    std::string text;
+    for (const auto pool : texture_pools) {
+        if (pool) {
+            VmaStatistics stats{};
+            vmaGetPoolStatistics(allocator, pool, &stats);
+            text += fmt::format("{}{} blocks {} MB, {} images {} MB", text.empty() ? "" : "; ",
+                                stats.blockCount, stats.blockBytes >> 20, stats.allocationCount,
+                                stats.allocationBytes >> 20);
+        }
+    }
+    return text;
+}
+
+void UseNextTexturePool() {
+    texture_pool_used.fetch_add(1, std::memory_order_relaxed);
+}
+
 UniqueImage::~UniqueImage() {
+    CountShape(image_ci, -bytes);
     if (image) {
         DeferredFree::Instance().Image(allocator, image, allocation);
     }
@@ -100,6 +220,7 @@ UniqueImage::~UniqueImage() {
 }
 
 void UniqueImage::Destroy() {
+    CountShape(image_ci, -bytes);
     if (image) {
         DeferredFree::Instance().Image(allocator, image, allocation);
         image = vk::Image{};
@@ -119,13 +240,16 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
                                                    vk::ImageUsageFlagBits::eDepthStencilAttachment));
     const bool own_memory =
         attachment && u64{image_ci.extent.width} * image_ci.extent.height >= 1024u * 1024u;
-    const VmaAllocationCreateInfo alloc_ci = {
+    const bool texture = vk::isCompressed(image_ci.format) && !attachment &&
+                         image_ci.imageType == vk::ImageType::e2D && image_ci.arrayLayers == 1;
+    const bool own_texture = texture && ApproximateBytes(image_ci) > OwnTextureBytes;
+    VmaAllocationCreateInfo alloc_ci = {
         .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT |
-                 (own_memory ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0u),
+                 (own_memory || own_texture ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0u),
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         .requiredFlags = 0,
         .preferredFlags = 0,
-        .pool = VK_NULL_HANDLE,
+        .pool = texture && !own_texture ? TexturePool(allocator, image_ci) : VK_NULL_HANDLE,
         .pUserData = nullptr,
     };
 
@@ -134,12 +258,18 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     VmaAllocationInfo alloc_info{};
     VkResult result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image,
                                      &allocation, &alloc_info);
+    if (result != VK_SUCCESS && alloc_ci.pool) {
+        alloc_ci.pool = VK_NULL_HANDLE;
+        result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image, &allocation,
+                                &alloc_info);
+    }
     ASSERT_MSG(result == VK_SUCCESS, "Failed allocating image with error {}",
                vk::to_string(vk::Result{result}));
     image = vk::Image{unsafe_image};
     size_bytes = alloc_info.size;
     bytes = static_cast<s64>(alloc_info.size);
     g_image_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    CountShape(image_ci, bytes);
     // Taken off again by DeferredFree once the memory is given back.
     VramBlocks::Use(alloc_info.deviceMemory, static_cast<s64>(alloc_info.size));
 }

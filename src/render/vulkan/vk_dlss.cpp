@@ -278,7 +278,8 @@ void ReadOptions() {
                         : jitter == "flipped" ? 2
                         : jitter == "flip_x"  ? 3
                         : jitter == "flip_y"  ? 4
-                                              : jitter == "halton" ? 1 : 0);
+                                              : 1);
+    g_pre_aa.store(setting("INFAMOUS_DLSS_PRE_AA") != "0");
     const std::string reflex = setting("INFAMOUS_REFLEX");
     g_reflex_mode.store(reflex == "off" ? 0 : reflex == "boost" ? 2 : 1);
     g_preset.store(PresetFromName(setting("INFAMOUS_DLSS_PRESET")));

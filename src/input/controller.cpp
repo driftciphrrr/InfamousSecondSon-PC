@@ -191,7 +191,7 @@ void GameController::SetEmulatedTilt(TiltDirection direction, bool held) {
     (direction == TiltDirection::Left ? m_emu_tilt_left : m_emu_tilt_right) = held;
 }
 
-void GameController::SetEmulatedShake(bool shaking) {
+void GameController::SetEmulatedShake(bool shaking, bool turns) {
     std::lock_guard lock{m_state_mutex};
     EnableMotionEmulationLocked();
     m_emu_last_input = Libraries::Kernel::sceKernelGetProcessTime();
@@ -199,6 +199,7 @@ void GameController::SetEmulatedShake(bool shaking) {
         return;
     }
     m_emu_shake = shaking;
+    m_emu_shake_turns = turns;
     if (shaking) {
         m_emu_shake_phase = 0.0f;
     }
@@ -324,9 +325,11 @@ void GameController::UpdateEmulatedMotionLocked(u64 timestamp) {
     if (m_emu_shake) {
         m_emu_shake_phase =
             std::fmod(m_emu_shake_phase + TwoPi * EmulatedShakeFrequency * dt, TwoPi);
-        world_rate[0] += 12.0f * std::cos(m_emu_shake_phase);
-        world_rate[1] += 10.0f * std::sin(m_emu_shake_phase);
-        world_rate[2] += 7.0f * std::cos(2.0f * m_emu_shake_phase);
+        if (m_emu_shake_turns) {
+            world_rate[0] += 12.0f * std::cos(m_emu_shake_phase);
+            world_rate[1] += 10.0f * std::sin(m_emu_shake_phase);
+            world_rate[2] += 7.0f * std::cos(2.0f * m_emu_shake_phase);
+        }
     }
     m_emu_aim = Normalize(Multiply(FromRotationVector(world_rate, dt), m_emu_aim));
 
@@ -493,8 +496,13 @@ void GameControllers::TryOpenSDLControllers() {
                               // Player N won't be registered at all
                 }
                 auto* c = controllers[i];
-                LOG_INFO(Input, "Gamepad registered for slot {}! Handle: {}", i,
-                         SDL_GetGamepadID(pad));
+                const char* name = SDL_GetGamepadName(pad);
+                const char* type = SDL_GetGamepadStringForType(SDL_GetGamepadType(pad));
+                LOG_INFO(Input,
+                         "Gamepad registered for slot {}! Handle: {}, \"{}\", SDL type {}, "
+                         "vendor {:04x} product {:04x}",
+                         i, SDL_GetGamepadID(pad), name ? name : "?", type ? type : "unknown",
+                         SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad));
                 slot_taken[i] = true;
                 c->user_id = u->user_id;
                 UserManagement.LoginUser(u, i + 1);

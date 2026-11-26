@@ -25,9 +25,17 @@ void MovieOpened();
 void MovieClosed();
 /// Reads of a cutscene movie return nothing (its end) from now on.
 bool ReadsEnded();
+/// A cutscene movie's file is open (it may not play yet: the opening's story text).
+bool MovieOpen();
 
 /// hotkey_skip_cutscene (Tab) down / up.
 void SetKeyHeld(bool held);
+/// The pad's skip button (Circle / B) down / up: counts only where a skip is offered.
+void SetPadHeld(bool held);
+/// Escape, Enter or Space down / up: skips the opening's story text, as Tab does.
+void SetStoryKeyHeld(bool held);
+/// The opening's story text is on screen.
+bool StoryTextShown();
 
 /// A scene in the engine holds the player's control. The karma choices show their prompts in such
 /// a scene, and it waits there for the choice.

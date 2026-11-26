@@ -15,6 +15,7 @@
 #include "imgui/imgui_layer.h"
 #include "imgui/renderer/imgui_core.h"
 #include "input/input_handler.h"
+#include "render/texture_cache/tex_replace.h"
 
 namespace ImGui::KbmHelp {
 
@@ -249,6 +250,8 @@ void KbmHelpLayer::Draw() {
             ImGui::TextUnformatted("Graffiti: Z holds out the can, F shakes it, the mouse aims, left click sprays; walk to stop.");
             ImGui::TextUnformatted("Pad without motion: Back + D-pad raises the can; D-pad left/right tilt, up shakes,");
             ImGui::TextUnformatted("right stick aims, R2 sprays; D-pad down or B puts it away.");
+            ImGui::TextUnformatted("Xbox pad: View is the touchpad (hold: both thumbs, to move a car);");
+            ImGui::TextUnformatted("View + right stick swipes the touchpad. Prompts follow the device used last.");
             ImGui::PopStyleColor();
         }
         ImGui::End();
@@ -258,20 +261,26 @@ void KbmHelpLayer::Draw() {
     }
 
     ImDrawList* foreground = ImGui::GetForegroundDrawList(viewport);
-    if (g_drain_prompt_samples_remaining.load(std::memory_order_relaxed) != 0) {
+    // The drain prompt's key: Q on the keyboard, View on an Xbox pad; a PlayStation pad has the
+    // game's own touchpad prompt.
+    const auto device = Render::TexReplace::ActiveDevice();
+    const char* drain_key = device == Render::TexReplace::InputDevice::KeyboardMouse ? "Q"
+                            : device == Render::TexReplace::InputDevice::Xbox        ? "VIEW"
+                                                                                      : nullptr;
+    if (drain_key && g_drain_prompt_samples_remaining.load(std::memory_order_relaxed) != 0) {
         // Preserve the Q badge placement requested for the drain prompt.
         const ImVec2 badge_min{viewport->WorkPos.x + viewport->WorkSize.x * 0.625f,
                                viewport->WorkPos.y + viewport->WorkSize.y * 0.615f};
-        constexpr ImVec2 badge_size{38.0f, 36.0f};
+        const ImVec2 badge_size{std::max(38.0f, ImGui::CalcTextSize(drain_key).x + 16.0f), 36.0f};
         foreground->AddRectFilled(badge_min, badge_min + badge_size,
                                   IM_COL32(12, 12, 12, 225), 6.0f);
         foreground->AddRect(badge_min, badge_min + badge_size,
                             IM_COL32(245, 245, 245, 235), 6.0f, 0, 2.0f);
-        const ImVec2 label_size = ImGui::CalcTextSize("Q");
+        const ImVec2 label_size = ImGui::CalcTextSize(drain_key);
         foreground->AddText(
             ImVec2(badge_min.x + (badge_size.x - label_size.x) * 0.5f,
                    badge_min.y + (badge_size.y - label_size.y) * 0.5f),
-            IM_COL32(255, 255, 255, 255), "Q");
+            IM_COL32(255, 255, 255, 255), drain_key);
     }
     if (g_touchpad_debug_active.load(std::memory_order_relaxed)) {
         // T held: the touchpad (DS4's is about 2:1) low in the middle, the finger on it.

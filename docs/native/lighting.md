@@ -208,3 +208,39 @@ Order to port in, each checked against the game's with `ab_test = host_passes`:
 The interface (18 images, 7 buffers, push block) is the emulator's for this shader, so the
 native shader declares the same bindings and runs on the game's pipeline layout (compute host
 passes, `pass_replace.h`).
+
+## 2026-11-26: on with effects_quality = enhanced, sun contact shadows
+
+`tiled_lighting` is added to `host_passes` with `effects_quality = enhanced` (app_settings.cpp).
+Compute host passes get specialization constant 0 = 1 when enhanced (`INFAMOUS_CONTACT_SHADOWS=0`
+leaves it 0). With it, `tiled_lighting.comp` marches 14 steps from each sunlit pixel toward the sun
+through the depth (12-80 cm, by camera distance; the inverse of constants 8..23 back to pixels),
+for what the shadow map can't hold: pebbles, steps, grass bases, feet. An occluder counts when the
+ray is 6 cm (+1.2% of the distance) or less behind it; nearer occluders shadow harder; faded out
+from 35 m to 60 m. Steps are not dithered (the anti-aliasing isn't temporal).
+
+RTX 5060, one run each, fps on screen at the second shot: forest save 79 game / 84 native / 83
+native + contact; rooftop 105 / 93 / 102. Within run-to-run spread. The native lighting looked the
+same as the game's in both saves.
+
+## 2026-11-26: soft sun shadows (ps 0x9dc08a71, enhanced)
+
+The near and middle cascades each draw a full-screen mask into the R8 sun shadow (P431, P435; the
+far one is ps 0x624af48a, P439, left alone). Each cascade renders the whole 2048x2048 map first, so
+there is no atlas. The game's filter is a fixed 5x5 texel tent of 16 bilinear compares. Decoded
+(buffer 1 dwords): map matrix 32..47 (u, v, depth, w rows by column), size 100, texel 101,
+strength 102/103 (`saturate(B102 * pcf + B103)`), fade with depth 48/49, cascade slab 52..55
+(`saturate(B54 (d - B52)) * saturate(B55 (d - B53))`), normal offset `mix(B104, B105,
+saturate(B50 d + B51))` times w, flipped for translucent pixels by the sign of -dot(buffer 0
+dwords 20..22, n). Position: interpolated attribute 1 + depth * buffer 2 dwords 24..27.
+
+`sun_shadow_mask.frag` (used in place of the translation 0xefc2c92f0432f1f5 by
+`GetOwnGameShader`, enhanced only; `INFAMOUS_SOFT_SHADOWS=0` keeps the game's) does the same with
+percentage-closer soft shadows: 12 taps over 12 texels find what is in front toward the sun and how
+far (compare result picks them, the raw depth gives the distance; lit or fully shadowed pixels
+stop there), then a Vogel disk of 12 compares (under 3 texels) or 20, radius = distance in cm x
+0.016 in texels, 1.25-11. Disks turn by a 4x4 ordered pattern. Hard at contact, soft away from it,
+the same width on both cascades.
+
+Forest save, RTX 5060, 5 windows of 10 s per run, alternating: off 81.8 / 75.2 fps, on 76.1 /
+77.0. The first version (16 + 32 taps) cost ~7% there; this one is within run-to-run spread.

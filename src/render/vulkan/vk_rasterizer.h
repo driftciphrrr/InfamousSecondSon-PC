@@ -247,13 +247,15 @@ private:
     /// The draw made by a host pass instead (host_passes/pass_replace.h). False: the game's runs.
     bool RunHostPass(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs,
                      const AmdGpu::CbDbExtent* cb_extents, AmdGpu::CbDbExtent db_extent,
-                     bool is_indexed, u32 index_offset);
+                     bool is_indexed, u32 index_offset, VAddr indirect_args = 0);
     /// The draw's base vertex (VGT_INDX_OFFSET, or the fetch shader's), as a draw records it.
     static u32 DrawVertexOffset(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline);
     struct {
         u64 calls{};
         u64 evaluated{};
         u64 missing{};
+        u64 pre_aa{};    ///< Evaluates of the picture before the game's SMAA.
+        u64 halton{};    ///< Evaluates of frames drawn at one of our jitter positions.
         u64 relocated{}; ///< Resolve draws met at an address FilterDraw didn't know.
         std::array<u64, 4> phases{}; ///< By jitter phase: unknown / 1 / 2 / T2x off.
     } dlss_stats;

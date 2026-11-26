@@ -762,6 +762,12 @@ if (ARCHITECTURE STREQUAL "x86_64")
              src/core/game_ui.h
              src/core/mouse_aim.cpp
              src/core/mouse_aim.h
+             src/core/device_text.cpp
+             src/core/dlss_jitter.cpp
+             src/core/dlss_jitter.h
+             src/core/device_text.h
+             src/core/pad_motion.cpp
+             src/core/pad_motion.h
              src/core/cutscene_skip.cpp
              src/core/draw_list_census.cpp
              src/core/draw_list_census.h
@@ -949,6 +955,8 @@ set(VIDEO_CORE src/render/amdgpu/cb_db_extent.h
                src/render/vulkan/vk_platform.h
                src/render/vulkan/vk_dlss.cpp
                src/render/vulkan/vk_dlss.h
+               src/render/vulkan/epic_textures.cpp
+               src/render/vulkan/epic_textures.h
                src/render/vulkan/vk_dlss_upscale.cpp
                src/render/vulkan/vk_dlss_upscale.h
                src/render/vulkan/vk_fsr3.cpp
@@ -978,6 +986,8 @@ set(VIDEO_CORE src/render/amdgpu/cb_db_extent.h
                src/render/vulkan/host_passes/fsr_pass.cpp
                src/render/vulkan/host_passes/fsr_pass.h
                src/render/vulkan/host_passes/game_passes.cpp
+               src/render/vulkan/host_passes/game_textures.cpp
+               src/render/vulkan/host_passes/game_textures.h
                src/render/vulkan/host_passes/pass_replace.cpp
                src/render/vulkan/host_passes/pass_replace.h
                src/render/vulkan/host_passes/pp_pass.cpp

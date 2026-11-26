@@ -815,13 +815,14 @@ public:
         if (::Core::GameUi::PcPageShown()) {
             DrawPcValues(*layout, f);
         }
-        if (list_page) {
-            DrawHints(f);
+        if (list_page && Render::TexReplace::PicturesActive()) {
+            DrawHints(f); // mouse hints: only while the keyboard / mouse was used last
         }
         // The Options page's PS4 controller diagram, while the keyboard and mouse are in use
         // (the key icons show): our keys over it. Only with the page's list rows showing: the
         // map page's art read as a diagram too (2026-11-01).
-        const bool card = page == Page::List && layout->diagram && layout->items.size() >= 4 &&
+        const bool card = !Render::GameMenu::dialog_open.load(std::memory_order_relaxed) &&
+                          page == Page::List && layout->diagram && layout->items.size() >= 4 &&
                           Render::TexReplace::PicturesActive();
         card_alpha = std::clamp(card_alpha + (card ? 1.0f : -1.0f) * io.DeltaTime / 0.2f, 0.0f,
                                 1.0f);
@@ -1760,18 +1761,38 @@ void SyncPause() {
         // stops, and timed from the clock's last change (long ago) menu mode went off again at
         // once, leaving the menu open without a cursor (Escape needed twice).
         since = Clock::now();
+        if (paused && !last_paused) {
+            Render::GameMenu::clock_stopped_frame.store(Common::Perf::FrameNumber());
+        }
         last_paused = paused;
         last_mode = mode;
         off_sent = false;
         on_sent = false;
     }
-    if (paused && mode && !pause_signal_proven.exchange(true)) {
+    // Only a clock that stopped on the Escape (a couple of frames early counts) is the menu's:
+    // an Escape on the title or the story text, where it stood still before, used to prove it too,
+    // and menu mode then waited for the clock to run, with no way out of it.
+    const u64 escape_frame = Render::GameMenu::last_escape_frame.load();
+    const bool stopped_on_escape =
+        escape_frame != 0 &&
+        Render::GameMenu::clock_stopped_frame.load() + 8 >= escape_frame;
+    if (paused && mode && stopped_on_escape && !pause_signal_proven.exchange(true)) {
         LOG_INFO(Frontend, "Game clock stops in the pause menu: menu mode follows it from now on");
     }
     if (!pause_signal_proven.load() || ImGui::PcSettings::IsOpen()) {
         return;
     }
-    if (mode && !paused && !off_sent && Clock::now() - since > std::chrono::milliseconds{250}) {
+    // A new game started in the pause menu leaves it with the clock still stopped: it stands from
+    // there through the loading, the title and the opening's story text, and menu mode stayed on
+    // all the way (prompts of the menu on the story text, which could not be skipped; 2026-11-24).
+    static Clock::time_point menu_seen = Clock::now();
+    if (!paused || !(::Core::GameUi::OnTitle() || (::Core::CutsceneSkip::MovieOpen() &&
+                                                   ::Core::GameUi::OnlyTitleOrNone()))) {
+        menu_seen = Clock::now();
+    }
+    const bool left_menu = Clock::now() - menu_seen > std::chrono::milliseconds{300};
+    if (mode && (!paused || left_menu) && !off_sent &&
+        Clock::now() - since > std::chrono::milliseconds{250}) {
         off_sent = true;
         SDL_Event event{};
         event.type = SDL_EVENT_MENU_MODE_OFF;
@@ -1782,10 +1803,9 @@ void SyncPause() {
     // Also whenever the game's pause menu object is up with the clock stopped, however it opened
     // (the touchpad's map, Escape held through the close): the log shows no such menu in
     // gameplay, loading or the intro.
-    const u64 escape_frame = Render::GameMenu::last_escape_frame.load();
     const bool after_escape =
-        escape_frame != 0 && Common::Perf::FrameNumber() - escape_frame < 120;
-    if (!mode && paused && !on_sent && (after_escape || ::Core::GameUi::PauseMenuUp()) &&
+        stopped_on_escape && Common::Perf::FrameNumber() - escape_frame < 120;
+    if (!mode && paused && !on_sent && !left_menu && (after_escape || ::Core::GameUi::PauseMenuUp()) &&
         Clock::now() - since > std::chrono::milliseconds{100}) {
         on_sent = true;
         SDL_Event event{};

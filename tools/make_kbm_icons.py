@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draws this app's own keyboard / mouse prompt icons for app/resources/tex_replace.
+"""Draws this app's own keyboard / mouse and Xbox prompt icons for app/resources/tex_replace.
 
 Style: solid white keycaps with the label cut out (the game's PS glyphs are flat white shapes
 with the symbol cut out, which its UI tints and fades), Bahnschrift labels, drawn mice with the
@@ -173,12 +173,151 @@ ICONS = {
 }
 
 
+# --- Xbox pad prompts (the [xbox] section of replacements.txt, pictures in xbox/) ---------------
+# Same style as the PS glyphs they cover: flat white shapes with the label cut out.
+
+
+def face(w: int, h: int, letter: str) -> Image.Image:
+    """A / B / X / Y: a round button with its letter cut out."""
+    im, d = canvas(w, h)
+    s = SCALE
+    r = (min(w, h) // 2 - 3) * s
+    cx, cy = w * s // 2, h * s // 2
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=255)
+    fit_text(d, letter, (cx - r * 0.62, cy - r * 0.62, cx + r * 0.62, cy + r * 0.62),
+             int(r / s * 1.25))
+    return finish(im, w, h)
+
+
+def bumper(w: int, h: int, label: str) -> Image.Image:
+    """LB / RB: a flat bar, rounder at the top."""
+    im, d = canvas(w, h)
+    s = SCALE
+    bw = (w - 6) * s
+    bh = int(min(h * 0.62, bw * 0.6 / s) * s)
+    x0 = (w * s - bw) // 2
+    y0 = (h * s - bh) // 2
+    d.rounded_rectangle((x0, y0, x0 + bw, y0 + bh), bh // 2, fill=255)
+    fit_text(d, label, (x0 + bh * 0.3, y0 + bh * 0.15, x0 + bw - bh * 0.3, y0 + bh * 0.85),
+             int(bh / s * 0.8))
+    return finish(im, w, h)
+
+
+def trigger(w: int, h: int, label: str) -> Image.Image:
+    """LT / RT: a tall trigger, rounded on top."""
+    im, d = canvas(w, h)
+    s = SCALE
+    th = (h - 6) * s
+    tw = int(min((w - 6) * s, th * 0.82))
+    x0 = (w * s - tw) // 2
+    y0 = 3 * s
+    r = tw // 2
+    d.rounded_rectangle((x0, y0, x0 + tw, y0 + th), r // 2, fill=255)
+    d.pieslice((x0, y0, x0 + tw, y0 + tw), 180, 360, fill=255)
+    d.rectangle((x0, y0 + r // 2, x0 + tw, y0 + th - r // 2), fill=255)
+    fit_text(d, label, (x0 + tw * 0.12, y0 + th * 0.3, x0 + tw * 0.88, y0 + th * 0.85),
+             int(tw / s * 0.55))
+    return finish(im, w, h)
+
+
+def stick(w: int, h: int, label: str, arrows: bool) -> Image.Image:
+    """LS / RS (pressed) or the left / right stick (moved, with arrows round it)."""
+    im, d = canvas(w, h)
+    s = SCALE
+    cx, cy = w * s // 2, h * s // 2
+    outer = (min(w, h) // 2 - 2) * s
+    if arrows:
+        a = 4 * s
+        for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+            tip = (cx + dx * outer, cy + dy * outer)
+            base = (cx + dx * (outer - a * 1.6), cy + dy * (outer - a * 1.6))
+            px, py = -dy * a, dx * a
+            d.polygon([tip, (base[0] + px, base[1] + py), (base[0] - px, base[1] - py)], fill=255)
+        r = outer - a * 2
+    else:
+        r = outer
+        ring = 3 * s
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=255, width=ring)
+        r -= ring + 2 * s
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=255)
+    fit_text(d, label, (cx - r * 0.7, cy - r * 0.6, cx + r * 0.7, cy + r * 0.6), int(r / s))
+    return finish(im, w, h)
+
+
+def view_button(w: int, h: int) -> Image.Image:
+    """View: a round button with two overlapping windows cut out."""
+    im, d = canvas(w, h)
+    s = SCALE
+    r = (min(w, h) // 2 - 1) * s
+    cx, cy = w * s // 2, h * s // 2
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=255)
+    q = int(r * 0.62)  # window size
+    line = max(2 * s, r // 9)
+    off = int(r * 0.2)
+    back = (cx - q // 2 - off, cy - q // 2 - off, cx + q // 2 - off, cy + q // 2 - off)
+    front = (cx - q // 2 + off, cy - q // 2 + off, cx + q // 2 + off, cy + q // 2 + off)
+    d.rounded_rectangle(back, q // 6, outline=0, width=line)
+    d.rounded_rectangle(front, q // 6, fill=0)
+    inset = line
+    d.rounded_rectangle((front[0] + inset, front[1] + inset, front[2] - inset, front[3] - inset),
+                        q // 8, fill=255)
+    return finish(im, w, h)
+
+
+def menu_button(w: int, h: int) -> Image.Image:
+    """Menu: a round button with three lines cut out."""
+    im, d = canvas(w, h)
+    s = SCALE
+    r = (min(w, h) // 2 - 1) * s
+    cx, cy = w * s // 2, h * s // 2
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=255)
+    lw = int(r * 0.95)
+    lh = max(2 * s, r // 6)
+    for k in (-1, 0, 1):
+        y = cy + k * int(r * 0.34)
+        d.rounded_rectangle((cx - lw // 2, y - lh // 2, cx + lw // 2, y + lh // 2), lh // 2,
+                            fill=0)
+    return finish(im, w, h)
+
+
+XBOX_ICONS = {
+    # file: same name and size as the keyboard picture for that glyph (replacements.txt).
+    "cross.png": (50, 50, lambda w, h: face(w, h, "A")),
+    "circle.png": (50, 50, lambda w, h: face(w, h, "B")),
+    "square.png": (50, 50, lambda w, h: face(w, h, "X")),
+    "triangle.png": (50, 50, lambda w, h: face(w, h, "Y")),
+    "l1.png": (58, 50, lambda w, h: bumper(w, h, "LB")),
+    "r1.png": (58, 50, lambda w, h: bumper(w, h, "RB")),
+    "l2.png": (58, 50, lambda w, h: trigger(w, h, "LT")),
+    "r2.png": (58, 50, lambda w, h: trigger(w, h, "RT")),
+    "l3.png": (58, 50, lambda w, h: stick(w, h, "LS", False)),
+    "r3.png": (58, 50, lambda w, h: stick(w, h, "RS", False)),
+    "left_stick.png": (58, 50, lambda w, h: stick(w, h, "L", True)),
+    "right_stick.png": (58, 50, lambda w, h: stick(w, h, "R", True)),
+    "options.png": (58, 50, menu_button),
+    "options_b.png": (58, 50, menu_button),
+    "start.png": (60, 42, menu_button),
+    "big_l.png": (50, 50, lambda w, h: bumper(w, h, "LB")),
+    "big_r.png": (50, 50, lambda w, h: bumper(w, h, "RB")),
+    "big_l2.png": (50, 50, lambda w, h: trigger(w, h, "LT")),
+    "big_r2.png": (50, 50, lambda w, h: trigger(w, h, "RT")),
+    "big_l3.png": (50, 50, lambda w, h: stick(w, h, "LS", False)),
+    "big_r3.png": (50, 50, lambda w, h: stick(w, h, "RS", False)),
+    "touchpad.png": (52, 36, view_button),
+    # The D-pad glyphs stay the game's own: an Xbox D-pad looks the same.
+}
+
+
 def main() -> None:
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
     for name, (w, h, make) in ICONS.items():
         make(w, h).save(out / name)
-    print(f"{len(ICONS)} icons in {out}")
+    xbox = out / "xbox"
+    xbox.mkdir(exist_ok=True)
+    for name, (w, h, make) in XBOX_ICONS.items():
+        make(w, h).save(xbox / name)
+    print(f"{len(ICONS)} keyboard / mouse icons in {out}, {len(XBOX_ICONS)} Xbox icons in {xbox}")
 
 
 if __name__ == "__main__":

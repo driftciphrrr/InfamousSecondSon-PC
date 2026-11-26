@@ -1,0 +1,239 @@
+// SPDX-FileCopyrightText: Copyright 2026 InfamousSecondSon-PC
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Sparks of our own, flying off the game's particles (docs/native/effects.md): embers off fire,
+// hot sparks that fall and bounce, a few motes off neon, drops off splashes.
+// The game's sprites are read as its particle draw reads them; nothing of the game's is written.
+// mode 0 moves the sparks, mode 1 makes new ones.
+#version 460
+
+layout(local_size_x = 64) in;
+
+struct Spark {
+    vec4 place;  // xyz, w seconds left.
+    vec4 speed;  // xyz, w the seconds it had.
+    vec4 colour; // rgb, w the kind and, as its fraction, a random number of its own.
+};
+
+layout(set = 0, binding = 0, std430) buffer Sparks { Spark sparks[]; };
+layout(set = 0, binding = 1, std430) readonly buffer View { float view[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Particles { uint particles[]; };
+layout(set = 0, binding = 3, std430) readonly buffer List { uint list[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Materials { uint materials[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Args { uint args[]; };
+layout(set = 0, binding = 6) uniform sampler2D scene_depth;
+layout(set = 0, binding = 7) uniform sampler2DArray sprites512;
+
+// The same block as sparks.vert's and sparks.frag's.
+layout(push_constant) uniform Params {
+    float time;
+    float dt;
+    uint mode;
+    uint base;           // The first slot made this frame.
+    uint view_at;        // Where each buffer starts (dwords).
+    uint particles_at;
+    uint list_at;
+    uint materials_at;
+    uint args_at;
+    uint per_particle;   // Vertices a sprite.
+    uint seed;
+    uint export_map;
+    float depth_bias;    // Distance = 1 / (depth_scale * depth + depth_bias).
+    float depth_scale;
+    vec2 target;
+    vec4 sun;
+} p;
+
+const uint kCount = 16384u;
+const uint kArtWater = 1u;
+const uint kArtFire = 3u;
+const uint kArtSpark = 4u;
+const uint kArtArc = 9u;
+
+const uint kEmber = 0u;
+const uint kHot = 1u;
+const uint kMote = 2u;
+const uint kDrop = 3u;
+
+uint state;
+float Rand() {
+    state = state * 747796405u + 2891336453u;
+    const uint w = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return float(((w >> 22u) ^ w) & 0xffffffu) * (1.0 / 16777216.0);
+}
+vec3 RandDir() {
+    const float z = 2.0 * Rand() - 1.0;
+    const float a = 6.2831853 * Rand();
+    return vec3(sqrt(max(0.0, 1.0 - z * z)) * vec2(cos(a), sin(a)), z);
+}
+
+float V(uint i) {
+    return view[p.view_at + i];
+}
+vec4 Clip(vec3 w) {
+    return vec4(V(0u), V(1u), V(2u), V(3u)) * w.x + vec4(V(4u), V(5u), V(6u), V(7u)) * w.y +
+           vec4(V(8u), V(9u), V(10u), V(11u)) * w.z + vec4(V(12u), V(13u), V(14u), V(15u));
+}
+float F(uint i) {
+    return uintBitsToFloat(particles[i]);
+}
+
+/// A swirling wind, nearly without sources.
+vec3 Swirl(vec3 x, float t) {
+    const vec3 a = x * 0.021 + vec3(0.0, 0.0, -0.9 * t);
+    const vec3 b = x * 0.053 + vec3(1.3 * t, 0.0, -1.7 * t);
+    return vec3(sin(a.z) + cos(a.y), sin(a.x + 1.0) + cos(a.z * 1.1), sin(a.y * 0.9) + cos(a.x)) +
+           0.6 * vec3(sin(b.y * 1.2) - cos(b.z), sin(b.z) - cos(b.x * 1.1), sin(b.x) - cos(b.y));
+}
+
+/// Whether a point is just behind the surface seen there.
+bool Hit(vec3 at) {
+    const vec4 c = Clip(at);
+    if (c.w < 12.0) {
+        return false;
+    }
+    const vec2 uv = c.xy / c.w * vec2(V(36u), V(37u)) + vec2(V(38u), V(39u));
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+        return false;
+    }
+    const float there =
+        1.0 / (p.depth_scale * textureLod(scene_depth, uv, 0.0).x + p.depth_bias);
+    const float behind = c.w - there;
+    return behind > 0.0 && behind < 45.0;
+}
+
+void Move(uint i) {
+    Spark s = sparks[i];
+    if (s.place.w <= 0.0) {
+        return;
+    }
+    s.place.w -= p.dt;
+    const uint kind = uint(s.colour.w);
+    const float own = fract(s.colour.w);
+    vec3 v = s.speed.xyz;
+    float drag = 0.0;
+    vec3 push = vec3(0.0);
+    if (kind == kEmber) {
+        const vec3 wind = Swirl(s.place.xyz + own * 90.0, p.time) * 70.0 + vec3(0.0, 0.0, 95.0);
+        push = (wind - v) * 2.1;
+    } else if (kind == kHot) {
+        push = vec3(0.0, 0.0, -980.0);
+        drag = 0.55;
+    } else if (kind == kMote) {
+        push = (Swirl(s.place.xyz * 1.7 + own * 200.0, p.time * 1.6) * 85.0 - v) * 3.2;
+    } else {
+        push = vec3(0.0, 0.0, -980.0);
+        drag = 0.25;
+    }
+    v += push * p.dt;
+    v *= exp(-drag * p.dt);
+    const vec3 next = s.place.xyz + v * p.dt;
+    if ((kind == kHot || kind == kDrop) && Hit(next)) {
+        if (kind == kDrop) {
+            s.place.w = 0.0;
+        } else {
+            // Which way the surface faces isn't known: falling, it is taken as ground.
+            state = (i + 1u) * 1973u ^ p.seed;
+            const vec3 n = v.z < -60.0 ? vec3(0.0, 0.0, 1.0) : normalize(-v + 1e-3);
+            v = reflect(v, n) * 0.42 + RandDir() * 0.22 * length(v);
+            s.place.w *= 0.8;
+        }
+    } else {
+        s.place.xyz = next;
+    }
+    s.speed.xyz = v;
+    sparks[i] = s;
+}
+
+void Make(uint i) {
+    const uint slot = (p.base + i) % kCount;
+    if (sparks[slot].place.w > 0.0) {
+        return;
+    }
+    state = (i + 1u) * 2654435761u ^ p.seed * 26699u;
+    Rand();
+    const uint count = min(args[p.args_at] / max(p.per_particle, 1u), 131072u);
+    // So many tries a second for each sprite, whatever their number.
+    if (float(i) + Rand() >= float(count) * 22.0 * p.dt) {
+        return;
+    }
+    const uint entry = min(uint(Rand() * float(count)), count - 1u);
+    const uint at = p.particles_at + list[p.list_at + entry * 2u + 1u] * 24u;
+    const uint packed = particles[at + 11u];
+    const uint mat = p.materials_at + (packed >> 16u) * 13u;
+    const uint kind = materials[mat + 11u];
+    const uint layer = (materials[mat + 12u] + bitfieldExtract(packed, 8, 8)) & 255u;
+    if (kind > 3u) {
+        return;
+    }
+    const uint row = kind * 2u + (layer >> 7u);
+    const uint art = uint(
+        texelFetch(sprites512, ivec3(ivec2(layer & 127u, row) * 4 + 1, 16), 0).a * 255.0 + 0.5);
+    if (art != kArtWater && art != kArtFire && art != kArtSpark && art != kArtArc) {
+        return;
+    }
+    const vec3 centre = vec3(F(at), F(at + 1u), F(at + 2u));
+    const vec3 ax = vec3(F(at + 4u), F(at + 5u), F(at + 6u));
+    const vec3 ay = vec3(F(at + 8u), F(at + 9u), F(at + 10u));
+    const vec4 lit = vec4(F(at + 12u), F(at + 13u), F(at + 14u), F(at + 15u));
+    const vec3 glow = vec3(F(at + 16u), F(at + 17u), F(at + 18u));
+    const float size = 0.5 * (length(ax) + length(ay));
+    const vec4 clip = Clip(centre);
+    if (any(isnan(centre)) || !(clip.w > 20.0 && clip.w < 7000.0 && size > 0.3 && size < 900.0)) {
+        return;
+    }
+    const float top = max(glow.r, max(glow.g, glow.b));
+    const float bright = top * clamp(lit.a, 0.0, 1.0);
+    Spark s;
+    vec3 colour = glow / max(top, 1e-4);
+    vec3 v;
+    float life;
+    uint made;
+    if (art == kArtWater) {
+        // Dust wears the same pictures: water isn't brown.
+        if (lit.a < 0.12 || lit.b < 0.9 * lit.r || Rand() > 0.6) {
+            return;
+        }
+        made = kDrop;
+        v = RandDir() * vec3(150.0, 150.0, 60.0) * Rand() + vec3(0.0, 0.0, 120.0 + 240.0 * Rand());
+        life = 0.45 + 0.5 * Rand();
+        colour = p.sun.rgb;
+    } else {
+        // Dim glows give none, nor lit bits of dirt with a little glow.
+        // The powers' coloured light gives a few, hot metal and fire more.
+        const bool hot =
+            colour.r > 0.99 && colour.g > 0.25 && colour.g < 0.97 && colour.b < colour.g;
+        const float often = art == kArtFire ? 0.16 : art == kArtArc ? 0.05 : hot ? 0.12 : 0.02;
+        if (bright < 0.5 || top < 2.0 * max(lit.r, max(lit.g, lit.b)) ||
+            Rand() > often * clamp(bright * 0.45, 0.2, 1.0)) {
+            return;
+        }
+        if (art == kArtFire) {
+            made = kEmber;
+            v = RandDir() * 70.0 + vec3(0.0, 0.0, 70.0 + 110.0 * Rand());
+            life = 0.7 + 1.6 * Rand() * Rand();
+        } else if (art == kArtSpark) {
+            made = hot ? kHot : kMote;
+            v = RandDir() * (90.0 + 420.0 * Rand() * Rand()) + vec3(0.0, 0.0, 110.0);
+            life = 0.35 + 0.8 * Rand();
+        } else {
+            made = kMote;
+            v = RandDir() * (20.0 + 90.0 * Rand());
+            life = 0.30 + 0.5 * Rand();
+        }
+    }
+    const float r = sqrt(Rand()) * 0.75;
+    const float a = 6.2831853 * Rand();
+    s.place = vec4(centre + ax * r * cos(a) + ay * r * sin(a), life);
+    s.speed = vec4(v, life);
+    s.colour = vec4(colour, float(made) + 0.999 * Rand());
+    sparks[slot] = s;
+}
+
+void main() {
+    if (p.mode == 0u) {
+        Move(gl_GlobalInvocationID.x);
+    } else {
+        Make(gl_GlobalInvocationID.x);
+    }
+}

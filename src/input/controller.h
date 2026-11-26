@@ -107,7 +107,9 @@ public:
     // Real sensor data from UpdateGyro/UpdateAcceleration turns the emulation off again.
     void SetEmulatedRotationRate(const float world_rate[3]);
     void SetEmulatedTilt(TiltDirection direction, bool held);
-    void SetEmulatedShake(bool shaking);
+    /// `turns`: it also swings the pad around, which leaves graffiti's nozzle aside if the game
+    /// takes its heading meanwhile.
+    void SetEmulatedShake(bool shaking, bool turns = true);
     void PollState();
     void ResetOrientation();
     void SetLightBarRGB(u8 const r, u8 const g, u8 const b);
@@ -142,6 +144,7 @@ private:
     bool m_emu_tilt_left{};
     bool m_emu_tilt_right{};
     bool m_emu_shake{};
+    bool m_emu_shake_turns{true};
     float m_emu_shake_phase{};
     u64 m_last_motion_update{};
     Colour colour;

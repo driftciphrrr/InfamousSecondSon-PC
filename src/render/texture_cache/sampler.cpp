@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <string_view>
+#include <utility>
 #include "render/vulkan/liverpool_to_vk.h"
 #include "render/vulkan/vk_instance.h"
 #include "render/texture_cache/sampler.h"
@@ -48,6 +50,18 @@ bool TakeTextureQualityChange() {
     if (wanted == 0xff || static_cast<TextureQualityLevel>(wanted) == TextureQuality()) {
         return false;
     }
+    // The setting is stepped through one level at a time: the textures are made again once it
+    // has stayed for a moment, not for each level on the way.
+    static u8 seen = 0xff;
+    static std::chrono::steady_clock::time_point since;
+    const auto now = std::chrono::steady_clock::now();
+    if (std::exchange(seen, wanted) != wanted) {
+        since = now;
+    }
+    if (now - since < std::chrono::milliseconds{600}) {
+        return false;
+    }
+    seen = 0xff;
     g_texture_quality.store(wanted, std::memory_order_relaxed);
     return true;
 }

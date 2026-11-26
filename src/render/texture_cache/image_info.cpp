@@ -25,8 +25,8 @@ using VideoOutFormat = Libraries::VideoOut::PixelFormat;
 
 u32 TextureMipDrop(const AmdGpu::Image& image, const Shader::ImageResource& desc) {
     // Low: the largest textures (2048 and more a side) down to 256, three levels; 1024 ones to
-    // 512, one level; normal and mask maps of 512 stay. Medium: one level down on the largest
-    // only (2048 and more a side, normal and mask maps 1024). High and Epic keep them all.
+    // 512, normal and mask maps of 512 to 256, one level. Medium: one level down from 1024 a side
+    // on (until 11-24 on 2048 and on 1024 normal and mask maps only). High and Epic keep them all.
     // One level on all looked hardly different from Epic, everything down to 256 far too bad,
     // and a 512 floor not low enough for 4 GB cards (11-22): this is between.
     const TextureQualityLevel quality = TextureQuality();
@@ -37,10 +37,17 @@ u32 TextureMipDrop(const AmdGpu::Image& image, const Shader::ImageResource& desc
         return 0;
     }
     const auto type = image.GetType();
+    const auto dfmt = image.GetDataFmt();
+    // The reflection probes: 2048 faces of 256x256, 176 MB, the largest texture there is. Low:
+    // 128 a side (44 MB), their reflections a step blurrier.
+    if (quality == TextureQualityLevel::Low && dfmt == AmdGpu::DataFormat::FormatBc6 &&
+        (type == AmdGpu::ImageType::Cube || type == AmdGpu::ImageType::Color2DArray) &&
+        image.NumLayers() >= 512 && image.width + 1 >= 256 && image.NumLevels() > 1) {
+        return 1;
+    }
     if (type != AmdGpu::ImageType::Color2D && type != AmdGpu::ImageType::Color2DArray) {
         return 0;
     }
-    const auto dfmt = image.GetDataFmt();
     if (dfmt < AmdGpu::DataFormat::FormatBc1 || dfmt > AmdGpu::DataFormat::FormatBc7) {
         return 0;
     }
@@ -51,14 +58,11 @@ u32 TextureMipDrop(const AmdGpu::Image& image, const Shader::ImageResource& desc
     if (size < 1024 && !(normals_or_masks && size >= 512)) {
         return 0;
     }
-    if (quality == TextureQualityLevel::Medium && size < 2048 &&
-        !(normals_or_masks && size >= 1024)) {
+    if (quality == TextureQualityLevel::Medium && size < 1024) {
         return 0;
     }
-    // Under 1024 untouched, 1024 to 512; only 2048 and more go lower.
-    if (size < 1024) {
-        drop = 0;
-    } else if (size < 2048) {
+    // 512 (normal and mask maps) to 256, 1024 to 512; only 2048 and more go lower.
+    if (size < 2048) {
         drop = std::min(drop, 1u);
     }
     const u32 levels = image.NumLevels();

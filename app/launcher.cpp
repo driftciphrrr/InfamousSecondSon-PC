@@ -644,17 +644,17 @@ std::vector<Page> MakePages(int refresh) {
               {"Low", "Medium", "High", "Epic"},
               "medium"},
              {"Graphics", "texture_detail", "Texture quality",
-              "Low: the largest textures at 256, others at 512, 2x filtering. Medium: only the largest at half "
-              "size, 4x. High: as on PS4. Epic: full size with 16x anisotropic and trilinear "
-              "filtering everywhere.",
+              "Low: the largest textures at 256, others at 512, 2x filtering. Medium: textures of 1024 and "
+              "more at half size, 4x. High: as on PS4. Epic: AI-enlarged textures (from 5 GB of video "
+              "memory), 16x anisotropic and trilinear filtering everywhere.",
               Kind::Choice,
               {"low", "medium", "high", "epic"},
               {"Low", "Medium", "High", "Epic"},
               "high"},
              {"Graphics", "lod_detail", "Level of detail",
               "How far buildings, props and lights keep their detailed models: a little nearer "
-              "(low, medium), as on PS4 (high) or twice as far (epic: least pop-in, most CPU "
-              "work).",
+              "(low, medium), as on PS4 (high) or a quarter farther (epic: less pop-in, more "
+              "CPU work, and lamps shine through fog from farther away).",
               Kind::Choice,
               {"low", "medium", "high", "epic"},
               {"Low", "Medium", "High", "Epic"},
@@ -680,6 +680,14 @@ std::vector<Page> MakePages(int refresh) {
               {"off", "low", "medium", "high"},
               {"Off", "Low", "Medium", "High"},
               "off"},
+             {"Graphics", "effects_quality", "Power effects",
+              "Enhanced: the native effects. Flames that rise, coloured by their heat; smoke with "
+              "relief; moving neon, video and embers; softer bloom; finer sun shafts. "
+              "Original: as on PS4.",
+              Kind::Choice,
+              {"original", "enhanced"},
+              {"Original", "Enhanced"},
+              "enhanced"},
              {"Graphics", "reflection_detail", "Reflections",
               "Small objects left out of water and glass reflections at reduced.", Kind::Choice,
               {"full", "reduced"},
@@ -1086,7 +1094,8 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
               std::pair{"lod_detail", preset.lod_detail},
               std::pair{"ssr_quality", preset.ssr_quality},
               std::pair{"color_grading", preset.color_grading},
-              std::pair{"image_sharpening", preset.image_sharpening}}) {
+              std::pair{"image_sharpening", preset.image_sharpening},
+              std::pair{"effects_quality", preset.effects_quality}}) {
             if (const Option* o = find_option(key)) {
                 ini.Set(o->section, o->key, value, o->help);
             }
@@ -1109,7 +1118,7 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
         } else if (key == "render_resolution" || key == "shadow_detail" ||
                    key == "reflection_detail" || key == "texture_detail" ||
                    key == "lod_detail" || key == "ssr_quality" || key == "color_grading" ||
-                   key == "image_sharpening") {
+                   key == "image_sharpening" || key == "effects_quality") {
             if (const Option* q = find_option("quality")) {
                 ini.Set(q->section, q->key, "custom", q->help);
             }

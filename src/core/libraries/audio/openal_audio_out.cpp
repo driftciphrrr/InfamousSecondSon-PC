@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <thread>
@@ -560,6 +561,10 @@ private:
 
         alSourcef(source, AL_PITCH, 1.0f);
         alSourcef(source, AL_GAIN, 1.0f);
+        // Silent while a test script runs: it plays in the background.
+        if (std::getenv("INFAMOUS_TEST_SCRIPT")) {
+            alListenerf(AL_GAIN, 0.0f);
+        }
         alSource3f(source, AL_POSITION, 0.0f, 0.0f, 0.0f);
         alSource3f(source, AL_VELOCITY, 0.0f, 0.0f, 0.0f);
         alSourcei(source, AL_LOOPING, AL_FALSE);

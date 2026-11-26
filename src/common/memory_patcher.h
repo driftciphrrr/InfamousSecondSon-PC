@@ -17,6 +17,8 @@ namespace MemoryPatcher {
 
 extern EXPORT uintptr_t g_eboot_address;
 extern uint64_t g_eboot_image_size;
+/// Counts the particle updates with an impossible count (ApplyParticleCountGuard); null: not applied.
+extern const volatile uint32_t* g_particle_counts_refused;
 extern std::string g_eboot_name;
 extern std::string g_game_serial;
 extern std::string patch_file;

@@ -50,6 +50,14 @@ namespace Render::Vk::PassReplace {
 /// more steps, reaching further, each hit refined). PC settings change it while playing.
 /// -1 = not read yet (INFAMOUS_SSR_QUALITY).
 inline std::atomic<int> g_ssr_quality{-1};
+
+/// Seconds, the same for a whole frame, in 0..1024: what the effects' shaders move by.
+inline std::atomic<float> g_effects_time{0.0f};
+
+/// settings.ini effects_quality (INFAMOUS_EFFECTS), read at the start: 1 enhanced (the powers'
+/// sprites and glow, docs/native/effects.md), -1 original: the game's own, 0 (native, for
+/// testing) the native sprite shader with the game's look.
+int EffectsQuality();
 inline int SsrQualityFromName(std::string_view name) {
     return name == "off"      ? 0
            : name == "low"    ? 1
@@ -86,6 +94,7 @@ struct Host {
     bool is_indexed;
     u32 index_offset;  ///< The draw's first index.
     u32 vertex_offset; ///< And its base vertex.
+    VAddr indirect_args = 0; ///< An indirect draw's arguments (0: none).
 };
 
 /// True: the pass's draw was made, the game's is left out. False: the game's draw runs.
@@ -111,6 +120,12 @@ bool Covers(u64 ps_hash);
 const Replacement* Find(const Draw& draw);
 
 /// The replacements (game_passes.cpp).
+bool ReadyWater(Host& host, const Draw& draw);
+bool ReadySprites(Host& host, const Draw& draw);
+/// Notes the frame's G-buffer as the lighting dispatch (cs 0xce1675e0) reads it, for the powers'
+/// lights.
+void NoteGBuffer(const Shader::Info& cs, Render::TextureCache& texture_cache);
+bool NoteSunShadow(Host& host, const Draw& draw);
 bool RunPostBlur(Host& host, const Draw& draw);
 bool RunBloomBlur(Host& host, const Draw& draw);
 bool RunDepthHaze(Host& host, const Draw& draw);
@@ -135,6 +150,11 @@ bool RunSsrTrace(Host& host, const Draw& draw);
 bool RunSunShafts(Host& host, const Draw& draw);
 bool RunQuarterFog(Host& host, const Draw& draw);
 bool RunSceneFog(Host& host, const Draw& draw);
+/// Rain over the scene (rain.frag): the first two note what it needs from the game's wetness pass
+/// and its fog, the third draws it. All leave the game's draw to run.
+bool NoteRainMap(Host& host, const Draw& draw);
+bool NoteRainScene(Host& host, const Draw& draw);
+bool RunRain(Host& host, const Draw& draw);
 bool RunAaBlend(Host& host, const Draw& draw);
 bool RunAaEdges(Host& host, const Draw& draw);
 bool RunAaWeights(Host& host, const Draw& draw);

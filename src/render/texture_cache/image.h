@@ -41,6 +41,12 @@ DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 
 /// Video memory held by the texture cache's images now, for the VRAM line of the log.
 inline std::atomic<s64> g_image_bytes{0};
+/// The images holding it by shape: targets and textures, largest first.
+std::string DescribeImageVram();
+/// Textures made from now on go to the other pool of memory: called as all of them are freed, so
+/// the new ones don't settle in the holes of the old blocks and keep those from being given back.
+void UseNextTexturePool();
+std::string DescribeTexturePools(VmaAllocator allocator);
 
 struct Image;
 /// Called when an image switches between its game-shaped and scaled backing (Image::scaled),
@@ -198,6 +204,8 @@ public:
         u32 levels{};
     };
     std::unique_ptr<ScaledBacking> scaled;
+    /// Hash of the data whose texture pack file is being read for this image, 0 for none.
+    u64 pack_pending{};
 
     bool IsScaled() const {
         return scaled && backing == &scaled->backing;

@@ -266,6 +266,9 @@ private:
 
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
+    /// Memory for the page table's entries [first, end), zeroed, where it has none yet.
+    void BackBdaEntries(u64 first_entry, u64 end_entry);
+
     /// Page table entries 0 and 1: the lowest and highest GPU address of the arenas, which
     /// shaders check entries against (see EmitContext::DefineGetBdaPointer).
     void WriteBdaBounds();
@@ -500,6 +503,8 @@ private:
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;
+    bool bda_table_sparse{};
+    std::vector<bool> bda_table_bound; ///< Its parts (block_size each) with memory.
     bool fault_process_pending{};
     struct RewriteCopy {
         VAddr address{};

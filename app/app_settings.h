@@ -29,6 +29,8 @@ struct QualityPreset {
     const char* color_grading = "original";
     /// off, low, medium or high (image_sharpening).
     const char* image_sharpening = "off";
+    /// original or enhanced (effects_quality).
+    const char* effects_quality = "enhanced";
 };
 
 /// settings.ini shadow_detail as a level: low, medium, high or epic (the sun shadow map at 1024,

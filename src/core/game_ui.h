@@ -39,6 +39,7 @@ struct Snapshot {
     s64 focus = -1;
     bool pause_menu = false; ///< IS_PAUSE_MENU.
     bool accepts_input = false; ///< Active, not frozen, not in a transition.
+    bool story_scrolls = false; ///< The title's menu, with the opening's story text on it.
     bool hub_actions = false;   ///< Has the actions only the pause screen's three cards have.
     std::vector<Item> items;
     std::chrono::steady_clock::time_point taken;
@@ -49,6 +50,12 @@ std::optional<Snapshot> Latest();
 
 /// The game's pause menu object is the top menu (any of its pages).
 bool PauseMenuUp();
+/// The title screen's menu is the top menu, its story text not started.
+bool TitleMenuUp();
+/// No menu of the game's is up but the title's (its story text counts), or none at all.
+bool OnlyTitleOrNone();
+/// The title screen's menu is the top menu, its story text too.
+bool OnTitle();
 /// The top menu is the pause screen itself (its cards, or one opened).
 bool OnPauseScreen();
 /// The pause screen with its three cards, no card opened.

@@ -32,6 +32,8 @@
 #include "core/game_ui.h"
 #include "core/game_waits.h"
 #include "core/mouse_aim.h"
+#include "core/dlss_jitter.h"
+#include "core/pad_motion.h"
 #include "core/tls.h"
 
 
@@ -203,6 +205,10 @@ void Linker::Execute(const std::vector<std::string>& args) {
         Core::GameUi::Install(module->GetBaseAddress(), module->aligned_base_size);
         // Cutscene skip: stops the playing movie through the game's movie manager.
         Core::CutsceneSkip::InstallMovieHook(module->GetBaseAddress(), module->aligned_base_size);
+        // DLSS and FSR 3: the game's projection at Halton positions.
+        Core::DlssJitter::Install(module->GetBaseAddress(), module->aligned_base_size);
+        // Graffiti on pads without motion sensors: notices scripts reading the pad's motion.
+        Core::PadMotion::Install(module->GetBaseAddress(), module->aligned_base_size);
         // Hybrid renderer: the sun shadow casters (INFAMOUS_AB=shadow_casters measures them).
         Core::NativeShadows::Install(module->GetBaseAddress(), module->aligned_base_size);
         // Native renderer, draw lists: what goes through the engine's render-key lists

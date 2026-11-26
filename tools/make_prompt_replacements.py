@@ -4,6 +4,7 @@ UI atlas) from their texture dumps: the button's sign is painted over and our mo
 
 - 407ccf097d0c8abc 128x128: red square in a black disc (heal / execute) -> left mouse button
 - 54ef48c24738b708 128x256: white L2 on a red tag (aim) -> right mouse button
+- cc2070fa955f1b8e 128x256: white R2 on the same tag (graffiti: spray) -> left mouse button
 
 usage: py -I make_prompt_replacements.py <dump dir> <out dir>
 Writes <hash>_kbm.dds (DX10 BC3, full mip chain) for <user dir>/textures/replace.
@@ -69,12 +70,23 @@ def aim_prompt(dump: Path) -> tuple[Image.Image, int]:
     return img.transpose(Image.FLIP_TOP_BOTTOM), 9
 
 
+def spray_prompt(dump: Path) -> tuple[Image.Image, int]:
+    img = Image.open(dump).convert("RGBA").transpose(Image.FLIP_TOP_BOTTOM)
+    d = ImageDraw.Draw(img)
+    box = (34, 102, 102, 164)
+    d.rectangle(box, fill=img.getpixel((34, 132))[:3] + (255,))
+    icon = tinted(mouse(60, 60, "left"), (245, 242, 238))
+    img.alpha_composite(icon, (68 - 30, 133 - 30))
+    return img.transpose(Image.FLIP_TOP_BOTTOM), 9
+
+
 def main() -> None:
     dump, out = Path(sys.argv[1]), Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
     for key, name, make in [
         ("407ccf097d0c8abc", "407ccf097d0c8abc_128x128_Bc3UnormBlock.png", square_prompt),
         ("54ef48c24738b708", "54ef48c24738b708_128x256_Bc3UnormBlock.png", aim_prompt),
+        ("cc2070fa955f1b8e", "cc2070fa955f1b8e_128x256_Bc3UnormBlock.png", spray_prompt),
     ]:
         img, mips = make(dump / name)
         img.transpose(Image.FLIP_TOP_BOTTOM).save(out / f"{key}_preview.png")

@@ -1,4 +1,4 @@
-# Keyboard / mouse icons copied over the PS4 button glyphs (src/render/texture_cache/tex_replace.h).
+# Keyboard / mouse icons (and, under [xbox], Xbox pad icons) copied over the PS4 button glyphs (src/render/texture_cache/tex_replace.h).
 # Texture key: XXH3-64 of the game's 512x512 UI symbol texture (lang_*_text.xpps entry 7, all languages).
 # Our own icons (tools/make_kbm_icons.py); pictures follow this app's key layout (GetInfamousSecondSonKbmBindings in src/input/input_handler.cpp).
 # key  texture-w texture-h  x y (top-left, upright picture)  png  [noflip]
@@ -29,3 +29,29 @@
 7824aa19ec8ef328 512 512 306 153 big_r.png  # big R (R1) -> Shift
 7824aa19ec8ef328 512 512 378 7 touchpad.png  # touchpad (drain / absorb) -> Q
 7824aa19ec8ef328 512 512 435 0 start.png  # START (older prompts) -> Esc
+
+# Xbox (and other non-PlayStation) pads: the prompts while such a pad was used last.
+# The D-pad glyphs stay the game's own. A PlayStation pad shows all of the game's own glyphs.
+[xbox]
+7824aa19ec8ef328 512 512 102 263 xbox/cross.png  # cross -> A
+7824aa19ec8ef328 512 512 153 263 xbox/circle.png  # circle -> B
+7824aa19ec8ef328 512 512 0 263 xbox/square.png  # square -> X
+7824aa19ec8ef328 512 512 51 263 xbox/triangle.png  # triangle -> Y
+7824aa19ec8ef328 512 512 0 212 xbox/l1.png  # l1 -> LB
+7824aa19ec8ef328 512 512 118 212 xbox/r1.png  # r1 -> RB
+7824aa19ec8ef328 512 512 59 212 xbox/l2.png  # l2 -> LT
+7824aa19ec8ef328 512 512 257 0 xbox/r2.png  # r2 -> RT
+7824aa19ec8ef328 512 512 354 51 xbox/l3.png  # l3 -> LS (press)
+7824aa19ec8ef328 512 512 316 0 xbox/r3.png  # r3 -> RS (press)
+7824aa19ec8ef328 512 512 295 51 xbox/left_stick.png  # left_stick -> left stick
+7824aa19ec8ef328 512 512 413 51 xbox/right_stick.png  # right_stick -> right stick
+7824aa19ec8ef328 512 512 236 212 xbox/options.png  # options -> Menu
+7824aa19ec8ef328 512 512 177 212 xbox/options_b.png  # options_b -> Menu
+7824aa19ec8ef328 512 512 255 314 xbox/big_l2.png  # big_l2 -> LT
+7824aa19ec8ef328 512 512 357 153 xbox/big_r2.png  # big_r2 -> RT
+7824aa19ec8ef328 512 512 408 153 xbox/big_l3.png  # big_l3 -> LS
+7824aa19ec8ef328 512 512 459 153 xbox/big_r3.png  # big_r3 -> RS
+7824aa19ec8ef328 512 512 204 314 xbox/big_l.png  # big_l -> LB
+7824aa19ec8ef328 512 512 306 153 xbox/big_r.png  # big_r -> RB
+7824aa19ec8ef328 512 512 378 7 xbox/touchpad.png  # touchpad -> View
+7824aa19ec8ef328 512 512 435 0 xbox/start.png  # start -> Menu

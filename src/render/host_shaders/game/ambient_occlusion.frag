@@ -211,8 +211,10 @@ layout(set = 0, binding = 1) uniform sampler2D lin_depth; // R32: linear_depth.
 
 layout(push_constant) uniform Params {
     // [0..1] 1 / the target's size; [2..3] the vertex shader's normal texcoord offset;
-    // [4..13] constants 4-13; [14..22] constants 216-218, 220-222, 224-226 (screen from normal).
-    float f[23];
+    // [4..13] constants 4-13; [14..22] constants 216-218, 220-222, 224-226 (screen from normal);
+    // [23..31] enhanced: the camera's right, up and forward rays (one unit of linear depth long,
+    // from the fog's constants), all 0 for the game's look.
+    float f[32];
 } p;
 
 layout(location = 0) out vec4 frag_color;
@@ -240,6 +242,86 @@ float Tap(float sum, float ox, float oy, float height, float sx, float sy, float
     precise float s = sum + max(0.0, min(h, diff));
     s = clamp(a * diff + b, 0.0, 1.0) * h + s;
     return s;
+}
+
+vec3 Ray(vec2 uv) {
+    const float cx = 2.0 * uv.x - 1.0;
+    const float cy = 1.0 - 2.0 * uv.y;
+    return vec3(p.f[23], p.f[24], p.f[25]) * cx + vec3(p.f[26], p.f[27], p.f[28]) * cy +
+           vec3(p.f[29], p.f[30], p.f[31]);
+}
+
+/// Not the game's: ground-truth-style horizon occlusion (cosine weighted) over two metres, in 3 slices of 5 steps each way, turned over a 2x2 pattern the game's blur averages.
+/// Then light bounced between bright surfaces gives some back (multi-bounce, a mid albedo).
+float Horizons(vec2 uv, float d, vec3 n) {
+    const float kPi = 3.14159265;
+    const vec3 right = vec3(p.f[23], p.f[24], p.f[25]);
+    const vec3 up = vec3(p.f[26], p.f[27], p.f[28]);
+    const vec3 at = Ray(uv) * d;
+    const vec3 v = normalize(-at);
+    const float radius = 220.0;
+    // The radius on screen, in uv per unit of the slice's direction.
+    const vec2 reach = 0.5 * radius / (vec2(length(right), length(up)) * d);
+    const float largest = max(reach.x, reach.y);
+    if (largest < 2.0 * p.f[0] || d > 60000.0) {
+        return 1.0;
+    }
+    const vec2 limit = reach * min(1.0, 0.15 / largest);
+    const uvec2 q = uvec2(gl_FragCoord.xy) & 1u;
+    const float k = float(q.x * 2u + q.y);
+    const float jitter = fract(0.125 + 0.618034 * k);
+    float visible = 0.0;
+    for (uint s = 0u; s < 3u; ++s) {
+        const float phi = (float(s) + k * 0.25) * (kPi / 3.0);
+        const vec2 c = vec2(cos(phi), sin(phi));
+        const vec3 dir = normalize(normalize(right) * c.x + normalize(up) * c.y);
+        const vec2 step_uv = vec2(c.x, -c.y) * limit;
+        float h0 = -1.0;
+        float h1 = -1.0;
+        for (uint i = 0u; i < 5u; ++i) {
+            const float t = (float(i) + jitter) / 5.0;
+            const float t2 = t * t;
+            for (int side = 0; side < 2; ++side) {
+                const vec2 su = uv + (side == 0 ? step_uv : -step_uv) * t2;
+                if (any(lessThan(su, vec2(0.0))) || any(greaterThan(su, vec2(1.0)))) {
+                    continue;
+                }
+                const float sd = textureLod(lin_depth, Snap(su), 0.0).x;
+                const vec3 delta = Ray(su) * sd - at;
+                const float dist2 = dot(delta, delta);
+                const float w = clamp(1.0 - dist2 / (radius * radius), 0.0, 1.0);
+                const float cos_h = mix(-1.0, dot(delta, v) * inversesqrt(max(dist2, 1e-4)), w);
+                if (side == 0) {
+                    h1 = max(h1, cos_h);
+                } else {
+                    h0 = max(h0, cos_h);
+                }
+            }
+        }
+        // The normal in the slice's plane, and the arc between the horizons it sees.
+        const vec3 axis = normalize(cross(dir, v));
+        const vec3 pn = n - axis * dot(n, axis);
+        const float pn_len = length(pn);
+        if (pn_len < 1e-4) {
+            visible += 1.0;
+            continue;
+        }
+        const vec3 ortho = dir - dot(dir, v) * v;
+        const float cos_n = clamp(dot(pn, v) / pn_len, -1.0, 1.0);
+        const float gamma = sign(dot(ortho, pn)) * acos(cos_n);
+        const float a0 = gamma + max(-acos(h0) - gamma, -0.5 * kPi);
+        const float a1 = gamma + min(acos(h1) - gamma, 0.5 * kPi);
+        const float sin_g = sin(gamma);
+        visible += pn_len * 0.25 * ((-cos(2.0 * a0 - gamma) + cos_n + 2.0 * a0 * sin_g) +
+                                    (-cos(2.0 * a1 - gamma) + cos_n + 2.0 * a1 * sin_g));
+    }
+    const float x = clamp(visible / 3.0, 0.0, 1.0);
+    const float albedo = 0.3;
+    const float a = 2.0404 * albedo - 0.3324;
+    const float b = -4.7951 * albedo + 0.6417;
+    const float cc = 2.7552 * albedo + 0.6903;
+    const float bounced = max(x, ((x * a + b) * x + cc) * x);
+    return mix(bounced, 1.0, smoothstep(5000.0, 9000.0, d));
 }
 
 void main() {
@@ -351,5 +433,11 @@ void main() {
     sum = Tap(sum, k122, k123, k189, sx, sy, bx, by, hs, plane, a, b);
     sum = Tap(sum, k124, k125, k190, sx, sy, bx, by, hs, plane, a, b);
     sum = Tap(sum, k126, k127, k191, sx, sy, bx, by, hs, plane, a, b);
-    frag_color = vec4(Keep(scale * sum + C(13)));
+    float result = scale * sum + C(13);
+    if (p.f[29] != 0.0 || p.f[30] != 0.0 || p.f[31] != 0.0) {
+        const vec3 n = vec3(n_x, n_y, n_z);
+        const float h = Horizons(uv, d0, n);
+        result *= h * h;
+    }
+    frag_color = vec4(Keep(result));
 }

@@ -1406,10 +1406,20 @@ bool RunAoBlur(Host& host, const Draw& draw) {
     return true;
 }
 
+namespace {
+/// The camera's rays (right, up, forward; one unit of linear depth long) from the last frame's
+/// fog, for the enhanced ambient occlusion, which comes before the fog in a frame.
+struct ViewRays {
+    bool valid = false;
+    std::array<float, 9> r{};
+} view_rays;
+} // Anonymous namespace
+
 bool RunAmbientOcclusion(Host& host, const Draw& draw) {
     struct Push {
-        float f[23];
+        float f[32];
     };
+    static_assert(sizeof(Push) <= 128);
     // The kernel (constants 24-215) as specialization constants, one pass per kernel seen (the
     // game's is fixed; a few kept in case a scene has its own).
     struct Variant {
@@ -1488,14 +1498,22 @@ bool RunAmbientOcclusion(Host& host, const Draw& draw) {
     std::memcpy(&push.f[14], &c[216], 3 * 4);
     std::memcpy(&push.f[17], &c[220], 3 * 4);
     std::memcpy(&push.f[20], &c[224], 3 * 4);
+    static const bool gtao_off = [] {
+        const char* env = std::getenv("INFAMOUS_GTAO");
+        return env && env[0] == '0';
+    }();
+    if (EffectsQuality() == 1 && !gtao_off && view_rays.valid) {
+        std::memcpy(&push.f[23], view_rays.r.data(), sizeof(view_rays.r));
+    }
     if (new_kernel) {
         LOG_INFO(Render_Vulkan, "Host pass ambient_occlusion: kernel {} of 4", variants.size());
     }
     LogOnce(logged, "ambient_occlusion", draw, *dst, PackedExportMap(draw),
-            fmt::format(", normals {}x{}, depth {}x{}, scale {} {}, depth range {} {}",
+            fmt::format(", normals {}x{}, depth {}x{}, scale {} {}, depth range {} {}, "
+                        "height {}, out {} / ({} dd) + {}, fade {} {}",
                         in[0].image->info.size.width, in[0].image->info.size.height,
                         in[1].image->info.size.width, in[1].image->info.size.height, c[4], c[5],
-                        c[8], c[9]));
+                        c[8], c[9], c[6], c[12], c[7], c[13], c[10], c[11]));
     const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
     FullscreenPass& pass = variant->pass;
     pass.Draw(host, in, *dst, view,
@@ -3211,6 +3229,11 @@ bool RunSceneFog(Host& host, const Draw& draw) {
     std::memcpy(&push.f[28], c1.data(), sizeof(c1));
     for (u32 i = 0; i < 9; ++i) {
         push.f[30 + i] = ray[(i / 3) * 4 + i % 3];
+        view_rays.r[i] = push.f[30 + i];
+    }
+    if (!std::exchange(view_rays.valid, true)) {
+        LOG_INFO(Render_Vulkan, "Ambient occlusion: camera rays from the fog, its depth terms {} {}",
+                 c1[0], c1[1]);
     }
     const auto& before_desc = host.ps.images[3];
     const Render::ImageViewInfo before_info{before_desc.GetSharp(host.ps), before_desc};

@@ -54,3 +54,19 @@ to 6e-16 (the sum's order differs from the game's interleaved one; under the R8 
 Five taps along `o1` (constants 16-17, weight 0.6) and `o2` (18-19, weight 0.1) both ways, the
 centre at 1; each side weight times `1 - saturate(c20 * |d - d0| / d0)` on the linear depth.
 One texel horizontally (P424: 1/960, 2/960), then vertically (P425: 1/540, 2/540); c20 = 100.
+
+## 2026-11-26: horizon occlusion on top (enhanced)
+
+The AO target is visibility: `out = c12 / (c7 dd) sum + c13`, in traces 0.909 / (1812 dd) and
+0.0909, so 0.09 (closed) to 1 (open). With `effects_quality = enhanced` (`INFAMOUS_GTAO=0` leaves
+it out) `ambient_occlusion.frag` multiplies the game's value by the square of a horizon-based
+(GTAO-style, cosine weighted) visibility: 3 slices of 5 steps each way over 2.2 m (at most 15% of
+the screen), turned over a 2x2 pattern that the game's two blur passes average out, with a
+multi-bounce lift for an albedo of 0.3, faded out from 50 to 90 m. Positions are the camera's
+rays times the linear depth: the rays come from the last frame's fog constants (`view_rays`,
+`RunSceneFog`; the fog's depth terms are the linear depth's, 1e-7 and 0.1), normals from the
+G-buffer (world space). Gaps between rocks and props, bases of walls and the shade under cars
+deepen.
+
+RTX 5060, 50 s each: rainy pier on 112.5 / off 111.1 fps, forest on 67.6 / off 69.0. Within
+run-to-run spread.

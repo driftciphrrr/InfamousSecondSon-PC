@@ -154,3 +154,17 @@ Stutters found in a 10 minute session's log:
   sun for self-shadow, light through thin edges. Landing dust and smoke bombs use it too.
 - Neon: fewer, smaller and shorter motes per shot. Video: no more pixel sparks; sprites break up
   block by block at their edges with bright rims, lines fixed in the world and an upward sweep.
+
+## 2026-11-26: power lights over water, the weather
+
+- Using a power over water lit what is under it: the water writes the depth (P465, P466), and
+  `power_lights.frag` lit that surface with the G-buffer of the dock below, whose screen-space
+  shadow then cut comb-like teeth into it. `ReadyWater` now copies the depth as the water's shader
+  reads it (before its own, its texture 4) into an R32F target of ours (`opaque_depth.frag`), bound
+  to the lights as binding 11; pixels whose depth changed since are left unlit. Without water in a
+  frame the depth itself is bound. Powers still light the rooftop.
+- Weather (enhanced; `INFAMOUS_WEATHER=0` leaves it out): `PassReplace::g_rain`, the wet surfaces'
+  ripple strength eased over about a second. Rain thickens the mist of `volumetric.frag` (x3.2,
+  banks evened out). The tone mapping grades by it (`Weather` in tonemap.frag): dry, more colour in
+  greyer tones, warmer highlights, cooler shadows, an S-curve; rain, cooler and greyer with deeper
+  contrast. Rainy pier, alternating 50 s runs: on 103.2 / 114.9 fps, off 109.3 / 108.1.

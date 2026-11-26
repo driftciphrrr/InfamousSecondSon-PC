@@ -26,8 +26,9 @@ layout(push_constant) uniform Params {
     //   c0 exposure, c1 toe/shoulder threshold, c2/c3 toe exponent/scale, c4/c5 shoulder
     //   exponent/scale, c6 saturation, c7 floor, c8 distortion, c10 LUT blend,
     //   c12/c13 LUT scale/offset, c14/c15 second LUT's, c16..c19 vignette.
-    // [25] the enhanced effects' strength (settings.ini effects_quality; 0 the game's picture).
-    float f[26];
+    // [25] the enhanced effects' strength (settings.ini effects_quality; 0 the game's picture);
+    // [26] how hard it rains, 0..1 (eased).
+    float f[27];
 } p;
 
 layout(location = 0) out vec4 frag_color;
@@ -86,6 +87,26 @@ vec3 Halo(vec3 b) {
     return b * mix(0.95, 0.8, smoothstep(0.6, 0.95, saturation));
 }
 
+/// Not the game's: the grade follows the weather. Dry: more colour in the greyer tones, sunlit
+/// highlights a little warmer and shadows a little cooler, a gentle S-curve. Rain: cooler and
+/// greyer, with deeper contrast, as a wet overcast day looks.
+vec3 Weather(vec3 g, float rain) {
+    const float l = dot(g, Rec709);
+    const float top = max(g.r, max(g.g, g.b));
+    const float saturation = (top - min(g.r, min(g.g, g.b))) / max(top, 1e-4);
+    // Vibrance: greyer colours gain, strong ones (skin, the powers) keep theirs.
+    g = mix(vec3(l), g, 1.0 + 0.30 * (1.0 - 0.75 * rain) * (1.0 - saturation));
+    const float high = smoothstep(0.35, 0.9, l);
+    const float low = 1.0 - smoothstep(0.04, 0.38, l);
+    g *= mix(vec3(1.0), vec3(1.055, 1.0, 0.93), high * (1.0 - rain));
+    g *= mix(vec3(1.0), vec3(0.96, 0.995, 1.045), low * (1.0 - 0.4 * rain));
+    // Rain: cooler and a little greyer.
+    g = mix(g, mix(vec3(l), g, 0.82) * vec3(0.955, 0.99, 1.06), 0.85 * rain);
+    g = clamp(g, 0.0, 1.0);
+    // An S-curve about the middle, deeper in rain.
+    return mix(g, g * g * (3.0 - 2.0 * g), 0.14 + 0.10 * rain);
+}
+
 void main() {
     const vec2 uv = gl_FragCoord.xy * vec2(p.f[0], p.f[1]);
     const vec2 offset = texture(distortion, Coord(uv)).xy * C(8);
@@ -119,6 +140,9 @@ void main() {
     vec3 graded = texture(lut, tone * C(12) + C(13)).rgb;
     if (C(10) > 0.0) {
         graded = mix(graded, texture(lut_blend, tone * C(14) + C(15)).rgb, C(10));
+    }
+    if (p.f[25] > 0.0 && p.f[26] >= 0.0) {
+        graded = Weather(graded, p.f[26]);
     }
     const float graded_luma = dot(graded, Rec709);
     const float dither =

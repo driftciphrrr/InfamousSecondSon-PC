@@ -42,6 +42,7 @@
 #include "render/host_shaders/quarter_fog_frag.h"
 #include "render/host_shaders/power_lights_comp.h"
 #include "render/host_shaders/power_lights_frag.h"
+#include "render/host_shaders/opaque_depth_frag.h"
 #include "render/host_shaders/rain_frag.h"
 #include "render/host_shaders/sparks_comp.h"
 #include "render/host_shaders/sparks_frag.h"
@@ -1052,7 +1053,7 @@ bool RunBloomAdd(Host& host, const Draw& draw) {
 
 bool RunTonemap(Host& host, const Draw& draw) {
     struct Push {
-        float f[26];
+        float f[27];
     };
     static_assert(sizeof(Push) <= 128);
     using S = FullscreenPass::Sampling;
@@ -1096,6 +1097,7 @@ bool RunTonemap(Host& host, const Draw& draw) {
     push.f[4] = noise_scale[1];
     std::memcpy(&push.f[5], c.data(), sizeof(c));
     push.f[25] = EffectsQuality() == 1 ? 1.0f : 0.0f;
+    push.f[26] = WeatherOn() ? g_rain.load(std::memory_order_relaxed) : -1.0f;
     const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
     LogOnce(logged, "tonemap", draw, *dst, map,
             fmt::format(", exposure {}, threshold {}, toe {} {}, shoulder {} {}, LUT {}x{}x{}",
@@ -2115,6 +2117,14 @@ struct GBuffer {
     std::array<vk::ImageView, 2> views{};
 } gbuffer;
 
+/// The depth before the water writes its own (opaque_depth.frag), for the powers' lights.
+struct OpaqueDepth {
+    bool noted = false;
+    u32 width = 0, height = 0;
+    Render::UniqueImage image;
+    vk::UniqueImageView view;
+} opaque_depth;
+
 constexpr u32 LightBins = 1024, MostLights = 64, LitSprites = 8192; // power_lights.comp.
 constexpr u64 LightBinsBytes = u64{LightBins} * 56;
 constexpr u64 LightsBytes = 32 + u64{MostLights} * 32;
@@ -2259,8 +2269,9 @@ void DrawSparks(Host& host, const Draw& draw) {
                                                    Render::MemoryType::DeviceLocal);
         s->lights = std::make_unique<Render::Buffer>(host.instance, 0, LightsBytes,
                                                      Render::MemoryType::DeviceLocal);
-        // Sparks: bindings 0-7. Lights: 0 the bins, 1-7 the same, 8 the lights, 9-10 the G-buffer.
-        std::array<vk::DescriptorSetLayoutBinding, 11> bindings{};
+        // Sparks: bindings 0-7. Lights: 0 the bins, 1-7 the same, 8 the lights, 9-10 the G-buffer,
+        // 11 the depth before the water.
+        std::array<vk::DescriptorSetLayoutBinding, 12> bindings{};
         for (u32 i = 0; i < bindings.size(); ++i) {
             bindings[i] = {.binding = i,
                            .descriptorType = i < 6 || i == 8
@@ -2513,8 +2524,8 @@ void DrawSparks(Host& host, const Draw& draw) {
             .buffer = state.bins->Handle(), .offset = 0, .range = LightBinsBytes};
         const vk::DescriptorBufferInfo made{
             .buffer = state.lights->Handle(), .offset = 0, .range = LightsBytes};
-        std::array<vk::DescriptorImageInfo, 2> lit_images{};
-        std::array<vk::WriteDescriptorSet, 11> lit_writes{};
+        std::array<vk::DescriptorImageInfo, 3> lit_images{};
+        std::array<vk::WriteDescriptorSet, 12> lit_writes{};
         std::copy(writes.begin(), writes.end(), lit_writes.begin());
         lit_writes[0].pBufferInfo = &bins;
         lit_writes[8] = {.dstBinding = 8,
@@ -2530,6 +2541,18 @@ void DrawSparks(Host& host, const Draw& draw) {
                                  .descriptorType = vk::DescriptorType::eCombinedImageSampler,
                                  .pImageInfo = &lit_images[i]};
         }
+        // Without water this frame the depth itself: nothing has changed.
+        const bool opaque = std::exchange(opaque_depth.noted, false) &&
+                            opaque_depth.width == depth.image->info.size.width &&
+                            opaque_depth.height == depth.image->info.size.height;
+        lit_images[2] = {.sampler = *state.sampler,
+                         .imageView = opaque ? *opaque_depth.view : depth.view,
+                         .imageLayout = opaque ? vk::ImageLayout::eShaderReadOnlyOptimal
+                                               : depth.Layout()};
+        lit_writes[11] = {.dstBinding = 11,
+                          .descriptorCount = 1,
+                          .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                          .pImageInfo = &lit_images[2]};
         // The draw's arguments and how many lights there are.
         constexpr std::array<u32, 8> none{0, 1, 0, 0, 0, 0, 0, 0};
         barrier(PS::eComputeShader | PS::eFragmentShader | PS::eDrawIndirect, AF::eShaderWrite,
@@ -2619,9 +2642,131 @@ bool ReadySprites(Host& host, const Draw& draw) {
     return false;
 }
 
+namespace {
+
+/// Copies the depth the water's shader reads (its texture 4, before the water writes its own)
+/// for the powers' lights.
+void CopyOpaqueDepth(Host& host) {
+    static const bool lights_off = [] {
+        const char* env = std::getenv("INFAMOUS_POWER_LIGHTS");
+        return env && std::strtof(env, nullptr) <= 0.0f;
+    }();
+    if (lights_off || opaque_depth.noted) {
+        return;
+    }
+    Input depth{};
+    depth.image = SampledImage(host, 4, depth.view);
+    if (!depth.image || !depth.IsDepth()) {
+        return;
+    }
+    constexpr vk::Format format = vk::Format::eR32Sfloat;
+    struct Push {
+        float unused;
+    };
+    static FullscreenPass& pass = *[&] {
+        auto* p = new FullscreenPass;
+        p->Create(host.instance.GetDevice(), sizeof(Push), {vk::Filter::eNearest});
+        return p;
+    }();
+    const vk::Device device = host.instance.GetDevice();
+    const u32 width = depth.image->info.size.width;
+    const u32 height = depth.image->info.size.height;
+    if (opaque_depth.width != width || opaque_depth.height != height) {
+        opaque_depth.view.reset();
+        opaque_depth.image = Render::UniqueImage{device, host.instance.GetAllocator()};
+        opaque_depth.image.device = device;
+        opaque_depth.image.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = format,
+            .extent = {width, height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        opaque_depth.view = Check<"create opaque depth view">(device.createImageViewUnique({
+            .image = opaque_depth.image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = format,
+            .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                                 .levelCount = 1,
+                                 .layerCount = 1},
+        }));
+        opaque_depth.width = width;
+        opaque_depth.height = height;
+        LOG_INFO(Render_Vulkan, "Power lights: depth before the water kept, {}x{}", width, height);
+    }
+    host.scheduler.EndRendering();
+    host.runtime.Transit(depth.image, depth.Layout(), vk::PipelineStageFlagBits2::eFragmentShader,
+                         vk::AccessFlagBits2::eShaderRead);
+    host.runtime.FlushBarriers();
+    const auto cmdbuf = host.scheduler.CommandBuffer();
+    using Stage = vk::PipelineStageFlagBits2;
+    using Access = vk::AccessFlagBits2;
+    const auto barrier = [&](vk::PipelineStageFlags2 from, vk::AccessFlags2 wrote,
+                             vk::PipelineStageFlags2 to, vk::AccessFlags2 access,
+                             vk::ImageLayout was, vk::ImageLayout now) {
+        const vk::ImageMemoryBarrier2 b{
+            .srcStageMask = from,
+            .srcAccessMask = wrote,
+            .dstStageMask = to,
+            .dstAccessMask = access,
+            .oldLayout = was,
+            .newLayout = now,
+            .image = opaque_depth.image,
+            .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                                 .levelCount = 1,
+                                 .layerCount = 1},
+        };
+        cmdbuf.pipelineBarrier2(
+            vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+    };
+    barrier(Stage::eFragmentShader, {}, Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite,
+            vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal);
+    const vk::DescriptorImageInfo info{.sampler = *pass.samplers[0],
+                                       .imageView = depth.view,
+                                       .imageLayout = depth.Layout()};
+    const vk::WriteDescriptorSet write{.dstBinding = 0,
+                                       .descriptorCount = 1,
+                                       .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                                       .pImageInfo = &info};
+    const vk::RenderingAttachmentInfo attachment{
+        .imageView = *opaque_depth.view,
+        .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+        .loadOp = vk::AttachmentLoadOp::eDontCare,
+        .storeOp = vk::AttachmentStoreOp::eStore,
+    };
+    const Push push{};
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics,
+                        pass.Get(device, format, OPAQUE_DEPTH_FRAG, "opaque_depth.frag"));
+    cmdbuf.setViewport(0, vk::Viewport{.width = static_cast<float>(width),
+                                       .height = static_cast<float>(height),
+                                       .maxDepth = 1.0f});
+    cmdbuf.setScissor(0, vk::Rect2D{.extent = {width, height}});
+    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pass.layout, 0, write);
+    cmdbuf.pushConstants(*pass.layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(push), &push);
+    cmdbuf.beginRendering(vk::RenderingInfo{
+        .renderArea = {.extent = {width, height}},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &attachment,
+    });
+    cmdbuf.draw(3, 1, 0, 0);
+    cmdbuf.endRendering();
+    barrier(Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite, Stage::eFragmentShader,
+            Access::eShaderSampledRead, vk::ImageLayout::eColorAttachmentOptimal,
+            vk::ImageLayout::eShaderReadOnlyOptimal);
+    host.scheduler.GetDynamicState().Invalidate();
+    opaque_depth.noted = true;
+}
+
+} // Anonymous namespace
+
 bool ReadyWater(Host& host, const Draw&) {
     if (EffectsQuality() == 1) {
         GameTextures::EnsureWaves(host.instance, host.scheduler, host.runtime);
+        CopyOpaqueDepth(host);
     }
     return false;
 }
@@ -2669,6 +2814,10 @@ bool NoteRainMap(Host& host, const Draw& draw) {
         return false;
     }
     const float strength = std::clamp(ripple[0] * 10.0f, 0.0f, 1.5f);
+    {
+        const float was = g_rain.load(std::memory_order_relaxed);
+        g_rain.store(was + (std::min(strength, 1.0f) - was) * 0.02f, std::memory_order_relaxed);
+    }
     static int logged = -1;
     if (const int now = strength > 0.0f; now != std::exchange(logged, now)) {
         LOG_INFO(Render_Vulkan, "Rain: strength {} (ripples {} {})", strength, ripple[0], ripple[1]);
@@ -2776,7 +2925,7 @@ vk::ImageView DrawVolume(Host& host, const Render::Image& scene, const Input& de
         return {};
     }
     struct Push {
-        float f[30];
+        float f[31];
     };
     static_assert(sizeof(Push) <= 128);
     constexpr vk::Format format = vk::Format::eR16G16B16A16Sfloat;
@@ -2849,6 +2998,7 @@ vk::ImageView DrawVolume(Host& host, const Render::Image& scene, const Input& de
         push.f[26 + i] = sun_shadow.camera[i];
     }
     push.f[29] = sun_shadow.has_camera ? 1.0f / 75000.0f : 0.0f;
+    push.f[30] = WeatherOn() ? g_rain.load(std::memory_order_relaxed) : 0.0f;
 
     host.scheduler.EndRendering();
     const std::array inputs{depth, sun_shadow.map};

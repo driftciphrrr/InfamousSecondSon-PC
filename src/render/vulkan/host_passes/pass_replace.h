@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <string_view>
 
 #include "common/types.h"
@@ -53,6 +54,17 @@ inline std::atomic<int> g_ssr_quality{-1};
 
 /// Seconds, the same for a whole frame, in 0..1024: what the effects' shaders move by.
 inline std::atomic<float> g_effects_time{0.0f};
+/// How hard it rains, 0..1, eased over about a second (from the wet surfaces' ripple strength):
+/// the fog's mist and the tone mapping's grade follow the weather.
+inline std::atomic<float> g_rain{0.0f};
+/// INFAMOUS_WEATHER=0 leaves the weather's grade and rain mist out, for comparing.
+inline bool WeatherOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("INFAMOUS_WEATHER");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
 
 /// settings.ini effects_quality (INFAMOUS_EFFECTS), read at the start: 1 enhanced (the powers'
 /// sprites and glow, docs/native/effects.md), -1 original: the game's own, 0 (native, for

@@ -14,8 +14,8 @@ layout(push_constant) uniform Params {
     // [0..1] 1 / this target's size; [2..10] the ray from the clip position, one unit of depth
     // long; [11..12] 1 / depth's bias and scale; [13..24] the shadow map's place from the camera:
     // its x, y and depth (4 each: x, y, z, 1); [25] seconds; [26..28] the camera; [29] the mist's
-    // extinction a cm.
-    float f[30];
+    // extinction a cm; [30] how hard it rains (0..1).
+    float f[31];
 } p;
 
 // r the share of the way the sun reaches, g the mist's light from the sun (extinction and the way
@@ -101,7 +101,10 @@ void main() {
                                                              vec3(0.0016, 0.0016, 0.0026))
                                                      : 0.5);
         const float low = exp(-max(world.z, 0.0) * (1.0 / 4200.0));
-        const float density = p.f[29] * (0.22 + 0.78 * low) * (0.25 + 1.9 * smoothstep(0.30, 0.78, banks));
+        // Rain fills the air: thicker, and more even than the banks of a dry day.
+        const float rain = p.f[30];
+        const float bank = mix(0.25 + 1.9 * smoothstep(0.30, 0.78, banks), 0.9 + 0.6 * banks, 0.6 * rain);
+        const float density = p.f[29] * (1.0 + 2.2 * rain) * (0.22 + 0.78 * low) * bank;
         // Thin right at the camera: a bank crossing it would flash.
         const float took = 1.0 - exp(-density * step_by * smoothstep(0.0, 900.0, away));
         from_sun += through * took * sun;

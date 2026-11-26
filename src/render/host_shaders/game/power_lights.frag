@@ -20,6 +20,9 @@ layout(set = 0, binding = 8, std430) readonly buffer Lights {
 };
 layout(set = 0, binding = 9) uniform sampler2D albedos;
 layout(set = 0, binding = 10) uniform sampler2D normals;
+// The depth before the water wrote its own: where they differ the G-buffer is what lies under
+// the water (or under a later forward surface), not what is seen.
+layout(set = 0, binding = 11) uniform sampler2D opaque_depth;
 
 // sparks.comp's block.
 layout(push_constant) uniform Params {
@@ -67,7 +70,7 @@ float Linear(float z) {
 void main() {
     const ivec2 pixel = ivec2(gl_FragCoord.xy);
     const float z = texelFetch(scene_depth, pixel, 0).x;
-    if (z <= 0.0) {
+    if (z <= 0.0 || abs(texelFetch(opaque_depth, pixel, 0).x - z) > 1e-7 + 1e-5 * z) {
         discard;
     }
     const float w = Linear(z);

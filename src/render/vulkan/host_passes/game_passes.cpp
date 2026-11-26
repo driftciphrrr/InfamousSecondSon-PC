@@ -100,6 +100,8 @@ enum class Blend {
     Off,
     /// colour SrcAlpha * src + (1 - SrcAlpha) * dst, alpha 0 (as the game's composites).
     AlphaOverZeroAlpha,
+    /// colour and alpha SrcAlpha * src + (1 - SrcAlpha) * dst (as the reflection composite).
+    AlphaOver,
     /// colour src + dst, alpha 0 (as the game's bloom add).
     AddZeroAlpha,
     /// colour src + dst * SrcAlpha, alpha 0 (as the game's bloom combine).
@@ -272,8 +274,11 @@ struct FullscreenPass {
             .srcColorBlendFactor = src_factor,
             .dstColorBlendFactor = dst_factor,
             .colorBlendOp = vk::BlendOp::eAdd,
-            .srcAlphaBlendFactor = vk::BlendFactor::eZero,
-            .dstAlphaBlendFactor = vk::BlendFactor::eZero,
+            .srcAlphaBlendFactor = blend_mode == Blend::AlphaOver ? vk::BlendFactor::eSrcAlpha
+                                                                  : vk::BlendFactor::eZero,
+            .dstAlphaBlendFactor = blend_mode == Blend::AlphaOver
+                                       ? vk::BlendFactor::eOneMinusSrcAlpha
+                                       : vk::BlendFactor::eZero,
             .alphaBlendOp = vk::BlendOp::eAdd,
             .colorWriteMask = vk::ColorComponentFlags{write_mask},
         };
@@ -1550,10 +1555,6 @@ namespace {
 struct SsrFrame {
     bool view_noted = false;
     std::array<float, 35> view{}; ///< Screen to view, view to screen, the camera.
-    u32 width = 0, height = 0;
-    Render::UniqueImage image;
-    vk::UniqueImageView image_view;
-    bool ready = false;
 } ssr_frame;
 } // Anonymous namespace
 
@@ -2822,173 +2823,91 @@ void CopyOpaqueDepth(Host& host) {
 
 } // Anonymous namespace
 
-vk::ImageView TakeSsrMirror() {
-    return std::exchange(ssr_frame.ready, false) ? *ssr_frame.image_view : vk::ImageView{};
-}
-
-/// The full-size reflections, from the composite's own views of the quarter-size result (its
-/// image 2) and the lit frame (image 3), so their channels are as the composite reads them.
+/// The game's reflection composite in its place (ssr_mirror.frag), from its own views of the
+/// normals (its image 0), the stencil (1), the quarter-size result (2) and the lit frame (3),
+/// so their channels are as it reads them, and the G-buffer's depth and gloss.
 /// INFAMOUS_SSR_MIRROR=0 leaves the game's.
-bool ReadySsrMirror(Host& host, const Draw&) {
+bool RunSsrComposite(Host& host, const Draw& draw) {
     static const bool off = [] {
         const char* env = std::getenv("INFAMOUS_SSR_MIRROR");
         return env && env[0] == '0';
     }();
-    ssr_frame.ready = false;
     const bool view = std::exchange(ssr_frame.view_noted, false);
     const bool gb = std::exchange(gbuffer.gloss_noted, false);
     if (off || EffectsQuality() != 1) {
         return false;
     }
-    static u32 told = 0;
-    if (!view || !gb || host.ps.images.size() < 4) {
-        if (told++ < 3) {
-            LOG_INFO(Render_Vulkan, "Reflections: full size left out (trace {}, G-buffer {}, {} images)",
-                     view, gb, host.ps.images.size());
-        }
-        return false;
-    }
     struct Push {
-        float f[38];
+        float f[41];
     };
-    if (host.instance.MaxPushConstantsSize() < sizeof(Push)) {
-        return false;
-    }
-    std::array<Input, 5> in{};
-    in[0].image = SampledImage(host, 2, in[0].view);
-    in[1].image = SampledImage(host, 3, in[1].view);
-    in[2].image = SampledImage(host, 0, in[2].view);
-    in[3] = {&host.texture_cache.GetImage(gbuffer.depth_id), gbuffer.depth_view};
-    in[4] = {&host.texture_cache.GetImage(gbuffer.gloss_id), gbuffer.gloss_view};
-    for (const Input& i : in) {
-        if (!i.image) {
-            return false;
-        }
-    }
-    if (in[0].IsDepth() || in[1].IsDepth() || in[2].IsDepth() || !in[3].IsDepth() ||
-        in[4].IsDepth()) {
-        if (told++ < 3) {
-            LOG_INFO(Render_Vulkan, "Reflections: full size left out (inputs' kinds)");
-        }
-        return false;
-    }
-    using S = FullscreenPass::Sampling;
     static FullscreenPass& pass = *[&] {
         auto* p = new FullscreenPass;
-        constexpr auto clamp = vk::SamplerAddressMode::eClampToEdge;
-        const std::array sampling{S{vk::Filter::eLinear, clamp}, S{vk::Filter::eNearest, clamp},
-                                  S{vk::Filter::eNearest, clamp}, S{vk::Filter::eNearest, clamp},
-                                  S{vk::Filter::eNearest, clamp}};
-        p->Create(host.instance.GetDevice(), sizeof(Push), sampling);
+        p->Create(host.instance.GetDevice(), sizeof(Push),
+                  {vk::Filter::eLinear, vk::Filter::eNearest, vk::Filter::eNearest,
+                   vk::Filter::eNearest, vk::Filter::eNearest, vk::Filter::eNearest},
+                  Blend::AlphaOver);
         return p;
     }();
-    constexpr vk::Format format = vk::Format::eR16G16B16A16Sfloat;
-    const vk::Device device = host.instance.GetDevice();
-    const u32 width = in[1].image->info.size.width;
-    const u32 height = in[1].image->info.size.height;
-    if (ssr_frame.width != width || ssr_frame.height != height) {
-        ssr_frame.image_view.reset();
-        ssr_frame.image = Render::UniqueImage{device, host.instance.GetAllocator()};
-        ssr_frame.image.device = device;
-        ssr_frame.image.Create(vk::ImageCreateInfo{
-            .imageType = vk::ImageType::e2D,
-            .format = format,
-            .extent = {width, height, 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk::SampleCountFlagBits::e1,
-            .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
-            .initialLayout = vk::ImageLayout::eUndefined,
-        });
-        ssr_frame.image_view = Check<"create ssr mirror view">(device.createImageViewUnique({
-            .image = ssr_frame.image,
-            .viewType = vk::ImageViewType::e2D,
-            .format = format,
-            .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
-                                 .levelCount = 1,
-                                 .layerCount = 1},
-        }));
-        ssr_frame.width = width;
-        ssr_frame.height = height;
-        LOG_INFO(Render_Vulkan, "Reflections: full size {}x{} from {}x{}", width, height,
-                 in[0].image->info.size.width, in[0].image->info.size.height);
+    static u32 refused = 0, logged = 0;
+    if (!view || !gb || host.instance.MaxPushConstantsSize() < sizeof(Push)) {
+        LeftToGame(refused, "ssr_composite", "trace {}, G-buffer {}", view, gb);
+        return false;
+    }
+    Render::Image* dst = Target(host, draw, "ssr_composite", refused);
+    std::array<Input, 4> game{};
+    if (!dst || !Inputs(host, dst, game, "ssr_composite", refused)) {
+        return false;
+    }
+    // Blended over what is there by the weight, colour and alpha alike.
+    using F = AmdGpu::BlendControl::BlendFactor;
+    const auto& bc = draw.regs.blend_control[0];
+    const bool over = bc.enable && bc.color_src_factor == F::SrcAlpha &&
+                      bc.color_dst_factor == F::OneMinusSrcAlpha &&
+                      bc.color_func == AmdGpu::BlendControl::BlendFunc::Add &&
+                      !bc.separate_alpha_blend;
+    if (draw.regs.color_buffers[1] || !over || draw.regs.color_target_mask.GetMask(0) != 0xf ||
+        game[0].IsDepth() || game[2].IsDepth() || game[3].IsDepth()) {
+        LeftToGame(refused, "ssr_composite", "target 1 {}, blend {} ({} {} {} sep {}), mask {:#x}",
+                   bool(draw.regs.color_buffers[1]), bool(bc.enable), u32(bc.color_src_factor),
+                   u32(bc.color_func), u32(bc.color_dst_factor), u32(bc.separate_alpha_blend),
+                   draw.regs.color_target_mask.GetMask(0));
+        return false;
+    }
+    std::array<float, 2> scale{};
+    if (!ReadConstants(host.ps, 0, 16, scale)) {
+        LeftToGame(refused, "ssr_composite", "constants not read");
+        return false;
+    }
+    const std::array<Input, 6> in{
+        game[2], game[3], game[0],
+        Input{&host.texture_cache.GetImage(gbuffer.depth_id), gbuffer.depth_view},
+        Input{&host.texture_cache.GetImage(gbuffer.gloss_id), gbuffer.gloss_view}, game[1]};
+    if (!in[3].IsDepth() || in[4].IsDepth()) {
+        LeftToGame(refused, "ssr_composite", "G-buffer inputs' kinds");
+        return false;
     }
     Push push{};
     std::memcpy(push.f, ssr_frame.view.data(), sizeof(ssr_frame.view));
-    push.f[35] = 1.0f / width;
-    push.f[36] = 1.0f / height;
+    push.f[35] = 1.0f / draw.rt0_width;
+    push.f[36] = 1.0f / draw.rt0_height;
     static const float mode = [] {
         const char* env = std::getenv("INFAMOUS_SSR_MIRROR");
         return env && env[0] == '2' ? 2.0f : 1.0f;
     }();
     push.f[37] = mode;
-
-    host.scheduler.EndRendering();
-    for (const Input& input : in) {
-        host.runtime.Transit(input.image, input.Layout(), vk::PipelineStageFlagBits2::eFragmentShader,
-                             vk::AccessFlagBits2::eShaderRead);
-    }
-    host.runtime.FlushBarriers();
-    const auto cmdbuf = host.scheduler.CommandBuffer();
-    using Stage = vk::PipelineStageFlagBits2;
-    using Access = vk::AccessFlagBits2;
-    const auto barrier = [&](vk::PipelineStageFlags2 from, vk::AccessFlags2 wrote,
-                             vk::PipelineStageFlags2 to, vk::AccessFlags2 access,
-                             vk::ImageLayout was, vk::ImageLayout now) {
-        const vk::ImageMemoryBarrier2 b{
-            .srcStageMask = from,
-            .srcAccessMask = wrote,
-            .dstStageMask = to,
-            .dstAccessMask = access,
-            .oldLayout = was,
-            .newLayout = now,
-            .image = ssr_frame.image,
-            .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
-                                 .levelCount = 1,
-                                 .layerCount = 1},
-        };
-        cmdbuf.pipelineBarrier2(
-            vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
-    };
-    barrier(Stage::eFragmentShader, {}, Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite,
-            vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal);
-    std::array<vk::DescriptorImageInfo, 5> infos{};
-    std::array<vk::WriteDescriptorSet, 5> writes{};
-    for (u32 i = 0; i < in.size(); ++i) {
-        infos[i] = {.sampler = *pass.samplers[i], .imageView = in[i].view, .imageLayout = in[i].Layout()};
-        writes[i] = {.dstBinding = i,
-                     .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-                     .pImageInfo = &infos[i]};
-    }
-    const vk::RenderingAttachmentInfo attachment{
-        .imageView = *ssr_frame.image_view,
-        .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .loadOp = vk::AttachmentLoadOp::eDontCare,
-        .storeOp = vk::AttachmentStoreOp::eStore,
-    };
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics,
-                        pass.Get(device, format, SSR_MIRROR_FRAG, "ssr_mirror.frag"));
-    cmdbuf.setViewport(0, vk::Viewport{.width = static_cast<float>(width),
-                                       .height = static_cast<float>(height),
-                                       .maxDepth = 1.0f});
-    cmdbuf.setScissor(0, vk::Rect2D{.extent = {width, height}});
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pass.layout, 0, writes);
-    cmdbuf.pushConstants(*pass.layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(push), &push);
-    cmdbuf.beginRendering(vk::RenderingInfo{
-        .renderArea = {.extent = {width, height}},
-        .layerCount = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments = &attachment,
-    });
-    cmdbuf.draw(3, 1, 0, 0);
-    cmdbuf.endRendering();
-    barrier(Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite, Stage::eFragmentShader,
-            Access::eShaderSampledRead, vk::ImageLayout::eColorAttachmentOptimal,
-            vk::ImageLayout::eShaderReadOnlyOptimal);
-    host.scheduler.GetDynamicState().Invalidate();
-    ssr_frame.ready = true;
-    return false;
+    push.f[38] = scale[0];
+    push.f[39] = scale[1];
+    const u32 map = PackedExportMap(draw);
+    std::memcpy(&push.f[40], &map, 4);
+    const Render::ImageViewInfo target_view{draw.regs.color_buffers[0]};
+    LogOnce(logged, "ssr_composite", draw, *dst, map,
+            fmt::format(", stencil scale {} {}, quarter {}x{}", scale[0], scale[1],
+                        in[0].image->info.size.width, in[0].image->info.size.height));
+    pass.Draw(host, in, *dst, target_view,
+              pass.Get(host.instance.GetDevice(), target_view.format, SSR_MIRROR_FRAG,
+                       "ssr_mirror.frag"),
+              &push, sizeof(push));
+    return true;
 }
 
 bool ReadyWater(Host& host, const Draw&) {

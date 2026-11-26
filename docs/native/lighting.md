@@ -264,3 +264,8 @@ Point, spot and box lights: the pool's falloff is `atten^2 * (1.6 - 0.6 * atten)
 `atten^2` (same centre and edge, a wider, softer middle), and their diffuse wraps 0.2 past the
 terminator. Shadowed spots keep the game's diffuse, since wrap would light past their shadow.
 The rain grade (tonemap.frag `Weather`) also lifts dark tones in rain and eases its S-curve.
+
+## 2026-11-26: rain grade brighter
+
+tonemap.frag `Weather()`: in rain, exposure +18%, shadows lifted harder (power 1 - 0.30 rain),
+and the S-curve almost flat (0.03 in full rain), so wet night streets no longer sink to black.

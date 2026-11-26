@@ -4169,13 +4169,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                     bound_view = sprites;
                 }
             }
-            if (i == 2 && stage.pgm_hash == 0xd08aae1 &&
-                image.backing->state.layout == vk::ImageLayout::eShaderReadOnlyOptimal) [[unlikely]] {
-                // Full-size reflections on glossy surfaces in place of the quarter-size ones.
-                if (const auto mirror = PassReplace::TakeSsrMirror()) {
-                    bound_view = mirror;
-                }
-            }
             image_infos.emplace_back(VK_NULL_HANDLE, bound_view, image.backing->state.layout);
             if (Trace::Active()) {
                 trace_resources += fmt::format(

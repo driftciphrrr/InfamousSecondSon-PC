@@ -86,3 +86,28 @@ occlusion's 2x2 per-pixel pattern, which ao_blur (taps two texels apart) never a
 ambient_occlusion.md. `ssr_mirror.frag` now passes the game's result through premultiplied
 (a fifth of the weighted sum) and caps colours at 64: a lamp or headlight made 3x as strong
 passed half float's range, and DLSS turned the infinities into black blocks on wet streets.
+
+## 2026-11-26: the composite replaced
+
+The game's composite (ps 0xd08aae1) reads the reflection at `uv + 0.1 * (smooth normal - detail
+normal)`: in rain the ripples move that by up to about 60 pixels. That was fine for the blurry
+quarter-size result, but it tore the sharp full-size one into jagged, wavy strips that changed with
+the view angle. The host pass `ssr_mirror` (`RunSsrComposite`) is now the composite itself. It
+blends over the target as the game's draw does (SrcAlpha / 1 - SrcAlpha, colour and alpha) and
+reads the game's four images plus the G-buffer depth and gloss. Away from glossy surfaces it is the
+game's result with the game's ripple offset. On glossy ones the traced colour is moved a fifth as
+far, so the rain wrinkles the reflection without tearing it. This is one pass where there were two.
+
+Tracing changes:
+- The hit test is in centimetres along the view (35 cm + 2.5% of the distance, or 3/4 of the
+  step), not 3 depth-steps. Rays now pass behind poles, leaves and people instead of smearing
+  them down the street.
+- Refining the hit uses the same test.
+- A hit on a surface facing away from the ray is dropped.
+- The march is 56 steps from 1.5 px growing 6% a step, with a per-pixel start offset, so edges
+  show as fine grain that the upscaler smooths, not as stair steps.
+- The boost is up to 3x at a grazing look along a street, and about 1.6x looking down.
+
+## 2026-11-26: red and blue were swapped
+
+The replaced composite passed (b, g, r) to Export(), which already places the channels as the target holds them, so every reflection it drew had red and blue swapped: orange lamps and the low sun reflected as blue streaks on wet streets at night. It now passes plain (r, g, b). The grazing boost is lowered from up to 3 times to up to 1.6 times the game's.

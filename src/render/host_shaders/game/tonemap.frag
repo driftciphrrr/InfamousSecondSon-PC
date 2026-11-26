@@ -105,8 +105,10 @@ vec3 Weather(vec3 g, float rain) {
     g = clamp(g, 0.0, 1.0);
     // Overcast light is soft: in rain the darker tones lift (wet streets and shade would
     // otherwise sink to black), and the S-curve eases instead of deepening.
-    g = pow(g, vec3(1.0 - 0.16 * rain));
-    return mix(g, g * g * (3.0 - 2.0 * g), 0.14 - 0.06 * rain);
+    // Rain also takes the light down a good deal: a little more exposure brings it back.
+    g = min(g * (1.0 + 0.18 * rain), 1.0);
+    g = pow(g, vec3(1.0 - 0.30 * rain));
+    return mix(g, g * g * (3.0 - 2.0 * g), 0.14 - 0.11 * rain);
 }
 
 void main() {

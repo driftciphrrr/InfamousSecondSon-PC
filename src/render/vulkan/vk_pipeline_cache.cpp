@@ -2043,6 +2043,9 @@ std::optional<std::vector<u32>> PipelineCache::GetOwnGameShader(u64 hash, Shader
         // The near and middle cascades' sun shadow mask, soft away from what casts it (PCSS).
         GameShader{0x9dc08a71, Shader::HwStage::Fragment, 0xefc2c92f0432f1f5ull,
                    std::span<const u32>{SUN_SHADOW_MASK_FRAG}},
+        // The far cascade's: the same interface and constants, a 3x3 tent of 4 compares.
+        GameShader{0x624af48a, Shader::HwStage::Fragment, 0x5bcb66e02ad3c8c0ull,
+                   std::span<const u32>{SUN_SHADOW_MASK_FRAG}},
         GameShader{0x3ab1ca58, Shader::HwStage::Vertex, 0x1ceba1f3fa112a9dull,
                    std::span<const u32>{DEBRIS_LIGHT_WALK_VERT}},
         // The sort of the particle sprites: its passes wait for each other (they raced, sprites
@@ -2088,7 +2091,7 @@ std::optional<std::vector<u32>> PipelineCache::GetOwnGameShader(u64 hash, Shader
             if (level < 0) {
                 return std::nullopt;
             }
-            if (hash == 0x9dc08a71) {
+            if (hash == 0x9dc08a71 || hash == 0x624af48a) {
                 // Enhanced only; INFAMOUS_SOFT_SHADOWS=0 keeps the game's for comparing.
                 const char* soft = std::getenv("INFAMOUS_SOFT_SHADOWS");
                 if (level != 1 || (soft && soft[0] == '0')) {

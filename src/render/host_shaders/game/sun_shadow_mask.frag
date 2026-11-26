@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // Replacement for the game's sun shadow mask pixel shader 0x9dc08a71, the full-screen pass each of
-// the near and middle cascades draws into the R8 mask (P431, P435) after its 2048x2048 map. The
+// the cascades draws into the R8 mask (P431, P435; the far one, ps 0x624af48a, P439,
+// with a 3x3 tent of 4 compares and the same interface) after its 2048x2048 map. The
 // game's filters a fixed 5x5 texel tent (16 bilinear compares). This one has shadows that are hard
 // where they touch what casts them and soft further away (percentage-closer soft shadows):
 //
 //   1. the same position, normal offset and map coordinates as the game's;
-//   2. a search of 12 taps for what is in front of the pixel toward the sun, and how far
+//   2. a search of 8 gathers (32 texels) for what is in front of the pixel toward the sun, and how far
 //      (lit and fully shadowed pixels stop here);
 //   3. a disk of 12 or 20 compares whose size is that distance times the sun's spread, in cm, so it is
 //      the same on both cascades;
@@ -117,24 +118,32 @@ void main() {
     const uvec2 q = uvec2(gl_FragCoord.xy) & 3u;
     const float turn = float(bayer[q.y * 4u + q.x]) * (6.2831853 / 16.0);
 
-    // 2. What is in front, toward the sun.
+    // 2. What is in front, toward the sun: 8 gathers of 4 compares (the middle and 7 around),
+    // and only where some are and some aren't, the depths of the same texels.
+    vec2 at[8];
+    vec4 open[8];
     float blocked = 0.0;
-    float blocker = 0.0;
-    for (uint i = 0u; i < 12u; ++i) {
-        const vec2 p = coord + Vogel(i, 12u, turn) * (kSearch * texel);
-        const float lit = textureLod(sampler2DShadow(shadow_map, s_compare), vec3(p, ref), 0.0);
-        const float raw = texelFetch(shadow_map, ivec2(clamp(p, 0.0, 1.0) * size - 0.5), 0).x;
-        blocker += raw * (1.0 - lit);
-        blocked += 1.0 - lit;
+    at[0] = coord;
+    for (uint i = 1u; i < 8u; ++i) {
+        at[i] = coord + Vogel(i - 1u, 7u, turn) * (kSearch * texel);
+    }
+    for (uint i = 0u; i < 8u; ++i) {
+        open[i] = textureGather(sampler2DShadow(shadow_map, s_compare), at[i], ref);
+        blocked += 4.0 - dot(open[i], vec4(1.0));
     }
 
     float filtered;
     if (blocked < 0.01) {
         filtered = 1.0;
-    } else if (blocked > 11.99) {
+    } else if (blocked > 31.99) {
         filtered = 0.0;
     } else {
         // 3. The penumbra from how far the occluders are.
+        float blocker = 0.0;
+        for (uint i = 0u; i < 8u; ++i) {
+            const vec4 raw = textureGather(sampler2D(shadow_map, s_linear), at[i], 0);
+            blocker += dot(raw, vec4(1.0) - open[i]);
+        }
         const float dist_cm = abs(ref - blocker / blocked) / z_per_cm;
         const float radius = clamp(dist_cm * kSpread * uv_per_cm * size, kMinRadius, kMaxRadius);
         // Narrow penumbrae (most of them, near contact) need fewer taps.

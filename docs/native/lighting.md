@@ -244,3 +244,16 @@ the same width on both cascades.
 
 Forest save, RTX 5060, 5 windows of 10 s per run, alternating: off 81.8 / 75.2 fps, on 76.1 /
 77.0. The first version (16 + 32 taps) cost ~7% there; this one is within run-to-run spread.
+
+## 2026-11-26: the far cascade soft too; the search by gathers
+
+- The far cascade's mask (ps 0x624af48a, P439) has the same interface and constants as the near
+  and middle ones' (a 3x3 tent of 4 compares in place of 16), so `sun_shadow_mask.frag` is used for
+  its translation 0x5bcb66e02ad3c8c0 too.
+- GPU profile, rooftop with powers (`INFAMOUS_GPU_PROFILE=1`, times inflated by the profiler):
+  the 12-tap search made the near/middle mask 280 us each (the game's 128-180) and the far one
+  180 us. The search is now 8 gathers of 4 compares (the middle and 7 on the Vogel disk, 32
+  texels); the depths are gathered only where some compares pass and some don't. 198 us and
+  137 us: about 0.2 ms a frame less. The forest's shadows look the same.
+- The powers' sprite pass (ps 0x24dad4be) was 0.14-0.36 ms in the same run: variable-rate
+  shading for it (planned 11-24) would save under 0.2 ms, so it is left for now.

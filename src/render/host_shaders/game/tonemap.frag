@@ -89,7 +89,7 @@ vec3 Halo(vec3 b) {
 
 /// Not the game's: the grade follows the weather. Dry: more colour in the greyer tones, sunlit
 /// highlights a little warmer and shadows a little cooler, a gentle S-curve. Rain: cooler and
-/// greyer, with deeper contrast, as a wet overcast day looks.
+/// greyer, with softer, lifted shadows, as a wet overcast day looks.
 vec3 Weather(vec3 g, float rain) {
     const float l = dot(g, Rec709);
     const float top = max(g.r, max(g.g, g.b));
@@ -103,8 +103,10 @@ vec3 Weather(vec3 g, float rain) {
     // Rain: cooler and a little greyer.
     g = mix(g, mix(vec3(l), g, 0.82) * vec3(0.955, 0.99, 1.06), 0.85 * rain);
     g = clamp(g, 0.0, 1.0);
-    // An S-curve about the middle, deeper in rain.
-    return mix(g, g * g * (3.0 - 2.0 * g), 0.14 + 0.10 * rain);
+    // Overcast light is soft: in rain the darker tones lift (wet streets and shade would
+    // otherwise sink to black), and the S-curve eases instead of deepening.
+    g = pow(g, vec3(1.0 - 0.16 * rain));
+    return mix(g, g * g * (3.0 - 2.0 * g), 0.14 - 0.06 * rain);
 }
 
 void main() {

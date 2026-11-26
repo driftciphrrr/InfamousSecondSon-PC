@@ -257,3 +257,10 @@ Forest save, RTX 5060, 5 windows of 10 s per run, alternating: off 81.8 / 75.2 f
   137 us: about 0.2 ms a frame less. The forest's shadows look the same.
 - The powers' sprite pass (ps 0x24dad4be) was 0.14-0.36 ms in the same run: variable-rate
   shading for it (planned 11-24) would save under 0.2 ms, so it is left for now.
+
+## 2026-11-26: lamps and neon (enhanced)
+
+Point, spot and box lights: the pool's falloff is `atten^2 * (1.6 - 0.6 * atten)` instead of
+`atten^2` (same centre and edge, a wider, softer middle), and their diffuse wraps 0.2 past the
+terminator. Shadowed spots keep the game's diffuse, since wrap would light past their shadow.
+The rain grade (tonemap.frag `Weather`) also lifts dark tones in rain and eases its S-curve.

@@ -76,3 +76,7 @@ composite's own reflection weight still scales it.
 
 Rainy pier: the railing and Delsin mirrored in the wet deck. ~101 fps against 104-108 without
 (one 50 s run each); the dry forest unchanged.
+
+2026-11-26, later: the game's quarter-size result leaves every other row at weight 0. Read 1:1 at
+full size those rows showed as horizontal stripes on wet roofs, so `ssr_mirror.frag` now takes a
+weighted sum over the neighbouring texels (rgb is premultiplied by w) and writes it normalised.

@@ -36,14 +36,28 @@ vec3 Unfold(vec2 e) {
     return vec3(e, z);
 }
 
+// The game's result, weighted over its neighbours: it leaves every other quarter-size row empty
+// (weight 0) and the composite, reading this target at full size, would show those rows as
+// stripes. rgb is premultiplied by w, so the sums divide out to the filled colour.
+vec4 Game(vec2 uv) {
+    const vec2 texel = 1.0 / vec2(textureSize(ssr, 0));
+    vec4 sum = textureLod(ssr, uv, 0.0) * 2.0;
+    sum += textureLod(ssr, uv + vec2(0.0, texel.y), 0.0);
+    sum += textureLod(ssr, uv - vec2(0.0, texel.y), 0.0);
+    sum += 0.5 * textureLod(ssr, uv + vec2(texel.x, 0.0), 0.0);
+    sum += 0.5 * textureLod(ssr, uv - vec2(texel.x, 0.0), 0.0);
+    return sum;
+}
+
 float DepthAt(vec2 uv) {
     return textureLod(depth, uv, 0.0).x;
 }
 
 void main() {
     const vec2 uv = gl_FragCoord.xy * vec2(p.f[35], p.f[36]);
-    const vec4 base = textureLod(ssr, uv, 0.0);
-    o = base;
+    const vec4 base = Game(uv);
+    // Normalised: the composite divides rgb by w.
+    o = base.w > 1e-4 ? vec4(base.rgb / base.w, 1.0) : vec4(0.0);
     const float mirror = smoothstep(0.55, 0.85, textureLod(gloss, uv, 0.0).w);
     const bool debug = p.f[37] > 1.5;
     if (debug) {

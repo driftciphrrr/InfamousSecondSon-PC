@@ -199,7 +199,21 @@ vec4 Brdf(Surface s, vec3 l_dir, float a) {
     return vec4(vis * fresnel * a2, 1.0 - fresnel, nl, clamp(max(0.0, nl_raw), 0.0, 1.0));
 }
 
+// Enhanced: how the city's lamps, signs and neon light what is near them. A light's linear fade,
+// squared, ends its pool hard; this one keeps the centre and the edge where they were but holds
+// more of the middle, so pools read wider and softer. And diffuse wraps a little past the
+// terminator, as light off a lamp's housing and the air around it does: a softer edge on round
+// things (people, cars, poles) without lighting what faces away.
+float Pool(float atten) {
+    return ENHANCED != 0u ? atten * atten * (1.6 - 0.6 * atten) : atten * atten;
+}
+
+float Wrapped(float nl_raw, float nl) {
+    return ENHANCED != 0u ? clamp((0.2 - nl_raw) * (1.0 / 1.2), 0.0, 1.0) : nl;
+}
+
 // The record's size softens the roughness for lights that are not points.
+
 float SizedRoughness(Surface s, float size, float dist2) {
     if (size > 0.0) {
         const float t = size * (1.0 / max(1.0, -0.5 * size + sqrt(dist2)));
@@ -477,7 +491,7 @@ void main() {
             ray.dir = (0.01 < dist) ? d * inversesqrt(ray.dist2) : -s.n;
             ray.atten = clamp(L(rec + 3u) * dist + 1.0, 0.0, 1.0);
         }
-        const float energy = MaskedOut(LU(rec + 18u), s.flag0) ? 0.0 : ray.atten * ray.atten;
+        const float energy = MaskedOut(LU(rec + 18u), s.flag0) ? 0.0 : Pool(ray.atten);
         if (!(1e-6 < energy)) {
             continue;
         }
@@ -485,7 +499,8 @@ void main() {
         const vec4 b = Brdf(s, ray.dir, a);
         const float direct = s.light_amount * energy * b.z;
         const float spec = L(rec + 8u) * b.x * direct;
-        const float diffuse = b.y * direct * L(rec + 9u);
+        const float diffuse = b.y * s.light_amount * energy *
+                              Wrapped(dot(s.n, ray.dir), b.z) * L(rec + 9u);
         lit += vec3(L(rec + 4u), L(rec + 5u), L(rec + 6u)) * (s.albedo * diffuse + spec);
     }
 
@@ -500,7 +515,7 @@ void main() {
                                      L(rec + 15u) + L(rec + 16u), 0.0, 1.0);
         const float atten = float(L(rec + 17u) <= dist) *
                             clamp(L(rec + 3u) * dist + L(rec + 7u), 0.0, 1.0) * cone;
-        const float energy = MaskedOut(LU(rec + 18u), s.flag0) ? 0.0 : atten * atten;
+        const float energy = MaskedOut(LU(rec + 18u), s.flag0) ? 0.0 : Pool(atten);
         if (!(1e-6 < energy)) {
             continue;
         }

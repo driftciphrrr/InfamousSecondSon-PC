@@ -251,7 +251,7 @@ vec3 Ray(vec2 uv) {
            vec3(p.f[29], p.f[30], p.f[31]);
 }
 
-/// Not the game's: ground-truth-style horizon occlusion (cosine weighted) over two metres, in 3 slices of 5 steps each way, turned over a 2x2 pattern the game's blur averages.
+/// Not the game's: ground-truth-style horizon occlusion (cosine weighted) over two metres, in 4 slices of 5 steps each way, the same at every pixel.
 /// Then light bounced between bright surfaces gives some back (multi-bounce, a mid albedo).
 float Horizons(vec2 uv, float d, vec3 n) {
     const float kPi = 3.14159265;
@@ -259,7 +259,7 @@ float Horizons(vec2 uv, float d, vec3 n) {
     const vec3 up = vec3(p.f[26], p.f[27], p.f[28]);
     const vec3 at = Ray(uv) * d;
     const vec3 v = normalize(-at);
-    const float radius = 220.0;
+    const float radius = 150.0;
     // The radius on screen, in uv per unit of the slice's direction.
     const vec2 reach = 0.5 * radius / (vec2(length(right), length(up)) * d);
     const float largest = max(reach.x, reach.y);
@@ -267,12 +267,13 @@ float Horizons(vec2 uv, float d, vec3 n) {
         return 1.0;
     }
     const vec2 limit = reach * min(1.0, 0.15 / largest);
-    const uvec2 q = uvec2(gl_FragCoord.xy) & 1u;
-    const float k = float(q.x * 2u + q.y);
-    const float jitter = fract(0.125 + 0.618034 * k);
+    // The same directions and steps at every pixel: the blur after (ao_blur) takes taps two
+    // texels apart, so a pattern that changes with the pixel's parity is never averaged out and
+    // shows as fine stripes. Four slices instead.
+    const float jitter = 0.5;
     float visible = 0.0;
-    for (uint s = 0u; s < 3u; ++s) {
-        const float phi = (float(s) + k * 0.25) * (kPi / 3.0);
+    for (uint s = 0u; s < 4u; ++s) {
+        const float phi = (float(s) + 0.5) * (kPi / 4.0);
         const vec2 c = vec2(cos(phi), sin(phi));
         const vec3 dir = normalize(normalize(right) * c.x + normalize(up) * c.y);
         const vec2 step_uv = vec2(c.x, -c.y) * limit;
@@ -315,7 +316,7 @@ float Horizons(vec2 uv, float d, vec3 n) {
         visible += pn_len * 0.25 * ((-cos(2.0 * a0 - gamma) + cos_n + 2.0 * a0 * sin_g) +
                                     (-cos(2.0 * a1 - gamma) + cos_n + 2.0 * a1 * sin_g));
     }
-    const float x = clamp(visible / 3.0, 0.0, 1.0);
+    const float x = clamp(visible / 4.0, 0.0, 1.0);
     const float albedo = 0.3;
     const float a = 2.0404 * albedo - 0.3324;
     const float b = -4.7951 * albedo + 0.6417;
@@ -437,7 +438,9 @@ void main() {
     if (p.f[29] != 0.0 || p.f[30] != 0.0 || p.f[31] != 0.0) {
         const vec3 n = vec3(n_x, n_y, n_z);
         const float h = Horizons(uv, d0, n);
-        result *= h * h;
+        // Over the game's own occlusion, which already darkens creases: a gentler curve, so
+        // faces and folds in little but ambient light (night, overcast) don't sink to black.
+        result *= h * sqrt(h);
     }
     frag_color = vec4(Keep(result));
 }

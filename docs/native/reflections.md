@@ -80,3 +80,9 @@ Rainy pier: the railing and Delsin mirrored in the wet deck. ~101 fps against 10
 2026-11-26, later: the game's quarter-size result leaves every other row at weight 0. Read 1:1 at
 full size those rows showed as horizontal stripes on wet roofs, so `ssr_mirror.frag` now takes a
 weighted sum over the neighbouring texels (rgb is premultiplied by w) and writes it normalised.
+
+Correction (same day): the stripes were not the reflections. They came from the enhanced ambient
+occlusion's 2x2 per-pixel pattern, which ao_blur (taps two texels apart) never averages; see
+ambient_occlusion.md. `ssr_mirror.frag` now passes the game's result through premultiplied
+(a fifth of the weighted sum) and caps colours at 64: a lamp or headlight made 3x as strong
+passed half float's range, and DLSS turned the infinities into black blocks on wet streets.

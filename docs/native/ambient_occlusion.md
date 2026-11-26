@@ -70,3 +70,11 @@ deepen.
 
 RTX 5060, 50 s each: rainy pier on 112.5 / off 111.1 fps, forest on 67.6 / off 69.0. Within
 run-to-run spread.
+
+## 2026-11-26: no stripes, gentler (enhanced)
+
+The horizon pass turned its directions and steps by a 2x2 pixel pattern. ao_blur's taps are two
+texels apart, so the pattern survived as fine horizontal stripes over wet roads (strength 3.0
+grey levels at period 6 px with DLSS quality, 0.08 after). Now 4 fixed slices at every pixel.
+Radius 2.2 m to 1.5 m, and `h^1.5` over the game's occlusion instead of `h^2`, so faces in
+mostly ambient light (night, overcast) don't go black.

@@ -56,8 +56,9 @@ float DepthAt(vec2 uv) {
 void main() {
     const vec2 uv = gl_FragCoord.xy * vec2(p.f[35], p.f[36]);
     const vec4 base = Game(uv);
-    // Normalised: the composite divides rgb by w.
-    o = base.w > 1e-4 ? vec4(base.rgb / base.w, 1.0) : vec4(0.0);
+    // Still premultiplied (the composite divides rgb by w), so the ratio is the game's own and
+    // a nearly empty texel can't blow up.
+    o = base * 0.2;
     const float mirror = smoothstep(0.55, 0.85, textureLod(gloss, uv, 0.0).w);
     const bool debug = p.f[37] > 1.5;
     if (debug) {
@@ -137,7 +138,10 @@ void main() {
     const float sure = smoothstep(0.0, 0.06, edge.x) * smoothstep(0.0, 0.06, edge.y) *
                        (1.0 - smoothstep(48.0, 72.0, steps)) * smoothstep(0.25, 0.45, facing);
     // Point sampled: at an outline the sky behind would bleed in.
-    const vec3 colour = textureLod(lit, hi.xy, 0.0).rgb;
+    // Capped: a lamp or headlight in the lit frame, made 3x as strong, would pass half float's
+    // range, and the infinity turns to black blocks in the upscaler.
+    vec3 colour = textureLod(lit, hi.xy, 0.0).rgb;
+    colour = any(isnan(colour)) ? vec3(0.0) : clamp(colour, 0.0, 64.0);
     if (debug) {
         o.b = 20.0 * sure;
         return;
@@ -146,6 +150,6 @@ void main() {
     // glossiest surfaces get up to 3 times it, and the gaps the quarter-size result leaves
     // (rows where its weight is 0) are filled.
     const float k = mirror * sure;
-    const vec3 game = base.w > 1e-4 ? base.rgb / base.w : colour;
+    const vec3 game = base.w > 0.01 ? clamp(base.rgb / base.w, 0.0, 64.0) : colour;
     o = vec4(mix(game, colour, k) * (1.0 + 2.0 * k), 1.0);
 }

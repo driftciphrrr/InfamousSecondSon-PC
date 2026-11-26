@@ -107,6 +107,9 @@ constexpr std::array Known{
     Replacement{.name = "scene_copy", .ps_hash = 0xa310f0fe, .run = RunSceneCopy},
     // Our waves for the water's shader, made ready before its draws bind their textures.
     Replacement{.name = "water", .ps_hash = 0x29c851e0, .run = ReadyWater},
+    // Full-size reflections on glossy surfaces, bound in place of the quarter-size result for the
+    // game's composite (P451's first draw). docs/native/reflections.md.
+    Replacement{.name = "ssr_mirror", .ps_hash = 0xd08aae1, .run = ReadySsrMirror},
     // Our array of the particles' sprites, with a table of what each shows.
     Replacement{.name = "sprites", .ps_hash = 0x24dad4be, .run = ReadySprites},
     // The far sun shadow map and its matrix, for the volumetric fog (scene_fog).

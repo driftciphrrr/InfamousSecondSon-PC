@@ -574,7 +574,7 @@ void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
         }
         auto& passes = values["host_passes"];
         for (const std::string pass : {"tonemap", "bloom_bright", "bloom_combine", "sun_shafts", "rain", "water", "sprites",
-                                       "volumetric", "scene_fog", "tiled_lighting"}) {
+                                       "volumetric", "scene_fog", "tiled_lighting", "ssr_mirror"}) {
             if (level == "enhanced" && passes != "all" &&
                 ("," + passes + ",").find("," + pass + ",") == std::string::npos) {
                 passes = passes.empty() ? pass : passes + "," + pass;

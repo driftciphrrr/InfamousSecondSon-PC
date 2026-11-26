@@ -55,3 +55,24 @@ with the reprojection from constants 0-11. Misses give history / 3.
 Each shader was compared with the decompiled game shader in double precision on random inputs
 (P446 with its loop and branches: 400 scenes, 173 hits up to 65 steps): identical, apart from
 float vs double literals in the models. A one-constant mutation in the P446 model is caught.
+
+## 2026-11-26: full-size reflections on glossy surfaces (enhanced)
+
+The composite (ps `0xd08aae1`, P451's first draw) adds `ssr.rgb * (frame.w / ssr.w)` from its
+image 2 (the quarter-size result, bilinear, at a uv bent by the two normals' difference) to its
+image 3 (the lit frame, 0x2fdde0000 from P443), where stencil bit 5 allows. Its weight on wet
+asphalt is small, and the quarter-size result leaves rows with weight 0.
+
+`ReadySsrMirror` (host pass `ssr_mirror`, on with enhanced; `INFAMOUS_SSR_MIRROR=0` off, `=2`
+shows red: glossy, green: the game reflects, blue: our ray hit) runs before the composite binds
+and draws `ssr_mirror.frag` at the lit frame's size from the composite's own views of images 2
+and 3 (so the channels are as it reads them), the lighting dispatch's depth (image 0) and
+gloss (G-buffer 2, image 4, w), and `ssr_trace`'s screen/view matrices. Its image is bound in
+place of image 2 for that draw (vk_rasterizer.cpp, BindTextures). Elsewhere it is the quarter-size
+result. Where gloss passes 0.55-0.85: a ray traced at full size (72 steps from 2 pixels, growing
+4.5% a step, 6 halvings), the lit frame point-sampled at the hit, faded at the screen's edge and
+the march's end. It replaces the game's colour and is up to 3x as strong, with weight 1, so the
+composite's own reflection weight still scales it.
+
+Rainy pier: the railing and Delsin mirrored in the wet deck. ~101 fps against 104-108 without
+(one 50 s run each); the dry forest unchanged.

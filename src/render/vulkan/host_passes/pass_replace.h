@@ -133,6 +133,10 @@ const Replacement* Find(const Draw& draw);
 
 /// The replacements (game_passes.cpp).
 bool ReadyWater(Host& host, const Draw& draw);
+/// Full-size reflections for the game's composite (ps 0xd08aae1), made before it binds.
+bool ReadySsrMirror(Host& host, const Draw& draw);
+/// That image, once, for the composite's image 2 (null: the game's own).
+vk::ImageView TakeSsrMirror();
 bool ReadySprites(Host& host, const Draw& draw);
 /// Notes the frame's G-buffer as the lighting dispatch (cs 0xce1675e0) reads it, for the powers'
 /// lights.

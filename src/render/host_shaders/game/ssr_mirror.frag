@@ -21,8 +21,9 @@ layout(push_constant) uniform Params {
     // camera; [35..36] 1 / the target's size; [37] 1, or 2 to show red: traced here, green: the
     // game reflects there, blue: our ray hit; [38..39] uv to the stencil's texels; [40] the
     // export map; [41] steps of the full-size march (0: none), [42] how much each step grows;
-    // [43..44] linear depth = 1 / ([44] * depth + [43]) (ssr_trace's constants 13, 14).
-    float f[45];
+    // [43..44] linear depth = 1 / ([44] * depth + [43]) (ssr_trace's constants 13, 14);
+    // [45] the frame index (0-63), for the march's offset.
+    float f[46];
 } p;
 
 layout(location = 0) out vec4 frag_color;
@@ -97,14 +98,20 @@ vec4 Trace(vec2 uv, float d, vec3 n, out float facing) {
         return vec4(0.0);
     }
     const vec3 dir = vec3(t / tlen, (sq.z - d) / tlen);
-    // 1.5 pixels a step at first, each growing; the start moved by up to a step per pixel
-    // (interleaved gradient noise), so where a thin thing is caught or missed shows as fine
-    // grain the upscaler smooths, not as stair steps.
+    // 1.5 pixels a step at first, each growing. Every sample is moved by a fraction j of its own
+    // step (interleaved gradient noise, changing every frame): sample k is at
+    // s0 * (g^(k+j) - 1) / (g - 1). Moving only the start (by up to 1.5 px) left the far steps,
+    // 20-40 px long, in lockstep between neighbours, and thin things (bollards, poles, people)
+    // were caught or missed in whole rows: the bars on wet streets. Now that is grain, which
+    // the upscaler averages over frames.
     const int steps = int(p.f[41]);
     const float grow = p.f[42];
-    float step_by = 1.5 * p.f[36];
-    const float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    vec3 at = vec3(uv, d) + dir * step_by * jitter;
+    const vec2 noise_at = gl_FragCoord.xy + 5.588238 * p.f[45];
+    const float jitter = fract(52.9829189 * fract(dot(noise_at, vec2(0.06711056, 0.00583715))));
+    const float s0 = 1.5 * p.f[36];
+    float step_by = s0 * pow(grow, jitter);
+    const float lead = grow > 1.0001 ? s0 * (pow(grow, jitter) - 1.0) / (grow - 1.0) : s0 * jitter;
+    vec3 at = vec3(uv, d) + dir * lead;
     vec3 last = at;
     float last_lin = Linear(d);
     float thick = 0.0;

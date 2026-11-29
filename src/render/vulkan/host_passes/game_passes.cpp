@@ -1815,7 +1815,10 @@ bool RunSsrTrace(Host& host, const Draw& draw) {
     push.f[55] = level.step;
     push.f[56] = level.steps;
     push.f[57] = level.refine;
-    push.f[58] = 0.0f;
+    // A frame index for the march's start offset, which changes every frame so the history
+    // (a third of each frame) averages the grain of rays catching or missing thin things.
+    static u32 trace_frame = 0;
+    push.f[58] = float(trace_frame++ & 63u);
     const Render::ImageViewInfo view{draw.regs.color_buffers[0]};
     LogOnce(logged, "ssr_trace", draw, *dst, map,
             fmt::format(", normals {}x{} (scale {} {}), fade {}, depth bias {} scale {}",
@@ -2842,7 +2845,7 @@ bool RunSsrComposite(Host& host, const Draw& draw) {
         return false;
     }
     struct Push {
-        float f[45];
+        float f[46];
     };
     static FullscreenPass& pass = *[&] {
         auto* p = new FullscreenPass;
@@ -2916,6 +2919,10 @@ bool RunSsrComposite(Host& host, const Draw& draw) {
     push.f[42] = march.grow;
     push.f[43] = ssr_frame.depth_bias;
     push.f[44] = ssr_frame.depth_scale;
+    // The frame index for the march's per-pixel offset: different every frame, so the upscaler
+    // averages the grain instead of showing bands.
+    static u32 composite_frame = 0;
+    push.f[45] = float(composite_frame++ & 63u);
     const Render::ImageViewInfo target_view{draw.regs.color_buffers[0]};
     LogOnce(logged, "ssr_composite", draw, *dst, map,
             fmt::format(", stencil scale {} {}, quarter {}x{}", scale[0], scale[1],

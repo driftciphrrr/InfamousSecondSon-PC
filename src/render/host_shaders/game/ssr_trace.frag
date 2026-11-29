@@ -23,7 +23,8 @@ layout(push_constant) uniform Params {
     // [18..33] screen to view (buffer 1, dwords 16-31); [34..49] view to screen (buffer 2,
     // dwords 0-15); [50..52] the camera (buffer 2, dwords 32-34); [53..54] 1 / the target's
     // size; [55] the march's step (of the screen), [56] most steps, [57] refinement halvings of
-    // a hit (settings.ini ssr_quality; medium is the game's 2.5 / 540, 100, 0).
+    // a hit (settings.ini ssr_quality; medium is the game's 2.5 / 540, 100, 0); [58] the frame
+    // index (0-63), for the march's start offset.
     float f[59];
 } p;
 
@@ -135,9 +136,17 @@ void main() {
             // epic, three of their own steps let rays pass behind thin edges in every other row,
             // and the composite showed those holes as strips.
             precise float thickness = 3.0 * -abs(max(Step, 2.5 / 540.0) * slope);
-            precise float x = dir_x * Step + u;
-            precise float y = dir_y * Step + v;
-            precise float z = Step * slope + d;
+            // The start moved by a fraction of a step per pixel, changing every frame
+            // (interleaved gradient noise; the game's is a whole step for all). With one phase for
+            // every pixel, thin things were caught or missed in whole rows, which the blurs made
+            // into bars; now it is grain that the history (a third a frame) averages out.
+            const vec2 noise_at = gl_FragCoord.xy + 5.588238 * p.f[58];
+            const float jitter =
+                fract(52.9829189 * fract(dot(noise_at, vec2(0.06711056, 0.00583715))));
+            const float lead = 0.5 + jitter;
+            precise float x = dir_x * (Step * lead) + u;
+            precise float y = dir_y * (Step * lead) + v;
+            precise float z = (Step * lead) * slope + d;
             bool hit = false;
             float hx = 0.0;
             float hy = 0.0;

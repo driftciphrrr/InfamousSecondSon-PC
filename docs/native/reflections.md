@@ -155,3 +155,17 @@ ssr_trace's normal is read from mip 0 when the view has no mip 1 (the game asks 
 
 The full-size march's curvature gate is now fwidth(smooth normal) 0.02-0.08 (was 0.04-0.16):
 clothes and bodies get no mirror rays.
+
+## 2026-11-29, evening: bars still there in night rain (user's screenshots)
+
+Reflections of bollards, people and the car showed as horizontal bars with gaps on wet streets.
+The full-size march (epic: 40 steps from 1.5 px, growing 8.5% a step to about 40 px) moved only its
+start per pixel, by up to 1.5 px, so the far steps were in lockstep between neighbouring pixels and
+a thin thing was caught or missed in whole rows. Each sample is now moved by a fraction j of its own
+step (sample k at s0 (g^(k+j) - 1) / (g - 1)), with j from interleaved gradient noise that changes
+every frame (frame index 0-63 in push constant 45): the misses are grain the upscaler averages.
+
+ssr_trace (the quarter-size trace, every level) started every pixel exactly one step out, the same
+lockstep at quarter size; it now starts 0.5-1.5 steps out by the same noise (frame index in its
+push constant 58), which the history (a third a frame) averages. Not checked in night rain: the
+test save loads at sunset; the wet pavement there shows no bars and nothing new.

@@ -1555,6 +1555,8 @@ namespace {
 struct SsrFrame {
     bool view_noted = false;
     std::array<float, 35> view{}; ///< Screen to view, view to screen, the camera.
+    float depth_bias = 0.0f;      ///< Linear depth = 1 / (depth_scale * depth + depth_bias).
+    float depth_scale = 0.0f;
 } ssr_frame;
 } // Anonymous namespace
 
@@ -1784,6 +1786,8 @@ bool RunSsrTrace(Host& host, const Draw& draw) {
     std::memcpy(&push.f[34], to_screen.data(), sizeof(to_screen));
     std::memcpy(&push.f[50], camera.data(), sizeof(camera));
     std::memcpy(&ssr_frame.view[0], &push.f[18], 35 * 4);
+    ssr_frame.depth_bias = c[13];
+    ssr_frame.depth_scale = c[14];
     ssr_frame.view_noted = true;
     push.f[53] = 1.0f / draw.rt0_width;
     push.f[54] = 1.0f / draw.rt0_height;
@@ -1804,8 +1808,8 @@ bool RunSsrTrace(Host& host, const Draw& draw) {
         {2.5f / 540.0f, 0.0f, 0.0f},   // off: nothing traced, the history fades out
         {4.0f / 540.0f, 40.0f, 0.0f},  // low: coarse and short (0.30 of the screen)
         {2.5f / 540.0f, 100.0f, 0.0f}, // medium: the game's (0.46)
-        {1.5f / 540.0f, 220.0f, 4.0f}, // high: finer, further (0.61), hits refined
-        {1.0f / 540.0f, 450.0f, 6.0f}, // epic: finest, furthest (0.83)
+        {2.0f / 540.0f, 165.0f, 4.0f}, // high: finer, further (0.61), hits refined
+        {1.5f / 540.0f, 300.0f, 6.0f}, // epic: finest, furthest (0.83), refined to 1/64 step
     }};
     const Level& level = Levels[std::clamp(quality, 0, 4)];
     push.f[55] = level.step;
@@ -2838,7 +2842,7 @@ bool RunSsrComposite(Host& host, const Draw& draw) {
         return false;
     }
     struct Push {
-        float f[41];
+        float f[45];
     };
     static FullscreenPass& pass = *[&] {
         auto* p = new FullscreenPass;
@@ -2899,6 +2903,19 @@ bool RunSsrComposite(Host& host, const Draw& draw) {
     push.f[39] = scale[1];
     const u32 map = PackedExportMap(draw);
     std::memcpy(&push.f[40], &map, 4);
+    // The full-size march by ssr_quality: none at off and low (the game's result alone, for 4 GB
+    // cards), then 24, 32 and 40 steps, growing so that each reaches about as far.
+    struct March {
+        float steps;
+        float grow;
+    };
+    static constexpr std::array<March, 5> Marches{
+        {{0.0f, 1.0f}, {0.0f, 1.0f}, {24.0f, 1.13f}, {32.0f, 1.10f}, {40.0f, 1.085f}}};
+    const March& march = Marches[std::clamp(g_ssr_quality.load(std::memory_order_relaxed), 0, 4)];
+    push.f[41] = march.steps;
+    push.f[42] = march.grow;
+    push.f[43] = ssr_frame.depth_bias;
+    push.f[44] = ssr_frame.depth_scale;
     const Render::ImageViewInfo target_view{draw.regs.color_buffers[0]};
     LogOnce(logged, "ssr_composite", draw, *dst, map,
             fmt::format(", stencil scale {} {}, quarter {}x{}", scale[0], scale[1],

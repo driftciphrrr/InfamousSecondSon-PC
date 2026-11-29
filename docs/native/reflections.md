@@ -111,3 +111,32 @@ Tracing changes:
 ## 2026-11-26: red and blue were swapped
 
 The replaced composite passed (b, g, r) to Export(), which already places the channels as the target holds them, so every reflection it drew had red and blue swapped: orange lamps and the low sun reflected as blue streaks on wet streets at night. It now passes plain (r, g, b). The grazing boost is lowered from up to 3 times to up to 1.6 times the game's.
+
+## 2026-11-29: strips fixed, cheaper, and quality levels for 4 GB cards
+
+Strips everywhere (reported with ssr_quality = epic; not reproduced on the rainy bridge, so the two causes below are suspected, not confirmed):
+- ssr_trace's hit test was three of its own steps deep. High and epic stepped 1.7 and 2.5 times finer
+  than the game, so the test was that much thinner and rays passed behind edges in whole rows; the
+  composite showed those empty rows as strips. The test is now three of the game's steps (2.5/540)
+  deep at every level. High is 165 steps of 2/540, epic 300 of 1.5/540 (was 220 and 450): the same
+  reach, a third fewer taps.
+- The composite read the game's result with one bilinear tap; its rows of weight 0 showed. It now
+  reads a tent of four taps half a quarter texel apart, and the rain moves the read a third as far
+  as the game's offset (the traced colour a tenth), which no longer tears it into strips.
+
+The full-size march:
+- Only where the frame reflects at all (lit frame w over 0), the surface is glossy, and flat within
+  its 2x2 quad (fwidth of the smooth normal under 0.04-0.16). Rocks, people and debris no longer get
+  one noisy mirror ray each, and nothing is drawn over pixels the game gives no reflection.
+- The hit test compares linear depth (1 / (scale * d + bias), ssr_trace's constants 13 and 14)
+  instead of two screen-to-view transforms and distances a step.
+- Steps by ssr_quality: off and low none (the game's result only), medium 24, high 32, epic 40,
+  each growing so they reach about as far as the 56 before; 5 halvings (was 6).
+- INFAMOUS_SSR_MIRROR=2 shows 0.4 per channel (it is drawn before tone mapping and bloom; 20 was
+  white everywhere).
+
+Measured on the rainy bridge (RTX 5060, DLSS quality, epic): old and new both 60-67 fps, GPU 13.6-16 ms a frame, the GPU command thread 71-87% busy; no measurable difference. VRAM peak 3.3 GB at epic textures.
+
+Low end: the lowest and low presets set ssr_quality = low (the coarse trace, 0.30 of the screen against PS4's 0.46). On cards with under 5 GB of video
+memory the launcher's defaults are effects_quality = original and ssr_quality = low (a GTX 1650
+starts at the low preset). Only a missing key takes the default: installs whose settings.ini already has effects_quality = enhanced keep it.

@@ -1013,6 +1013,20 @@ bool RunLauncher(const std::filesystem::path& game_folder) {
     const std::filesystem::path dlss_dir = DlssDir();
     const bool dlss_files = HasFile(dlss_dir, "sl.interposer.dll");
     const GpuSummary gpu = MainGpu();
+    // 4 GB cards (GTX 1650, RX 6500 XT ...): the game's own effects and the coarse reflections
+    // unless chosen otherwise. Enhanced effects and the full-size reflection march each cost
+    // more than such a card has spare at 1080p.
+    if (gpu.memory_mb > 0 && gpu.memory_mb < 5000) {
+        for (auto& p : pages) {
+            for (auto& o : p.options) {
+                if (std::string_view{o.key} == "effects_quality") {
+                    o.fallback = "original";
+                } else if (std::string_view{o.key} == "ssr_quality") {
+                    o.fallback = "low";
+                }
+            }
+        }
+    }
     const bool rtx = gpu.name.find("RTX") != std::string::npos;
     const bool dlss_usable = dlss_files && rtx;
     const int fg_max = dlss_usable && HasFile(dlss_dir, "sl.dlss_g.dll") &&

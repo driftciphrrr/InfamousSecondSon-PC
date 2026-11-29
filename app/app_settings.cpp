@@ -68,8 +68,9 @@ GpuInfo LargestGpu() {
 
 namespace AutoQuality = Common::AutoQuality;
 
-constexpr QualityPreset LowestPreset{"lowest", "50", "low", "reduced", true, "low", "low"};
-constexpr QualityPreset LowPreset{"low", "67", "medium", "reduced", true, "medium", "medium"};
+constexpr QualityPreset LowestPreset{"lowest", "50", "low", "reduced", true, "low", "low", "low"};
+/// Lowest and low: the coarse reflection trace and no full-size march (ssr_quality low).
+constexpr QualityPreset LowPreset{"low", "67", "medium", "reduced", true, "medium", "medium", "low"};
 constexpr QualityPreset MediumPreset{"medium", "85", "medium", "reduced", true};
 constexpr QualityPreset HighPreset{"high", "100", "high", "reduced", false};
 /// Exactly as on PS4: the game's shadow map, textures, distances and reflections at full size.

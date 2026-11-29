@@ -127,7 +127,10 @@ void main() {
             precise float step_x = Step * dir_x;
             precise float step_y = Step * dir_y;
             precise float step_z = Step * slope;
-            precise float thickness = 3.0 * -abs(step_z);
+            // Three of the game's steps deep at every quality: with the finer steps of high and
+            // epic, three of their own steps let rays pass behind thin edges in every other row,
+            // and the composite showed those holes as strips.
+            precise float thickness = 3.0 * -abs(max(Step, 2.5 / 540.0) * slope);
             precise float x = dir_x * Step + u;
             precise float y = dir_y * Step + v;
             precise float z = Step * slope + d;

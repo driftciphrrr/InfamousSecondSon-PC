@@ -160,11 +160,27 @@ vec4 Trace(vec2 uv, float d, vec3 n, out float facing) {
 /// texel apart: its rows of weight 0 (it traces every other one) average out instead of
 /// showing as strips. rgb is premultiplied by w: the sum normalised by the total weight.
 vec4 GameReflection(vec2 uv) {
-    const vec2 h = 0.5 / vec2(textureSize(ssr, 0));
-    vec4 s = textureLod(ssr, uv + vec2(-h.x, -h.y), 0.0) + textureLod(ssr, uv + vec2(h.x, -h.y), 0.0) +
-             textureLod(ssr, uv + vec2(-h.x, h.y), 0.0) + textureLod(ssr, uv + vec2(h.x, h.y), 0.0);
+    // Its rows come out filled and empty by turns (one quarter texel tall, smeared sideways by
+    // the game's blur), which showed as bars and boxes on wet streets. Five rows tall in a tent
+    // (1 2 3 2 1), two columns half a texel either side: every pixel sees filled rows.
+    const vec2 t = 1.0 / vec2(textureSize(ssr, 0));
+    vec4 s = vec4(0.0);
+    float filled = 0.0;
+    for (int y = -2; y <= 2; ++y) {
+        const float k = float(3 - abs(y));
+        const vec2 at = uv + vec2(0.0, float(y) * t.y);
+        const vec4 a = textureLod(ssr, at - vec2(0.5 * t.x, 0.0), 0.0);
+        const vec4 b = textureLod(ssr, at + vec2(0.5 * t.x, 0.0), 0.0);
+        s += k * (a + b);
+        filled += k * (step(1e-4, a.w) + step(1e-4, b.w));
+    }
     s = (any(isnan(s)) || any(isinf(s))) ? vec4(0.0) : s;
-    return vec4(s.w > 1e-4 ? clamp(s.rgb / s.w, 0.0, 64.0) : vec3(0.0), clamp(0.25 * s.w, 0.0, 1.0));
+    // rgb is premultiplied by w: normalised by the total weight. The weight is the mean over the
+    // filled taps, so empty rows between filled ones no longer halve it or cut it to 0; where
+    // under a third of the kernel is filled it fades out (an edge of the reflection).
+    const float w = filled > 0.0 ? s.w / filled : 0.0;
+    return vec4(s.w > 1e-4 ? clamp(s.rgb / s.w, 0.0, 64.0) : vec3(0.0),
+                clamp(w * smoothstep(0.0, 6.0, filled), 0.0, 1.0));
 }
 
 void main() {
@@ -188,7 +204,7 @@ void main() {
     // Traced only where it shows: the frame reflects here (w), the surface is glossy and flat.
     const float shows = smoothstep(0.0, 0.02, frame.w);
     const float mirror = smoothstep(0.55, 0.85, textureLod(gloss, uv, 0.0).w) *
-                         (1.0 - smoothstep(0.04, 0.16, bend)) * shows;
+                         (1.0 - smoothstep(0.02, 0.08, bend)) * shows;
     const bool debug = p.f[37] > 1.5;
     vec3 shown = vec3(mirror, game.w > 1e-3 ? 1.0 : 0.0, 0.0);
     const float d = DepthAt(uv);

@@ -1,4 +1,4 @@
-﻿// SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
+// SPDX-FileCopyrightText: Copyright 2026 inFAMOUS Second Son PC port
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // The launcher: one borderless window before the game starts, over the game's own key art
@@ -751,10 +751,10 @@ std::vector<Page> MakePages(int refresh) {
          {
              {"Advanced", "draw_thread", "Draw thread",
               "Records draws on a thread of its own. Faster in busy scenes.", Kind::Bool, {}, {},
-              "false"},
+              "true"},
              {"Advanced", "front_lookup", "Pipeline lookup ahead",
               "With the draw thread: finds each draw's pipeline ahead of it.", Kind::Bool, {}, {},
-              "false"},
+              "true"},
              {"Advanced", "draw_workers", "Draw workers",
               "With the draw thread and lookup ahead: more threads share runs of similar draws "
               "(Auto: 1 on 4-core processors, 3 to 7 on more).",

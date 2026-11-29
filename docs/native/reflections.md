@@ -140,3 +140,18 @@ Measured on the rainy bridge (RTX 5060, DLSS quality, epic): old and new both 60
 Low end: the lowest and low presets set ssr_quality = low (the coarse trace, 0.30 of the screen against PS4's 0.46). On cards with under 5 GB of video
 memory the launcher's defaults are effects_quality = original and ssr_quality = low (a GTX 1650
 starts at the low preset). Only a missing key takes the default: installs whose settings.ini already has effects_quality = enhanced keep it.
+
+## 2026-11-29, later: bars and boxes on wet streets (user's night rain screenshots)
+
+A frame trace showed the cause in the quarter-size chain: the result has filled and empty rows by
+turns, one quarter texel tall, which the game's horizontal blur smears into bars and its vertical
+one does not fill (seen in the dumped 480x270 targets, P448-P450). Read at full size those were
+the "boxes of rectangles". The composite now reads the game's result five quarter rows tall in a
+1-2-3-2-1 tent, two columns half a texel apart, normalised by the taps that hold a reflection, and
+fades it out only where under a third of the kernel is filled. Why the rows alternate is not found.
+
+ssr_trace's normal is read from mip 0 when the view has no mip 1 (the game asks for mip 1 at mip
+0's coordinates; the PS4 clamps to the last mip). The streaks stayed after this alone.
+
+The full-size march's curvature gate is now fwidth(smooth normal) 0.02-0.08 (was 0.04-0.16):
+clothes and bodies get no mirror rays.

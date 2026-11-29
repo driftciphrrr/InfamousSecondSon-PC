@@ -436,8 +436,8 @@ namespace {
 constexpr std::string_view AdvancedSection = R"(
 [Advanced]
 ; Records draws on a thread of its own, apart from the one reading the game's GPU commands.
-; Faster in busy scenes, but still being tested: it crashed once using the Video power.
-draw_thread = false
+; Faster in busy scenes; every quality preset turns it on.
+draw_thread = true
 )";
 } // Anonymous namespace
 
@@ -489,14 +489,29 @@ void Settings::ApplyQualityPreset() {
 }
 
 void Settings::ApplyDrawThread(bool supported_game, bool stable_crash_profile) {
-    bool draw_thread = false;
+    // On unless set false: every preset turns it on, and the PCs that need it most (4-core
+    // laptops: GTX 1650 with an i5-11300H, its GPU command thread 97-100% busy at 25-40 fps)
+    // had it off because the launcher wrote false into custom settings.
+    bool draw_thread = true;
     if (const auto it = values.find("draw_thread"); it != values.end()) {
         if (!ParseBool(it->second, draw_thread)) {
-            LOG_WARNING(Config, "settings.ini: draw_thread = {} isn't valid, left off",
+            LOG_WARNING(Config, "settings.ini: draw_thread = {} isn't valid, left on",
                         it->second);
+            draw_thread = true;
+        }
+        // draw_thread and front_lookup both false is what launchers before 11-29 saved for
+        // anyone who never touched them: taken as the default.
+        bool front = true;
+        if (!draw_thread && values.contains("front_lookup") &&
+            ParseBool(values["front_lookup"], front) && !front) {
+            LOG_INFO(Config, "settings.ini: draw_thread and front_lookup both false (the old "
+                             "launcher's defaults): both on");
+            draw_thread = true;
+            values["draw_thread"] = "true";
+            values["front_lookup"] = "true";
         }
     } else if (loaded) {
-        // Files from before the option get it added, off.
+        // Files from before the option get it added.
         std::ofstream{FilePath(), std::ios::app} << AdvancedSection;
     }
     // The draw thread was kept off for CUSA00004 after crash dumps of bad guest memory writes;

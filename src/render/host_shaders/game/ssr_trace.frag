@@ -56,10 +56,14 @@ void main() {
         const float u = uv.x;
         const float v = uv.y;
         const float d = abs(s);
-        // The normal, octahedral in zw, fetched at mip 1 of the normal target as the game's
-        // translated shader does.
-        const ivec2 at = ivec2(int(p.f[1] * gl_FragCoord.x), int(p.f[2] * gl_FragCoord.y));
-        const vec4 enc = texelFetch(normals, at, 1);
+        // The normal, octahedral in zw. The game asks for mip 1 of a view with one mip, at mip 0's
+        // coordinates (its scale is the normals' size over this target's); the PS4 clamps that
+        // to the last mip there is. Fetched from mip 1 as asked, a missing mip gave zeros or
+        // other texels, and the reflections went in wrong directions in rows: the strips.
+        const int lod = min(1, textureQueryLevels(normals) - 1);
+        const ivec2 at = min(ivec2(int(p.f[1] * gl_FragCoord.x), int(p.f[2] * gl_FragCoord.y)) >> lod,
+                             textureSize(normals, lod) - 1);
+        const vec4 enc = texelFetch(normals, at, lod);
         precise float ex = 2.0 * enc.z + -1.0;
         precise float t = 1.0 + -abs(ex);
         precise float ey = 2.0 * enc.w + -1.0;

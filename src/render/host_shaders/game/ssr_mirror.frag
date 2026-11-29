@@ -203,23 +203,27 @@ void main() {
     const vec2 ripple = 0.1 * (smooth_n.xy - detail.xy);
     const ivec2 st = ivec2(uv * vec2(p.f[38], p.f[39]));
     const bool still = (texelFetch(stencil, st, 0).x & 32u) != 0u;
-    const vec4 game = GameReflection(still ? uv : uv + 0.35 * ripple);
     const vec4 frame = textureLod(lit, uv, 0.0);
 
-    vec3 reflection = game.rgb;
-    float weight = game.w;
     // Traced only where it shows: the frame reflects here (w), the surface is glossy and flat.
     const float shows = smoothstep(0.0, 0.02, frame.w);
     const float mirror = smoothstep(0.55, 0.85, textureLod(gloss, uv, 0.0).w) *
                          (1.0 - smoothstep(0.02, 0.08, bend)) * shows;
     const bool debug = p.f[37] > 1.5;
-    vec3 shown = vec3(mirror, game.w > 1e-3 ? 1.0 : 0.0, 0.0);
     const float d = DepthAt(uv);
+    float facing = 0.0;
+    vec4 traced = vec4(0.0);
     if (p.f[41] > 0.0 && mirror >= 0.01 && d > 0.0) {
-        float facing;
-        const vec4 traced = Trace(uv, d, smooth_n, facing);
-        const float k = mirror * traced.w;
-        shown.b = traced.w;
+        traced = Trace(uv, d, smooth_n, facing);
+    }
+    const float k = mirror * traced.w;
+    // The game's result (ten taps) only where the traced colour doesn't replace it outright.
+    const vec4 game = k < 0.999 || debug ? GameReflection(still ? uv : uv + 0.35 * ripple)
+                                         : vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 reflection = game.rgb;
+    float weight = game.w;
+    vec3 shown = vec3(mirror, game.w > 1e-3 ? 1.0 : 0.0, traced.w);
+    {
         if (k > 0.0) {
             // Point sampled: at an outline the sky behind would bleed in. Moved by the ripples a
             // tenth as far as the game's, so rain wrinkles the reflection instead of tearing it.

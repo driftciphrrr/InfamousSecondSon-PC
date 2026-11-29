@@ -155,6 +155,12 @@ void main() {
             for (uint i = 0u; i < max_steps; ++i) {
                 precise float nxp = x + step_x;
                 precise float nyp = y + step_y;
+                // Off the screen's sides or top: whatever it finds there gets weight 0 (the
+                // edge fades below), so the rest of the march (up to 300 steps at epic, most of
+                // them for rays going up a street) is skipped. The bottom is kept as the game's.
+                if (nxp < 0.0 || nxp > 1.0 || nyp < 0.0) {
+                    break;
+                }
                 const float there = textureLod(quarter, vec2(nxp, nyp), 0.0).w;
                 precise float nzp = z + step_z;
                 precise float behind = nzp + -abs(there);

@@ -2551,12 +2551,19 @@ void Rasterizer::DrawNow(bool is_indexed, u32 index_offset) {
         TraceSkip("D", "vertex shader in skip_vertex_shaders");
         return;
     }
-    if (pipeline->HasHostPassCandidate() &&
-        RunHostPass(pipeline, regs, &liverpool->ActiveCbExtent(0), liverpool->ActiveDbExtent(),
-                    is_indexed, index_offset))
-        [[unlikely]] {
-        repeat_draw.valid = false;
-        return;
+    if (pipeline->HasHostPassCandidate()) [[unlikely]] {
+        // Timed with INFAMOUS_GPU_PROFILE as the game's pixel shader hash plus 0x100000000, so
+        // our own passes show apart from the game's draws.
+        scheduler.ProfileWorkBegin();
+        const bool ran = RunHostPass(pipeline, regs, &liverpool->ActiveCbExtent(0),
+                                     liverpool->ActiveDbExtent(), is_indexed, index_offset);
+        const auto* host_ps = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
+        scheduler.ProfileWorkEnd(static_cast<u8>(CheckpointKind::Draw),
+                                 ran && host_ps ? (u64{1} << 32) | host_ps->pgm_hash : 0);
+        if (ran) {
+            repeat_draw.valid = false;
+            return;
+        }
     }
     if (Dlss::Enabled()) [[unlikely]] {
         // The resolve's shader at an address FilterDraw didn't know (another copy of it, or

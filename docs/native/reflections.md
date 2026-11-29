@@ -169,3 +169,27 @@ ssr_trace (the quarter-size trace, every level) started every pixel exactly one 
 lockstep at quarter size; it now starts 0.5-1.5 steps out by the same noise (frame index in its
 push constant 58), which the history (a third a frame) averages. Not checked in night rain: the
 test save loads at sunset; the wet pavement there shows no bars and nothing new.
+## 2026-11-29: cheaper shaders, and our passes in the GPU profile
+
+INFAMOUS_GPU_PROFILE now times our own draw passes, listed as the game's pixel shader hash plus
+0x100000000 (vk_rasterizer.cpp). RTX 5060, sunset street, epic, before / after:
+
+| Pass | Before | After |
+|------|--------|-------|
+| scene_fog (with volumetric.frag) | 251 us | 192 us |
+| ssr_mirror (the composite) | 151 us | 142 us |
+| ssr_trace | 128 us | 130 us |
+| ambient_occlusion | 103 us | 103 us |
+
+- ssr_trace stops a ray once it leaves the screen's sides or top. What it found there got weight
+  0 anyway, so the result is the same, but up to 300 steps (epic) are saved on rays going up a
+  street. The sunset test view has few of those, so the gain is not measured there.
+- ssr_mirror reads the game's result (ten taps) only where the traced colour does not replace it
+  outright.
+- volumetric.frag: the noise multiplies once per cell, not per corner, giving the same values, and
+  the fog banks are found every other step and kept for the next.
+
+These passes are about 0.6 ms of a 10 ms GPU frame. The frame is held back elsewhere: the draw
+recording thread is 95% busy (7.5 ms a frame recording 5,560 repeated draws), and the GPU waits
+on it. The ~1.9 ms the profile puts before the game's copy shader 0xbb06bcb3 is that wait. It
+stayed the same with the copy made natively, at 8 us.

@@ -6,7 +6,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 # inFAMOUS Second Son: PC
 
-### Delsin's PS4 classic, running natively on Windows.
+### A hybrid PC port of Delsin's PS4 classic.
 
 [![Join the Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/pS6EqkTq)
 [![License: GPL-2.0-or-later](https://img.shields.io/badge/License-GPL--2.0--or--later-blue?style=for-the-badge)](LICENSE)
@@ -19,7 +19,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 ---
 
-The game's own x86-64 code runs **directly on your CPU**, with no CPU emulation. A dedicated engine
+This is a **hybrid port**: the original PS4 game files run on a dedicated compatibility engine, not
+a rebuilt PC executable. The game's x86-64 code runs directly on your CPU, while the engine
 provides the PS4 system libraries the game calls, recompiles its shaders and turns its GPU work into
 **Vulkan**. On top of that sit the things a PC version should have: real mouse aim, modern
 upscalers, frame generation and a full settings menu.

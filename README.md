@@ -96,7 +96,7 @@ controls are kept in one place.
 
 ## Getting started
 
-1. Build the game (see below), or grab a build from the **[Discord](https://discord.gg/pS6EqkTq)**.
+1. Download the latest zip from **[Releases](https://github.com/driftciphrrr/InfamousSecondSon-PC/releases/latest)** and unzip it into a new folder.
 2. Start `InfamousSecondSon.exe`.
 3. The first time, choose the folder of your game dump: the one with `eboot.bin` and `sce_sys`.
 4. Play.

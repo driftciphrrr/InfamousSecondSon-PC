@@ -224,8 +224,8 @@ execute_process(
 
 # Set Version
 set(EMULATOR_VERSION_MAJOR "0")
-set(EMULATOR_VERSION_MINOR "19")
-set(EMULATOR_VERSION_PATCH "1")
+set(EMULATOR_VERSION_MINOR "1")
+set(EMULATOR_VERSION_PATCH "0")
 
 # The app's version resource is set up with the app target below.
 
@@ -1106,7 +1106,7 @@ endif()
 
 # The game app.
 set(APP_VERSION_MAJOR "0")
-set(APP_VERSION_MINOR "2")
+set(APP_VERSION_MINOR "1")
 set(APP_VERSION_PATCH "0")
 add_executable(InfamousSecondSon
     app/main.cpp

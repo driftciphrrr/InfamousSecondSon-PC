@@ -7,7 +7,7 @@ Source: `Downloads/InfamousSecondSon-PC`, HEAD `ba365e31` (21 commits) + **uncom
 
 | Question | Answer |
 |---|---|
-| "Convert the shadPS4 core into a true native renderer" | **Not literally.** The game's own PS4 code (eboot, runs natively on x86-64) builds the frame as PM4 packets + GCN shaders. A renderer that doesn't consume that stream means reimplementing Sucker Punch's engine (scene graph, materials, streaming) — years, and `native-pc/` research shows the formats aren't even documented yet. |
+| "Convert the core into a true native renderer" | **Not literally.** The game's own PS4 code (eboot, runs natively on x86-64) builds the frame as PM4 packets + GCN shaders. A renderer that doesn't consume that stream means reimplementing Sucker Punch's engine (scene graph, materials, streaming) — years, and `native-pc/` research shows the formats aren't even documented yet. |
 | What *is* achievable | **Per-pass HLE renderer**: keep PM4 as the source of truth, identify every pass by shader hash, and replace or extend passes with host-authored Vulkan (already proven: `vk_shader_hle.cpp`, `host_shaders/game/particle_light_walk.vert`, `host_passes/pp_pass.cpp`, DLSS on the game's own TAA inputs). Over time most of the frame's expensive passes become ours, which is what "native" means in practice. |
 | Phases 1, 2, 4, 6–11 | Feasible, incremental. |
 | Phase 3 in-game menu | Feasible as now: overlay drawn **inside** the game's pause menu (`pc_settings_layer.cpp`, prompt in the game's bottom bar) — not a separate window. Adding real rows to the game's own UI data needs UI-format RE (high cost, low gain). Map/skill-tree mouse: feasible via the existing pixel-probe approach (`menu_probe.cpp`) + eboot state RE. |

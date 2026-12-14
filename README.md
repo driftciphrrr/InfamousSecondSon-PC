@@ -129,9 +129,6 @@ The exe lands in `Build\release\InfamousSecondSon.exe`.
 | [`docs/native/`](docs/native) | Notes on how the game's rendering works: lighting, fog, reflections, AO and more. |
 | [`tools/`](tools) | Helper scripts, including the texture pack maker. |
 
-The engine started from the [shadPS4](https://github.com/shadps4-emu/shadPS4) emulator and has been
-rebuilt around this one game.
-
 ## Contributing
 
 Bug reports, testing on different hardware, and pull requests are all welcome.

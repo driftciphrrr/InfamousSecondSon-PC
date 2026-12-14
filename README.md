@@ -13,7 +13,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white)](#getting-started)
 [![Renderer: Vulkan](https://img.shields.io/badge/Renderer-Vulkan-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#under-the-hood)
 
-**[Join the Discord](https://discord.gg/pS6EqkTq)** · [Features](#features) · [Getting started](#getting-started) · [Building](#building-from-source) · [Contributing](#contributing)
+**[Join the Discord](https://discord.gg/pS6EqkTq)** · [Features](#features) · [Enhanced effects](#enhanced-power-effects) · [Getting started](#getting-started) · [Building](#building-from-source) · [Contributing](#contributing)
 
 </div>
 
@@ -31,16 +31,68 @@ upscalers, frame generation and a full settings menu.
 
 ## Features
 
-| | |
+### Enhanced power effects
+
+A new **Power Effects: Enhanced** mode redraws Delsin's powers for PC:
+
+- **Fire** that rises and licks, coloured by its heat.
+- **Smoke** with real relief that rolls and turns over.
+- **Neon, Video and embers** that move and shimmer.
+- **Softer bloom** that no longer floods the scene, and **finer sun shafts**.
+
+Prefer the PS4 look? Set it to **Original**.
+
+### Graphics beyond the PS4
+
+| Setting | What it does |
 |---|---|
-| **Keyboard and mouse** | Real mouse aim, not a stick emulator, with fully rebindable controls. |
-| **Controllers** | XInput pads, DualShock 4 and DualSense, with the game's own button glyphs, rebindable as well. |
-| **Upscaling** | NVIDIA **DLSS / DLAA**, AMD **FSR 3** and **FSR 4**. |
-| **Frame generation** | FSR 3 frame generation, plus NVIDIA **Reflex** for lower latency. |
-| **Display** | Windowed, borderless or exclusive fullscreen, any resolution, adjustable FOV and frame-rate limit. |
-| **Texture packs** | Swap in sharper (2x / 4x) or lighter (1/2 to 1/8) textures. See [the guide](docs/TEXTURE_PACKS.md). |
-| **Low-end options** | Settings aimed at older CPUs and GPUs. |
-| **Launcher** | Finds your game folder on first start and remembers it. |
+| **Graphics Preset** | From **Original** (exactly as on PS4) to **Epic** (everything pushed past it), or any custom mix. |
+| **Shadow Quality** | Up to **8192** sun shadows and **4096** lamp shadows, and every object casts a shadow (PS4: 2048). |
+| **Texture Quality** | **Epic**: AI-enlarged textures with 16x anisotropic filtering on every surface. Changes instantly. |
+| **Reflection Quality** | Sharper, longer screen-space reflections on wet streets, water and glass. |
+| **Level of Detail** | Buildings, props and lights keep their detail a quarter farther away, with less pop-in. |
+| **Colour Grading** | **Original**, **Vivid** (richer colour) or **Cinematic** (deep contrast, cool shadows, warm highlights). |
+| **Image Sharpening** | Crisper textures and edges in the final picture. |
+| **Texture packs** | Make your own sharper (2x / 4x) or lighter (1/2 to 1/8) textures. See [the guide](docs/TEXTURE_PACKS.md). |
+
+### Upscaling and frame generation
+
+- **NVIDIA DLSS / DLAA**, with a choice of DLSS models (the newer transformer models included).
+- **AMD FSR 3.1.5** and **FSR 4**, plus FSR 1 with sharpening for any GPU.
+- **DLSS Frame Generation** and **FSR Frame Generation**.
+- **NVIDIA Reflex** for lower input latency.
+- **Render Resolution** slider for slower graphics cards.
+
+### True PC controls
+
+- **1:1 mouse aim**: the mouse turns the camera directly, with none of the stick's curve,
+  acceleration or aim assist. Sensitivity is set in degrees per 100 pixels.
+- **Fully rebindable** keyboard, mouse and controller.
+- **Controllers**: DualShock 4 and DualSense with the game's own glyphs and their real touchpad;
+  Xbox and other pads with Xbox prompts.
+
+### A real PC settings menu
+
+A dedicated **PC Graphics, PC Display and PC Controls** menu, right inside the game.
+It shows which changes apply at once and which need a restart.
+
+### Display
+
+- **Windowed**, **borderless** or **exclusive fullscreen**, at any resolution.
+- **Frame Rate Limit** with even frame pacing, or **Unlimited**.
+- **V-Sync** options: Mailbox, Fifo and Immediate.
+- Built-in **FPS counter** with frame time.
+
+### Rendering rebuilt for PC
+
+Some of the game's render passes have been rebuilt from scratch for PC, including ambient occlusion,
+screen-space reflections, sun shafts, fog and shadows. The rest still runs through the
+compatibility engine. Notes on how each pass works are in [`docs/native/`](docs/native).
+
+### Easy to start
+
+The launcher finds your game folder on first start and remembers it. Your saves, settings and
+controls are kept in one place.
 
 ## Getting started
 
